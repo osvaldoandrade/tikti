@@ -206,6 +206,41 @@ func TestDirectoryUserDeletionRecoveredMasterAuthority(t *testing.T) {
 	}
 }
 
+// AI gateway activation in MASTER adds local-tenant-ai-admin to the recovered
+// administrator's direct assignment; that must not revoke recovered MASTER
+// authority, while any other extra role still does.
+func TestDirectoryUserDeletionRecoveredMasterAuthorityKeepsTheMasterAIRole(t *testing.T) {
+	for _, test := range []struct {
+		roles   []string
+		allowed bool
+	}{
+		{[]string{"ADMIN", domain.MasterAIGatewayAdminRole}, true},
+		{[]string{"ADMIN", domain.MasterAIGatewayAdminRole, "operator"}, false},
+		{[]string{"ADMIN", "operator"}, false},
+		{[]string{domain.MasterAIGatewayAdminRole}, false},
+	} {
+		t.Run(fmt.Sprint(test.roles), func(t *testing.T) {
+			client, directory, actor, target := newDeletionUsers(t)
+			ctx := context.Background()
+			stored, _ := NewRedisRepo(client).(UserIDRepository).FindByID(ctx, actor.UserID)
+			stored.CompanyId = stringPointer("conveste")
+			raw, _ := json.Marshal(stored)
+			client.HSet(ctx, usersHashV2, actor.UserID, raw)
+			if _, _, err := directory.PutAccessAssignment(ctx, domain.MasterTenantID, domain.AccessPrincipalUser, actor.UserID, test.roles, "*"); err != nil {
+				t.Fatal(err)
+			}
+			actor.RecoveredMaster = true
+			deleted, err := directory.DeleteDirectoryUser(ctx, target.Id, 1, actor)
+			if test.allowed && (err != nil || !deleted) {
+				t.Fatalf("recovered MASTER actor denied: delete=%v err=%v", deleted, err)
+			}
+			if !test.allowed && (!errors.Is(err, domain.ErrDirectoryDeletionDenied) || deleted) {
+				t.Fatalf("recovered MASTER actor with roles %v allowed: delete=%v err=%v", test.roles, deleted, err)
+			}
+		})
+	}
+}
+
 func TestDirectoryUserDeletionSAMLSharedEmailIsolation(t *testing.T) {
 	for _, federated := range []bool{false, true} {
 		t.Run(fmt.Sprint(federated), func(t *testing.T) {

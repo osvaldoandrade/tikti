@@ -399,7 +399,9 @@ func (s *userService) discoverTenantTargets(
 
 // recoveredMasterPlatformAdministrator recognizes only the installation
 // recovery contract: an active password administrator whose legacy home is a
-// workload tenant and who has an exact direct ADMIN assignment in MASTER.
+// workload tenant and who has an exact direct ADMIN assignment in MASTER
+// (domain.MasterPlatformAdministratorRoles, which also keeps the MASTER AI
+// admin role that AI gateway activation adds to that administrator).
 // Group inheritance and similarly named tenant roles cannot confer platform
 // authority.
 func (s *userService) recoveredMasterPlatformAdministrator(ctx context.Context, user *domain.User) bool {
@@ -416,7 +418,7 @@ func (s *userService) recoveredMasterPlatformAdministrator(ctx context.Context, 
 	)
 	return err == nil && assignment != nil && assignment.TenantID == domain.MasterTenantID &&
 		assignment.PrincipalType == domain.AccessPrincipalUser && assignment.PrincipalID == user.Id &&
-		slices.Equal(assignment.Roles, []string{string(domain.RoleAdmin)})
+		domain.MasterPlatformAdministratorRoles(assignment.Roles)
 }
 
 func isTenantLocalFederatedPrincipal(user *domain.User, home string) bool {

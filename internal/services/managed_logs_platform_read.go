@@ -25,7 +25,7 @@ func (s *userService) managedLogsPlatformAuthority(ctx context.Context, user *do
 		return false
 	}
 	assignment, err := s.directoryAccess.GetAccessAssignment(ctx, domain.MasterTenantID, domain.AccessPrincipalUser, user.Id)
-	return err == nil && assignment != nil && assignment.TenantID == domain.MasterTenantID && assignment.PrincipalType == domain.AccessPrincipalUser && assignment.PrincipalID == user.Id && slices.Equal(assignment.Roles, []string{string(domain.RoleAdmin)})
+	return err == nil && assignment != nil && assignment.TenantID == domain.MasterTenantID && assignment.PrincipalType == domain.AccessPrincipalUser && assignment.PrincipalID == user.Id && domain.MasterPlatformAdministratorRoles(assignment.Roles)
 }
 
 func (s *userService) managedLogsPlatformIssuance(ctx context.Context, user *domain.User, claims jwt.MapClaims, request domain.TokenExchangeReq, tenant string, discoverAtPrincipal bool) bool {

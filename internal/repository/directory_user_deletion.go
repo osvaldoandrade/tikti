@@ -147,7 +147,7 @@ func validateDeletionActor(ctx context.Context, tx *redis.Tx, actor domain.Direc
 	if err != nil {
 		return err
 	}
-	if !reverse || !slices.Equal(assignment.Roles, []string{string(domain.RoleAdmin)}) {
+	if !reverse || !domain.MasterPlatformAdministratorRoles(assignment.Roles) {
 		return domain.ErrDirectoryDeletionDenied
 	}
 	return nil
