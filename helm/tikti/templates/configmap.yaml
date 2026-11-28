@@ -74,6 +74,12 @@ data:
     defaultAudience: {{ .Values.config.defaultAudience | quote }}
     jwksPrivateKey: {{- if .Values.secrets.enabled }} "${JWKS_PRIVATE_KEY}"{{- else }} {{ .Values.config.jwksPrivateKey | quote }}{{- end }}
     jwksKeyId: {{ .Values.config.jwksKeyId | quote }}
+    {{- if .Values.config.codeAdminCLIEnabled }}
+    {{- $cliPercent := .Values.config.codeAdminCLIRolloutPercent }}
+    {{- if not (regexMatch "^([1-9]|[1-9][0-9]|100)$" (toString $cliPercent)) }}{{ fail "config.codeAdminCLIRolloutPercent must be an integer from 1 to 100" }}{{- end }}
+    codeAdminCLIEnabled: true
+    codeAdminCLIRolloutPercent: {{ $cliPercent | int }}
+    {{- end }}
     tenantScopedTokenClaimsV1: {{ .Values.config.tenantScopedTokenClaimsV1 }}
     tenantScopedTokenClaimsV1Tenants: {{ .Values.config.tenantScopedTokenClaimsV1Tenants | toJson }}
     tenantTargetDiscoveryV2: {{ .Values.config.tenantTargetDiscoveryV2 }}

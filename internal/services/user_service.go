@@ -16,6 +16,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
+	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/scopepolicy"
@@ -44,6 +45,8 @@ type UserService interface {
 
 // userService is the concrete UserService backed by the repository and JWT utilities.
 type userService struct {
+	codeAdminCLIRolloutPercent        int
+	codeAdminCLIEnabled               bool
 	trinoAuthority                    TrinoIdentityAuthority
 	aiGateway                         *aiGatewayExchange
 	nativeClients                     *nativepolicy.Registry
@@ -128,18 +131,19 @@ func WithCurrentPlatformAdministrators(administrators []config.SAMLPlatformAdmin
 func NewUserService(r repository.UserRepository, membershipRepo repository.MembershipRepository, roleSvc RoleService, clientSvc ClientService, jwtSecret string, issuerBaseURL string, defaultAudience string, jwksPrivateKey string, jwksKeyID string, options ...UserServiceOption) UserService {
 	exactMembershipRepo, _ := membershipRepo.(repository.ExactMembershipRepository)
 	service := &userService{
-		repo:                     r,
-		membershipRepo:           membershipRepo,
-		exactMembershipRepo:      exactMembershipRepo,
-		roleSvc:                  roleSvc,
-		clientSvc:                clientSvc,
-		jwtSecret:                jwtSecret,
-		issuerBaseURL:            issuerBaseURL,
-		defaultAudience:          defaultAudience,
-		jwksPrivateKey:           jwksPrivateKey,
-		jwksKeyID:                jwksKeyID,
-		verifyPassword:           utils.VerifyPassword,
-		authenticationRateLimits: config.DefaultAuthenticationRateLimits(),
+		codeAdminCLIRolloutPercent: 100,
+		repo:                       r,
+		membershipRepo:             membershipRepo,
+		exactMembershipRepo:        exactMembershipRepo,
+		roleSvc:                    roleSvc,
+		clientSvc:                  clientSvc,
+		jwtSecret:                  jwtSecret,
+		issuerBaseURL:              issuerBaseURL,
+		defaultAudience:            defaultAudience,
+		jwksPrivateKey:             jwksPrivateKey,
+		jwksKeyID:                  jwksKeyID,
+		verifyPassword:             utils.VerifyPassword,
+		authenticationRateLimits:   config.DefaultAuthenticationRateLimits(),
 	}
 	for _, option := range options {
 		if option != nil {
@@ -728,6 +732,12 @@ func (s *userService) ValidateAccessToken(ctx context.Context, tokenString strin
 	}
 	_, nativeClient := claims["native_client_id"]
 	_, nativePolicy := claims["native_policy"]
+	if claimStringValue(claims, "native_client_id") == nativeauth.CLIClientID && claimStringValue(claims, "native_policy") == nativeauth.CLIPolicy {
+		if err := s.validateCLIProjection(ctx, u, claims); err != nil {
+			return nil, err
+		}
+		return claims, nil
+	}
 	if nativeClient || nativePolicy {
 		if err := s.validateNativeAccessToken(ctx, u, claims); err != nil {
 			return nil, domain.ErrInvalidToken

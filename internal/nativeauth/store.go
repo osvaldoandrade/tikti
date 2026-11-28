@@ -160,6 +160,10 @@ func (s *Store) put(ctx context.Context, kind string, value any, expiry int64) (
 	if err != nil || len(encoded) > maximumRecord {
 		return "", ErrUnavailable
 	}
+	return s.putBound(ctx, kind, expiry, func(string) ([]byte, error) { return encoded, nil })
+}
+
+func (s *Store) putBound(ctx context.Context, kind string, expiry int64, encode func(string) ([]byte, error)) (string, error) {
 	remaining := time.Unix(expiry, 0).Sub(s.now())
 	if remaining <= 0 {
 		return "", ErrInvalidGrant
@@ -170,6 +174,10 @@ func (s *Store) put(ctx context.Context, kind string, value any, expiry int64) (
 			return "", ErrUnavailable
 		}
 		id := base64.RawURLEncoding.EncodeToString(entropy[:])
+		encoded, err := encode(id)
+		if err != nil || len(encoded) > maximumRecord {
+			return "", ErrUnavailable
+		}
 		created, err := s.client.SetNX(ctx, stateKey(kind, id), encoded, remaining).Result()
 		if err != nil {
 			return "", ErrUnavailable

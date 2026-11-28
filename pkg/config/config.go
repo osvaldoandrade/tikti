@@ -19,6 +19,8 @@ import (
 
 // Config captures runtime parameters loaded from YAML or the environment.
 type Config struct {
+	CodeAdminCLIRolloutPercent              *int                       `yaml:"codeAdminCLIRolloutPercent"`
+	CodeAdminCLIEnabled                     bool                       `yaml:"codeAdminCLIEnabled"`
 	Port                                    int                        `yaml:"port"`
 	RedisAddr                               string                     `yaml:"redisAddr"`
 	RedisHost                               string                     `yaml:"redisHost"`

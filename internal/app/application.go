@@ -51,6 +51,18 @@ type Application struct {
 
 // NewApplication assembles dependencies (Redis, repository, services) using the provided config.
 func NewApplication(cfg *config.Config) (*Application, error) {
+	cliRolloutPercent := 100
+	if cfg != nil && cfg.CodeAdminCLIEnabled {
+		if len(cfg.JwtSecret) < 32 || strings.TrimSpace(cfg.ApiKey) == "" {
+			return nil, fmt.Errorf("CLI login requires service key and strong session key")
+		}
+		if cfg.CodeAdminCLIRolloutPercent != nil {
+			cliRolloutPercent = *cfg.CodeAdminCLIRolloutPercent
+			if cliRolloutPercent < 1 || cliRolloutPercent > 100 {
+				return nil, fmt.Errorf("CLI login rollout percent must be between 1 and 100")
+			}
+		}
+	}
 	if err := cfg.ValidateNativeSAML(); err != nil {
 		return nil, err
 	}
@@ -175,6 +187,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithPasswordAttemptLimiter(directoryRepo),
 		services.WithCurrentPlatformAdministrators(cfg.SAML.PlatformAdministrators),
 		services.WithNativeSAMLClients(nativeClients),
+		services.WithCodeAdminCLI(cfg.CodeAdminCLIEnabled, cliRolloutPercent),
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
 	)
 	workloadVerifier, err := newWorkloadTokenVerifier(cfg.WorkloadIdentity)
@@ -271,6 +284,15 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		}
 	}
 	engine := newSafeEngine()
+	if cfg.CodeAdminCLIEnabled {
+		broker := &nativeauth.CLIBroker{
+			Store:        nativeauth.NewStore(redisClient, nil),
+			Authority:    userService.(nativeauth.CLIAuthority),
+			IntegrityKey: []byte(cfg.JwtSecret),
+			Audit:        nativeauth.RedisAuditor{Client: redisClient},
+		}
+		setupCLILogin(engine, cfg.ApiKey, broker, directoryRepo)
+	}
 	setupTenantRuntimeMappings(engine, cfg, retainedTenants)
 	setupCodeQTopicAuthority(engine, workloadService)
 	setupStorageOIDCMappings(engine, cfg, storageOIDCController)

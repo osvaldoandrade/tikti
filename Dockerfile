@@ -1,4 +1,4 @@
-FROM mirror.gcr.io/library/golang:1.26.10-trixie@sha256:909771fef53e3dcb0950255f0c9a8b4728c3b841e61509c7b29b098de7ee02d4 AS builder
+FROM mirror.gcr.io/library/golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
