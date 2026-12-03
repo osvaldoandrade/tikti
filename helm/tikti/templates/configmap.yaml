@@ -74,21 +74,22 @@ data:
     defaultAudience: {{ .Values.config.defaultAudience | quote }}
     jwksPrivateKey: {{- if .Values.secrets.enabled }} "${JWKS_PRIVATE_KEY}"{{- else }} {{ .Values.config.jwksPrivateKey | quote }}{{- end }}
     jwksKeyId: {{ .Values.config.jwksKeyId | quote }}
+    {{- if not (kindIs "bool" .Values.config.codeAdminCLIEnabled) }}{{ fail "config.codeAdminCLIEnabled must be a boolean" }}{{ end }}
     {{- if .Values.config.codeAdminCLIEnabled }}
     {{- $cliPercent := .Values.config.codeAdminCLIRolloutPercent }}
-    {{- if not (regexMatch "^([1-9]|[1-9][0-9]|100)$" (toString $cliPercent)) }}{{ fail "config.codeAdminCLIRolloutPercent must be an integer from 1 to 100" }}{{- end }}
+    {{- $numericPercent := or (kindIs "int" $cliPercent) (kindIs "int64" $cliPercent) (kindIs "float64" $cliPercent) (typeIs "json.Number" $cliPercent) }}
+    {{- if not (and $numericPercent (regexMatch "^([1-9]|[1-9][0-9]|100)$" (toString $cliPercent))) }}{{ fail "config.codeAdminCLIRolloutPercent must be an integer from 1 to 100" }}{{- end }}
     codeAdminCLIEnabled: true
     codeAdminCLIRolloutPercent: {{ $cliPercent | int }}
-    {{- /* Helm removes a default key from the merged values when explicitly overridden with null. */}}
-    {{- if not (hasKey .Values.config "codeAdminCLIAllowedTenants") }}{{ fail "omit config.codeAdminCLIAllowedTenants or provide a nonempty list" }}{{ end }}
     {{- $tenants := .Values.config.codeAdminCLIAllowedTenants }}
-    {{- if ne (kindOf $tenants) "invalid" }}
-    {{- if not (kindIs "slice" $tenants) }}{{ fail "config.codeAdminCLIAllowedTenants must be a list" }}{{ end }}
+    {{- if kindIs "slice" $tenants }}
     {{- if or (lt (len $tenants) 1) (gt (len $tenants) 100) (ne (len $tenants) (len (uniq $tenants))) }}{{ fail "config.codeAdminCLIAllowedTenants must contain 1 to 100 distinct tenants" }}{{ end }}
     {{- range $tenants }}
     {{- if or (not (kindIs "string" .)) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" (toString .))) }}{{ fail "config.codeAdminCLIAllowedTenants contains an invalid tenant" }}{{ end }}
     {{- end }}
     codeAdminCLIAllowedTenants: {{ $tenants | toJson }}
+    {{- else if not (and (kindIs "string" $tenants) (eq $tenants "subject-only")) }}
+    {{- fail "config.codeAdminCLIAllowedTenants must be subject-only or a nonempty list of tenant IDs" }}
     {{- end }}
     {{- end }}
     tenantScopedTokenClaimsV1: {{ .Values.config.tenantScopedTokenClaimsV1 }}

@@ -65,8 +65,8 @@ config:
   jwksKeyId: "tikti-local-1"
   codeAdminCLIEnabled: false
   codeAdminCLIRolloutPercent: 100
-  # Leave at its chart default for a subject-only rollout, or supply a nonempty list of exact target tenants.
-  codeAdminCLIAllowedTenants: null
+  # Use the subject rollout alone, or specify a nonempty list of exact target tenants.
+  codeAdminCLIAllowedTenants: "subject-only"
   tenantScopedTokenClaimsV1: false
   tenantScopedTokenClaimsV1Tenants: []
   tenantTargetDiscoveryV2: false
