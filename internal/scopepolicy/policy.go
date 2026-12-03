@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	PolicyVersion  = "2026-10-23.1"
-	ManifestSHA256 = "a8ff94abb20b942c61dd732cb7f131d7205c3e5178005415f458505220e2e54a"
+	PolicyVersion  = "2026-12-02.1"
+	ManifestSHA256 = "d3e0e8c851eca9a1e216b92b888c08b8cc4ab241cbf59b81eec0662db5370fdd"
 	reservedPrefix = "code-admin:"
 )
 

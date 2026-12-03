@@ -870,3 +870,42 @@ func tenantTargetRequest(idToken, tenantID string) domain.TokenExchangeReq {
 		DiscoverTenantTargetsV1: true, ScopeCeilingV1: append([]string(nil), managedAudienceScopes...), TTLSeconds: 300,
 	}
 }
+
+func TestOneOffRunScopeIsTheIntersectionOfRoleAudienceAndCeiling(t *testing.T) {
+	const run = "code-admin:runs:create"
+	for _, tt := range []struct {
+		name                    string
+		role, audience, ceiling bool
+	}{
+		{"all", true, true, true}, {"no role grant", false, true, true}, {"outside client", true, false, true}, {"outside ceiling", true, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			permissions := []string{"code-admin:services:read"}
+			if tt.role {
+				permissions = append(permissions, run)
+			}
+			slices.Sort(permissions)
+			s, id := newTenantTargetDiscoveryService(t, "operator", permissions, domain.RoleCompanyEmployee)
+			clientScopes := append([]string(nil), managedAudienceScopes...)
+			if tt.audience {
+				clientScopes = append(clientScopes, run)
+			}
+			slices.Sort(clientScopes)
+			s.clientSvc = &mockClientService{getClientFn: func(_ context.Context, tenant, client string) (*domain.Client, error) {
+				return &domain.Client{Id: client, TenantId: tenant, Type: domain.ClientTypeService, AllowedGrantTypes: []string{string(domain.GrantTypeTokenExchange)}, DefaultScopes: clientScopes, Status: domain.ClientStatusActive, ManagedBy: domain.CodeAdminAudienceClientManager}, nil
+			}}
+			request := tenantTargetRequest(id, "bereia")
+			if tt.ceiling {
+				request.ScopeCeilingV1 = append(request.ScopeCeilingV1, run)
+				slices.Sort(request.ScopeCeilingV1)
+			}
+			result, e := s.TokenExchange(context.Background(), request)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if got := slices.Contains(result.Scopes, run); got != (tt.role && tt.audience && tt.ceiling) {
+				t.Fatal("wrong effective run permission", result.Scopes)
+			}
+		})
+	}
+}

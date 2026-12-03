@@ -13,7 +13,7 @@ func TestCompiledPolicyVersionDigestAndNamespaceBoundary(t *testing.T) {
 		t.Fatalf("compiled policy: %v", err)
 	}
 	digest := sha256.Sum256(manifestJSON)
-	if PolicyVersion != "2026-10-23.1" || hex.EncodeToString(digest[:]) != ManifestSHA256 {
+	if PolicyVersion != "2026-12-02.1" || hex.EncodeToString(digest[:]) != ManifestSHA256 {
 		t.Fatalf("unexpected policy identity: %s %x", PolicyVersion, digest)
 	}
 	tests := []struct {
@@ -21,6 +21,8 @@ func TestCompiledPolicyVersionDigestAndNamespaceBoundary(t *testing.T) {
 		want  bool
 	}{
 		{scope: "code-admin:services:read", want: true},
+		{scope: "code-admin:runs:create", want: true},
+		{scope: "code-admin:runs:admin"},
 		{scope: "code-admin:environments:read", want: true},
 		{scope: "code-admin:repositories:read", want: true},
 		{scope: "code-admin:identity:write", want: true},

@@ -196,3 +196,32 @@ func TestCLIRolloutMembershipIsDeterministicAndMonotonic(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeCLIReissuesOnlySourceRunScope(t *testing.T) {
+	ctx := context.Background()
+	_, users, _, svc, user := deletionServiceFixture(t)
+	home := domain.MasterTenantID
+	user.CompanyId = &home
+	if err := users.UpdateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	svc.codeAdminCLIEnabled = true
+	for _, scope := range []string{"code-admin:runs:create", "code-admin:services:read"} {
+		source := deletionBearer(t, svc, user, func(c jwt.MapClaims) { c["aud"] = domain.CodeAdminAudienceClientID; c["scope"] = scope })
+		in := nativeauth.CLISession{AccessToken: source, IdentityAccessToken: source, TenantID: home, PrincipalTenantID: home, AuthorizedTenants: []string{home}, Profile: "baseline", ExpiresIn: 300, TokenType: "Bearer"}
+		approval, err := svc.ApproveCLISession(ctx, home, &in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := svc.RedeemCLISession(ctx, approval)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, token := range []string{out.AccessToken, out.IdentityAccessToken} {
+			claims, err := svc.ValidateAccessToken(ctx, token, svc.issuerBaseURL, domain.CodeAdminAudienceClientID)
+			if err != nil || claims["scope"] != scope {
+				t.Fatalf("native authority changed, valid=%t", err == nil)
+			}
+		}
+	}
+}
