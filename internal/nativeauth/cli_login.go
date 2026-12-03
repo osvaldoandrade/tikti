@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -17,9 +18,49 @@ import (
 
 const CLIClientID = "code-admin"
 const CLIPolicy = "code-foundry-console-v1"
+const CLITargetTenantClaim = "native_cli_target_tid"
 
 var cliTenant = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 var ErrCLIAuthority = errors.New("console session is not eligible for cli authorization")
+
+// A zero enrollment keeps the existing subject rollout available to all tenants.
+type CLITenantEnrollment struct{ targets map[string]struct{} }
+
+func NewCLITenantEnrollment(ids []string) (CLITenantEnrollment, error) {
+	if ids == nil {
+		return CLITenantEnrollment{}, nil
+	}
+	if len(ids) < 1 || len(ids) > 100 {
+		return CLITenantEnrollment{}, fmt.Errorf("codeAdminCLIAllowedTenants must contain 1 to 100 tenants")
+	}
+	targets := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if !cliTenant.MatchString(id) {
+			return CLITenantEnrollment{}, fmt.Errorf("codeAdminCLIAllowedTenants contains an invalid tenant")
+		}
+		if _, exists := targets[id]; exists {
+			return CLITenantEnrollment{}, fmt.Errorf("codeAdminCLIAllowedTenants contains a duplicate tenant")
+		}
+		targets[id] = struct{}{}
+	}
+	return CLITenantEnrollment{targets: targets}, nil
+}
+
+func (e CLITenantEnrollment) Allows(target string) bool {
+	_, enrolled := e.targets[target]
+	return e.targets == nil || enrolled
+}
+
+// Both CLI bearers are issued for one reviewed target, even when the principal
+// bearer belongs to a different tenant. Older grants did not record this target.
+func (e CLITenantEnrollment) AllowsProjection(claims jwt.MapClaims) bool {
+	value, present := claims[CLITargetTenantClaim]
+	if !present {
+		return e.targets == nil
+	}
+	target, ok := value.(string)
+	return ok && cliTenant.MatchString(target) && e.Allows(target)
+}
 
 type CLIStart struct {
 	ClientID    string `json:"clientId"`
@@ -88,6 +129,7 @@ type CLIBroker struct {
 	IntegrityKey []byte
 	Authority    CLIAuthority
 	Audit        Auditor
+	Enrollment   CLITenantEnrollment
 }
 
 type cliRecord struct {
@@ -140,6 +182,9 @@ func (b *CLIBroker) load(ctx context.Context, kind, id string) (cliRecord, strin
 	if r.ExpiresAt <= b.Store.now().Unix() {
 		return r, "", ErrInvalidGrant
 	}
+	if !b.Enrollment.Allows(r.Start.TenantID) {
+		return cliRecord{}, "", ErrCLIAuthority
+	}
 	return r, raw, nil
 }
 
@@ -152,6 +197,9 @@ func (b *CLIBroker) Start(ctx context.Context, in CLIStart) (string, error) {
 		!strings.HasPrefix(in.RedirectURI, "http://127.0.0.1:") || policy.ValidateRedirect(in.RedirectURI) != nil ||
 		!nativepolicy.ValidState(in.State) || in.Method != "S256" || !nativepolicy.ValidS256Challenge(in.Challenge) {
 		return "", ErrInvalidGrant
+	}
+	if !b.Enrollment.Allows(in.TenantID) {
+		return "", ErrCLIAuthority
 	}
 	return b.save(ctx, "cli-request", cliRecord{Start: in, ExpiresAt: b.Store.now().Add(RequestTTL).Unix()})
 }

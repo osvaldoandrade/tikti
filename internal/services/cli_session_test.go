@@ -134,6 +134,10 @@ func TestCLIUsesDistinctConsoleExchangesForTenantAndPrincipal(t *testing.T) {
 	workloadScope := "code-admin:services:read"
 	principalScope := "code-admin:identity:read"
 	in := nativeauth.CLISession{AccessToken: exchange(target, workloadScope), IdentityAccessToken: exchange(home, principalScope), TokenType: "Bearer", ExpiresIn: 300, TenantID: target, PrincipalTenantID: home, AuthorizedTenants: []string{home, target}, Profile: "baseline"}
+	s.cliTenantEnrollment, err = nativeauth.NewCLITenantEnrollment([]string{target})
+	if err != nil {
+		t.Fatal(err)
+	}
 	approved, err := s.ApproveCLISession(ctx, target, &in)
 	if err != nil {
 		t.Fatal(err)
@@ -146,12 +150,32 @@ func TestCLIUsesDistinctConsoleExchangesForTenantAndPrincipal(t *testing.T) {
 		t.Fatal("collapsed authority across tenants")
 	}
 	w, err := s.ValidateAccessToken(ctx, out.AccessToken, s.issuerBaseURL, domain.CodeAdminAudienceClientID)
-	if err != nil || w["tid"] != target || w["scope"] != workloadScope {
+	if err != nil || w["tid"] != target || w["scope"] != workloadScope || w[nativeauth.CLITargetTenantClaim] != target {
 		t.Fatal("incorrect workload authority", err)
 	}
 	p, err := s.ValidateAccessToken(ctx, out.IdentityAccessToken, s.issuerBaseURL, domain.CodeAdminAudienceClientID)
-	if err != nil || p["tid"] != home || p["scope"] != principalScope {
+	if err != nil || p["tid"] != home || p["scope"] != principalScope || p[nativeauth.CLITargetTenantClaim] != target {
 		t.Fatal("incorrect principal authority", err)
+	}
+	s.cliTenantEnrollment, err = nativeauth.NewCLITenantEnrollment([]string{home})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApproveCLISession(ctx, target, &in); !errors.Is(err, nativeauth.ErrCLIAuthority) {
+		t.Fatal("approved using the enrolled principal instead of the requested target")
+	}
+	if _, err := s.RedeemCLISession(ctx, approved); !errors.Is(err, nativeauth.ErrCLIAuthority) {
+		t.Fatal("redeemed after removing the requested target")
+	}
+	for _, bearer := range []string{out.AccessToken, out.IdentityAccessToken} {
+		if _, err := s.ValidateAccessToken(ctx, bearer, s.issuerBaseURL, domain.CodeAdminAudienceClientID); !errors.Is(err, domain.ErrInvalidToken) {
+			t.Fatal("CLI bearer survived removal of its reviewed target")
+		}
+	}
+	for _, bearer := range []string{in.AccessToken, in.IdentityAccessToken} {
+		if _, err := s.ValidateAccessToken(ctx, bearer, s.issuerBaseURL, domain.CodeAdminAudienceClientID); err != nil {
+			t.Fatal("CLI enrollment invalidated a Console bearer")
+		}
 	}
 }
 

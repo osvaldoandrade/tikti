@@ -45,6 +45,7 @@ type UserService interface {
 
 // userService is the concrete UserService backed by the repository and JWT utilities.
 type userService struct {
+	cliTenantEnrollment               nativeauth.CLITenantEnrollment
 	codeAdminCLIRolloutPercent        int
 	codeAdminCLIEnabled               bool
 	trinoAuthority                    TrinoIdentityAuthority

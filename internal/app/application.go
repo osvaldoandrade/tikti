@@ -52,7 +52,13 @@ type Application struct {
 // NewApplication assembles dependencies (Redis, repository, services) using the provided config.
 func NewApplication(cfg *config.Config) (*Application, error) {
 	cliRolloutPercent := 100
+	var cliEnrollment nativeauth.CLITenantEnrollment
 	if cfg != nil && cfg.CodeAdminCLIEnabled {
+		var err error
+		cliEnrollment, err = nativeauth.NewCLITenantEnrollment(cfg.CodeAdminCLIAllowedTenants)
+		if err != nil {
+			return nil, err
+		}
 		if len(cfg.JwtSecret) < 32 || strings.TrimSpace(cfg.ApiKey) == "" {
 			return nil, fmt.Errorf("CLI login requires service key and strong session key")
 		}
@@ -188,6 +194,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithCurrentPlatformAdministrators(cfg.SAML.PlatformAdministrators),
 		services.WithNativeSAMLClients(nativeClients),
 		services.WithCodeAdminCLI(cfg.CodeAdminCLIEnabled, cliRolloutPercent),
+		services.WithCLITenantEnrollment(cliEnrollment),
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
 	)
 	workloadVerifier, err := newWorkloadTokenVerifier(cfg.WorkloadIdentity)
@@ -286,6 +293,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	engine := newSafeEngine()
 	if cfg.CodeAdminCLIEnabled {
 		broker := &nativeauth.CLIBroker{
+			Enrollment:   cliEnrollment,
 			Store:        nativeauth.NewStore(redisClient, nil),
 			Authority:    userService.(nativeauth.CLIAuthority),
 			IntegrityKey: []byte(cfg.JwtSecret),

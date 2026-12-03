@@ -19,6 +19,7 @@ import (
 
 // Config captures runtime parameters loaded from YAML or the environment.
 type Config struct {
+	CodeAdminCLIAllowedTenants              []string                   `yaml:"codeAdminCLIAllowedTenants"`
 	CodeAdminCLIRolloutPercent              *int                       `yaml:"codeAdminCLIRolloutPercent"`
 	CodeAdminCLIEnabled                     bool                       `yaml:"codeAdminCLIEnabled"`
 	Port                                    int                        `yaml:"port"`
@@ -458,6 +459,33 @@ func normalizeTrustedProxyCIDRs(values []string) ([]string, error) {
 	}
 	sort.Strings(result)
 	return result, nil
+}
+
+// YAML normally interprets an explicit null as an omitted slice and coerces numbers
+// to strings. Neither is a safe interpretation of an enabled CLI enrollment policy.
+func (c *Config) UnmarshalYAML(node *yaml.Node) error {
+	type plain Config
+	if err := node.Decode((*plain)(c)); err != nil || !c.CodeAdminCLIEnabled {
+		return err
+	}
+	var raw struct {
+		Tenants yaml.Node `yaml:"codeAdminCLIAllowedTenants"`
+	}
+	if err := node.Decode(&raw); err != nil {
+		return err
+	}
+	if raw.Tenants.Kind == 0 {
+		return nil
+	}
+	if raw.Tenants.Kind != yaml.SequenceNode {
+		return fmt.Errorf("codeAdminCLIAllowedTenants must be a list of tenant IDs")
+	}
+	for _, id := range raw.Tenants.Content {
+		if id.Kind != yaml.ScalarNode || id.ShortTag() != "!!str" {
+			return fmt.Errorf("codeAdminCLIAllowedTenants entries must be strings")
+		}
+	}
+	return nil
 }
 
 // LoadConfig reads a YAML file, expands environment variables, and returns Config defaults.

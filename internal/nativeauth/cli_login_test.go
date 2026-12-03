@@ -3,10 +3,12 @@ package nativeauth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
 )
 
@@ -134,9 +136,58 @@ func TestCodeAdminCLIConsentAndRedemption(t *testing.T) {
 		t.Fatal("record modification accepted")
 	}
 	token.Code = issue()
+	request, err := b.Start(ctx, start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &CLISession{AccessToken: "sentinel-source-token"}
+	preview, err := b.Preview(ctx, CLIPreviewRequest{Request: request, Session: session})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Enrollment, err = NewCLITenantEnrollment([]string{"other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Inspect(ctx, request); !errors.Is(err, ErrCLIAuthority) {
+		t.Fatal("inspected a request after its tenant left enrollment")
+	}
+	if _, err := b.Preview(ctx, CLIPreviewRequest{Request: request, Session: session}); !errors.Is(err, ErrCLIAuthority) {
+		t.Fatal("previewed a request after its tenant left enrollment")
+	}
+	if _, err := b.Consent(ctx, CLIConsent{Request: request, ApprovalID: preview.ApprovalID, Decision: "approve", Session: session}); !errors.Is(err, ErrCLIAuthority) {
+		t.Fatal("approved a request after its tenant left enrollment")
+	}
+	if _, err := b.Redeem(ctx, token); !errors.Is(err, ErrCLIAuthority) {
+		t.Fatal("redeemed an outstanding code for a removed tenant")
+	}
+	b.Enrollment = CLITenantEnrollment{}
+	token.Code = issue()
 	*now = now.Add(61 * time.Second)
 	if _, err := b.Redeem(ctx, token); !errors.Is(err, ErrInvalidGrant) {
 		t.Fatal("expired code accepted")
+	}
+}
+
+func TestCLIEnrollmentRequiresCanonicalBoundedTargetsAndProjections(t *testing.T) {
+	ids := make([]string, 101)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("tenant-%d", i)
+	}
+	if _, err := NewCLITenantEnrollment(ids); err == nil {
+		t.Fatal("accepted 101 targets")
+	}
+	enrolled, err := NewCLITenantEnrollment(ids[:100])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, claims := range []jwt.MapClaims{{}, {CLITargetTenantClaim: 1}, {CLITargetTenantClaim: "Tenant-0"}, {CLITargetTenantClaim: "other"}} {
+		if enrolled.AllowsProjection(claims) {
+			t.Fatal("restricted enrollment accepted an unbound projection")
+		}
+	}
+	if !enrolled.AllowsProjection(jwt.MapClaims{CLITargetTenantClaim: "tenant-99"}) || !(CLITenantEnrollment{}).AllowsProjection(jwt.MapClaims{}) {
+		t.Fatal("enrolled or legacy projection refused")
 	}
 }
 

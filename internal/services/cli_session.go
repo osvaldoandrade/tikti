@@ -20,6 +20,10 @@ func WithCodeAdminCLI(enabled bool, percent int) UserServiceOption {
 	return func(s *userService) { s.codeAdminCLIEnabled = enabled; s.codeAdminCLIRolloutPercent = percent }
 }
 
+func WithCLITenantEnrollment(targets nativeauth.CLITenantEnrollment) UserServiceOption {
+	return func(s *userService) { s.cliTenantEnrollment = targets }
+}
+
 // The stable, domain-separated bucket keeps a principal in all later rollout stages.
 func cliRolloutBucket(subject string) uint64 {
 	digest := sha256.Sum256([]byte("code-admin-cli-rollout-v1\x00" + subject))
@@ -63,7 +67,7 @@ func (s *userService) cliSource(ctx context.Context, raw, tenant string) (jwt.Ma
 func (s *userService) ApproveCLISession(ctx context.Context, tenant string, session *nativeauth.CLISession) (nativeauth.CLIApproval, error) {
 	var a nativeauth.CLIApproval
 	deny := nativeauth.ErrCLIAuthority
-	if session == nil || session.TenantID != tenant || session.Profile != "baseline" ||
+	if session == nil || session.TenantID != tenant || !s.cliTenantEnrollment.Allows(tenant) || session.Profile != "baseline" ||
 		session.TokenType != "Bearer" || session.ExpiresIn < 1 || len(session.AuthorizedTenants) > 100 ||
 		!slices.Contains(session.AuthorizedTenants, tenant) {
 		return a, deny
@@ -119,7 +123,7 @@ func (s *userService) ApproveCLISession(ctx context.Context, tenant string, sess
 	}, nil
 }
 
-func (s *userService) issueCLIProjection(ctx context.Context, projection jwt.MapClaims, deadline int64) (string, error) {
+func (s *userService) issueCLIProjection(ctx context.Context, projection jwt.MapClaims, target string, deadline int64) (string, error) {
 	sourceExpiry, err := projection.GetExpirationTime()
 	if err != nil || sourceExpiry == nil || deadline > sourceExpiry.Unix() || deadline <= time.Now().Unix() {
 		return "", nativeauth.ErrCLIAuthority
@@ -130,6 +134,7 @@ func (s *userService) issueCLIProjection(ctx context.Context, projection jwt.Map
 	claims["exp"] = deadline
 	claims["native_client_id"] = nativeauth.CLIClientID
 	claims["native_policy"] = nativeauth.CLIPolicy
+	claims[nativeauth.CLITargetTenantClaim] = target
 	key, err := s.getRSAPrivateKey()
 	if err != nil {
 		return "", nativeauth.ErrUnavailable
@@ -150,16 +155,17 @@ func (s *userService) issueCLIProjection(ctx context.Context, projection jwt.Map
 
 func (s *userService) RedeemCLISession(ctx context.Context, a nativeauth.CLIApproval) (nativeauth.CLISession, error) {
 	var result nativeauth.CLISession
-	if !s.cliCohortEligible(claimStringValue(a.Workload, "sub")) {
+	if !s.cliTenantEnrollment.Allows(a.TenantID) || claimStringValue(a.Workload, "tid") != a.TenantID ||
+		claimStringValue(a.Identity, "tid") != a.PrincipalTenantID || !s.cliCohortEligible(claimStringValue(a.Workload, "sub")) {
 		return result, nativeauth.ErrCLIAuthority
 	}
-	access, err := s.issueCLIProjection(ctx, a.Workload, a.ExpiresAt)
+	access, err := s.issueCLIProjection(ctx, a.Workload, a.TenantID, a.ExpiresAt)
 	if err != nil {
 		return result, err
 	}
 	identity := access
 	if a.PrincipalTenantID != a.TenantID {
-		identity, err = s.issueCLIProjection(ctx, a.Identity, a.ExpiresAt)
+		identity, err = s.issueCLIProjection(ctx, a.Identity, a.TenantID, a.ExpiresAt)
 		if err != nil {
 			return result, err
 		}
@@ -182,7 +188,8 @@ func cliLoginMethods(methods []string) bool {
 }
 
 func (s *userService) validateCLIProjection(ctx context.Context, u *domain.User, c jwt.MapClaims) error {
-	if !s.cliCohortEligible(u.Id) || claimStringValue(c, "native_policy") != nativeauth.CLIPolicy || claimStringValue(c, "aud") != domain.CodeAdminAudienceClientID {
+	if !s.cliCohortEligible(u.Id) || !s.cliTenantEnrollment.AllowsProjection(c) ||
+		claimStringValue(c, "native_policy") != nativeauth.CLIPolicy || claimStringValue(c, "aud") != domain.CodeAdminAudienceClientID {
 		return domain.ErrInvalidToken
 	}
 	methods, valid := canonicalAuthenticationMethods(c)
