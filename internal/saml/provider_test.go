@@ -180,12 +180,6 @@ func signedSAMLResponse(t *testing.T, provider *CrewjamProvider) (string, Valida
 		UserName:   "user@example.com",
 		UserEmail:  "user@example.com",
 		ExpireTime: time.Now().UTC().Add(30 * time.Minute),
-		CustomAttributes: []crewjamsaml.Attribute{{
-			Name: "mail",
-			Values: []crewjamsaml.AttributeValue{{
-				Type: "xs:string", Value: "user@example.com",
-			}},
-		}},
 	}); err != nil {
 		t.Fatalf("make assertion: %v", err)
 	}
