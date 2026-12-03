@@ -25,12 +25,12 @@ func WithCLITenantEnrollment(targets nativeauth.CLITenantEnrollment) UserService
 }
 
 // The stable, domain-separated bucket keeps a principal in all later rollout stages.
-func cliRolloutBucket(subject string) uint64 {
+func cliRolloutBucket(subject string) int {
 	digest := sha256.Sum256([]byte("code-admin-cli-rollout-v1\x00" + subject))
-	return binary.BigEndian.Uint64(digest[:8]) % 100
+	return int(binary.BigEndian.Uint64(digest[:8]) % 100)
 }
 func (s *userService) cliCohortEligible(subject string) bool {
-	return s.codeAdminCLIEnabled && subject != "" && s.codeAdminCLIRolloutPercent >= 1 && s.codeAdminCLIRolloutPercent <= 100 && int(cliRolloutBucket(subject)) < s.codeAdminCLIRolloutPercent
+	return s.codeAdminCLIEnabled && subject != "" && s.codeAdminCLIRolloutPercent >= 1 && s.codeAdminCLIRolloutPercent <= 100 && cliRolloutBucket(subject) < s.codeAdminCLIRolloutPercent
 }
 
 func (s *userService) cliSource(ctx context.Context, raw, tenant string) (jwt.MapClaims, error) {

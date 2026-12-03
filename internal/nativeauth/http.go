@@ -244,6 +244,7 @@ const consentStyle = `:root{color-scheme:dark}*{box-sizing:border-box}body{margi
 var consentTemplate = template.Must(template.New("consent").Parse(`<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Entrar em {{.App}}</title><style>` + consentStyle + `</style><main><h1>Entrar em {{.App}}</h1><p>Conta: {{.Email}}</p><p>Organização: {{.Tenant}} ({{.TenantID}})</p><p>Ao continuar, esta aplicação poderá:</p><ul>{{range .Permissions}}<li>{{.}}</li>{{end}}</ul><form action="/identity/v1/native/consent" method="post"><input type="hidden" name="request" value="{{.Request}}"><input type="hidden" name="csrf" value="{{.CSRF}}"><button name="decision" value="approve" type="submit">Continuar para {{.App}}</button> <button name="decision" value="deny" type="submit">Cancelar</button></form></main></html>`))
 
 func permissionLabels(scopes []string) []string {
+	// #nosec G101 -- keys are public OAuth scope names and values are the Portuguese consent labels displayed to users.
 	labels := map[string]string{
 		"code-forge-desktop:session": "Manter sua sessão no Code Forge", "code-forge:access": "Acessar sua organização no Code Forge",
 		"code-forge:workspace:read": "Consultar arquivos e iniciativas", "code-forge:workspace:write": "Criar e editar arquivos e iniciativas",

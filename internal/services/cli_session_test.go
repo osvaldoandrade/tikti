@@ -180,14 +180,14 @@ func TestCLIUsesDistinctConsoleExchangesForTenantAndPrincipal(t *testing.T) {
 }
 
 func TestCLIRolloutMembershipIsDeterministicAndMonotonic(t *testing.T) {
-	for subject, want := range map[string]uint64{"operator": 9, "ordinary-user": 62, "federated-user": 85} {
+	for subject, want := range map[string]int{"operator": 9, "ordinary-user": 62, "federated-user": 85} {
 		bucket := cliRolloutBucket(subject)
 		if bucket != want {
 			t.Fatalf("wrong stable bucket %d", bucket)
 		}
 		for percent := 1; percent <= 100; percent++ {
 			s := &userService{codeAdminCLIEnabled: true, codeAdminCLIRolloutPercent: percent}
-			if got := s.cliCohortEligible(subject); got != (int(bucket) < percent) {
+			if got := s.cliCohortEligible(subject); got != (bucket < percent) {
 				t.Fatalf("percent %d bucket %d", percent, bucket)
 			}
 			if s.cliCohortEligible("") {

@@ -31,7 +31,7 @@ func (c *Config) ValidateNativeSAML() error {
 		(issuer.Path != "" && issuer.Path != "/") {
 		return fmt.Errorf("native SAML requires an HTTPS issuer origin")
 	}
-	cookie := &http.Cookie{Name: c.SAML.ACS.CookieName, Path: "/", Secure: true, HttpOnly: true}
+	cookie := &http.Cookie{Name: c.SAML.ACS.CookieName, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode}
 	if !c.SAML.ACS.CookieSecure || !c.SAML.ACS.CookieHTTPOnly || c.SAML.ACS.CookieDomain != "" || cookie.Valid() != nil {
 		return fmt.Errorf("native SAML requires a valid host-only secure HttpOnly SAML session cookie")
 	}
