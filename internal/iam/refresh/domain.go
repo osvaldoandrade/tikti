@@ -1,0 +1,38 @@
+// Package refresh implements rotating refresh tokens with reuse detection
+// (spec: docs/iam/05-refresh-tokens.md).
+package refresh
+
+import (
+	"errors"
+	"time"
+)
+
+// Errors returned by the use cases.
+var (
+	ErrInvalidGrant      = errors.New("invalid refresh token")
+	ErrConcurrentRefresh = errors.New("refresh token was rotated concurrently")
+	ErrUnavailable       = errors.New("refresh authority unavailable")
+	ErrConflict          = errors.New("refresh family changed concurrently")
+)
+
+// Family is one chain of rotated refresh tokens for a single session.
+type Family struct {
+	ID             string    `json:"id"`
+	UserID         string    `json:"userId"`
+	SessionID      string    `json:"sessionId,omitempty"`
+	AMR            []string  `json:"amr,omitempty"`
+	TokenVersion   int       `json:"tokenVersion"`
+	CreatedAt      time.Time `json:"createdAt"`
+	AbsoluteExpiry time.Time `json:"absoluteExpiry"`
+	IdleExpiry     time.Time `json:"idleExpiry"`
+	Generation     int       `json:"generation"`
+	CurrentHash    []byte    `json:"currentHash"`
+	PreviousHash   []byte    `json:"previousHash,omitempty"`
+	RotatedAt      time.Time `json:"rotatedAt,omitempty"`
+	Revision       int       `json:"revision"`
+}
+
+// Live reports whether the family can still be used at now.
+func (f *Family) Live(now time.Time) bool {
+	return now.Before(f.AbsoluteExpiry) && now.Before(f.IdleExpiry)
+}

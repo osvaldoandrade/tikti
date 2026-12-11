@@ -465,8 +465,8 @@ func TestUserService_LookupAndUserMutations(t *testing.T) {
 	}
 
 	repo.updateUserFn = func(ctx context.Context, user *domain.User) error { return nil }
-	if _, err := svc.UpdateUser(context.Background(), domain.UpdateReq{IdToken: tok, Password: "short"}); err != domain.ErrInvalidArgument {
-		t.Fatalf("expected weak password rejection, got %v", err)
+	if _, err := svc.UpdateUser(context.Background(), domain.UpdateReq{IdToken: tok, Password: "short"}); !errors.Is(err, domain.ErrInvalidArgument) || passwordRejectionReason(err) != "length" {
+		t.Fatalf("expected weak password rejection with reason length, got %v", err)
 	}
 	ur, err := svc.UpdateUser(context.Background(), domain.UpdateReq{IdToken: tok, Email: "new@x.com", Password: "permanent-1234"})
 	if err != nil {

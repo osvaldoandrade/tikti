@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
@@ -86,4 +87,30 @@ func parseArgon2idHash(encoded string) (argon2idParameters, error) {
 		return argon2idParameters{}, errors.New("invalid Argon2id hash")
 	}
 	return parameters, nil
+}
+
+// Argon2id parameters for newly produced hashes. They sit at the lower
+// bound accepted by parseArgon2idHash (OWASP 2024: m=64 MiB, t=3, p=4).
+const (
+	argon2idMemoryKiB   = 64 * 1024
+	argon2idIterations  = 3
+	argon2idParallelism = 4
+	argon2idSaltBytes   = 16
+	argon2idKeyBytes    = 32
+)
+
+// HashPasswordArgon2id returns a PHC-encoded Argon2id hash.
+func HashPasswordArgon2id(password string) (string, error) {
+	salt := make([]byte, argon2idSaltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	key := argon2.IDKey([]byte(password), salt, argon2idIterations, argon2idMemoryKiB, argon2idParallelism, argon2idKeyBytes)
+	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", argon2idMemoryKiB, argon2idIterations, argon2idParallelism,
+		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
+}
+
+// IsArgon2idHash reports whether encoded is an Argon2id PHC hash.
+func IsArgon2idHash(encoded string) bool {
+	return strings.HasPrefix(strings.TrimSpace(encoded), "$argon2id$")
 }

@@ -1,0 +1,115 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	miniredis "github.com/alicebob/miniredis/v2"
+	"github.com/go-redis/redis/v8"
+
+	"github.com/osvaldoandrade/tikti/internal/services"
+)
+
+func newService(t *testing.T, max int) (*Service, *miniredis.Miniredis) {
+	t.Helper()
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	svc, err := NewService(NewRedisStore(client), nil, max)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, mini
+}
+
+func start(t *testing.T, svc *Service, user string) string {
+	t.Helper()
+	id, err := svc.Start(context.Background(), services.SessionStart{UserID: user, AMR: []string{"pwd"}, ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestSessionLifecycle(t *testing.T) {
+	svc, _ := newService(t, 10)
+	ctx := context.Background()
+	a, b, c := start(t, svc, "alice"), start(t, svc, "alice"), start(t, svc, "alice")
+	other := start(t, svc, "bob")
+	for _, id := range []string{a, b, c} {
+		if ok, _ := svc.Active(ctx, "alice", id); !ok {
+			t.Fatalf("session %s inactive", id)
+		}
+	}
+	if ok, _ := svc.Active(ctx, "alice", other); ok {
+		t.Fatal("another user's session accepted")
+	}
+	if ok, _ := svc.Active(ctx, "alice", "not-a-session"); ok {
+		t.Fatal("malformed id accepted")
+	}
+	list, _ := svc.List(ctx, "alice", b)
+	if len(list) != 3 || !list[1].Current && !list[0].Current && !list[2].Current {
+		t.Fatalf("list %+v", list)
+	}
+	if err := svc.Revoke(ctx, "alice", other, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("revoked another user's session: %v", err)
+	}
+	if err := svc.Revoke(ctx, "alice", a, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := svc.Active(ctx, "alice", a); ok {
+		t.Fatal("revoked session still active")
+	}
+	if n, err := svc.RevokeOthers(ctx, "alice", b, "alice"); err != nil || n != 1 {
+		t.Fatalf("revoke others: %d %v", n, err)
+	}
+	if ok, _ := svc.Active(ctx, "alice", b); !ok {
+		t.Fatal("kept session revoked")
+	}
+	if ok, _ := svc.Active(ctx, "bob", other); !ok {
+		t.Fatal("other user's session affected")
+	}
+}
+
+func TestSessionCapEvictsOldest(t *testing.T) {
+	svc, _ := newService(t, 2)
+	first := start(t, svc, "alice")
+	time.Sleep(time.Millisecond)
+	start(t, svc, "alice")
+	time.Sleep(time.Millisecond)
+	start(t, svc, "alice")
+	if ok, _ := svc.Active(context.Background(), "alice", first); ok {
+		t.Fatal("oldest session survived the cap")
+	}
+	list, _ := svc.List(context.Background(), "alice", "")
+	if len(list) != 2 {
+		t.Fatalf("expected 2 sessions, got %d", len(list))
+	}
+}
+
+func TestSessionExpiryAndTenantVersion(t *testing.T) {
+	svc, mini := newService(t, 10)
+	ctx := context.Background()
+	id := start(t, svc, "alice")
+	mini.FastForward(2 * time.Hour)
+	if ok, _ := svc.Active(ctx, "alice", id); ok {
+		t.Fatal("expired session active")
+	}
+	if list, _ := svc.List(ctx, "alice", ""); len(list) != 0 {
+		t.Fatal("expired session listed")
+	}
+	if v, _ := svc.TenantVersion(ctx, "alice", "acme"); v != 0 {
+		t.Fatal("initial tenant version must be 0")
+	}
+	if v, err := svc.RevokeTenant(ctx, "alice", "acme"); err != nil || v != 1 {
+		t.Fatalf("revoke tenant: %d %v", v, err)
+	}
+	if v, _ := svc.TenantVersion(ctx, "alice", "globex"); v != 0 {
+		t.Fatal("tenant revocation leaked to another tenant")
+	}
+	if _, err := svc.Start(ctx, services.SessionStart{UserID: "alice", ExpiresAt: time.Now().Add(-time.Minute)}); err == nil {
+		t.Fatal("expired session started")
+	}
+}
