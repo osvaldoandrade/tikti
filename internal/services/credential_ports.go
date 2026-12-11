@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"log"
 
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -71,4 +72,34 @@ func checkNewPasswordShape(candidate string) error {
 		return passwordLengthError{}
 	}
 	return nil
+}
+
+// PasswordUpgrader migrates verifiers to a stronger algorithm after a
+// successful password check (docs/iam/06-credential-hardening.md §2.5).
+type PasswordUpgrader interface {
+	NeedsUpgrade(encoded string) bool
+	Upgrade(password string) (string, error)
+}
+
+// WithPasswordUpgrader enables transparent rehashing on sign-in.
+func WithPasswordUpgrader(upgrader PasswordUpgrader) UserServiceOption {
+	return func(s *userService) { s.passwordUpgrader = upgrader }
+}
+
+// upgradePassword rehashes best-effort: the directory revision CAS makes a
+// concurrent change (suspension, revocation, password change) win, and the
+// sign-in never fails because of the upgrade.
+func (s *userService) upgradePassword(ctx context.Context, u *domain.User, password string) {
+	if s.passwordUpgrader == nil || u == nil || u.PasswordChangeRequired || !s.passwordUpgrader.NeedsUpgrade(u.Password) {
+		return
+	}
+	upgraded, err := s.passwordUpgrader.Upgrade(password)
+	if err != nil {
+		return
+	}
+	next := *u
+	next.Password = upgraded
+	if err := s.repo.UpdateUser(ctx, &next); err != nil {
+		log.Printf("credential: password rehash skipped for %s: %v", u.Id, err)
+	}
 }

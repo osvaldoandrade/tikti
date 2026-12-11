@@ -15,6 +15,7 @@ const redisPrefix = "iam:session:v1:"
 func sessionKey(id string) string              { return redisPrefix + "s:" + id }
 func userKey(userID string) string             { return redisPrefix + "u:" + userID }
 func tenantKey(userID, tenantID string) string { return redisPrefix + "tv:" + userID + ":" + tenantID }
+func lastKey(userID string) string             { return redisPrefix + "last:" + userID }
 
 // RedisStore implements Store.
 type RedisStore struct{ client redis.UniversalClient }
@@ -36,6 +37,7 @@ func (r *RedisStore) Create(ctx context.Context, session Session, maxPerUser int
 	pipe.Set(ctx, sessionKey(session.ID), raw, ttl)
 	pipe.ZAdd(ctx, userKey(session.UserID), &redis.Z{Score: float64(session.CreatedAt.UnixNano()), Member: session.ID})
 	pipe.ZRemRangeByScore(ctx, userKey(session.UserID), "-inf", strconv.FormatInt(time.Now().Add(-24*time.Hour).UnixNano(), 10))
+	pipe.Set(ctx, lastKey(session.UserID), session.CreatedAt.UTC().Format(time.RFC3339Nano), 0)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return err
 	}
@@ -167,4 +169,14 @@ func (r *RedisStore) TenantVersion(ctx context.Context, userID, tenantID string)
 // IncrementTenantVersion implements Store.
 func (r *RedisStore) IncrementTenantVersion(ctx context.Context, userID, tenantID string) (int64, error) {
 	return r.client.Incr(ctx, tenantKey(userID, tenantID)).Result()
+}
+
+// LastSignIn returns the creation time of the user's most recent session.
+func (r *RedisStore) LastSignIn(ctx context.Context, userID string) (time.Time, bool) {
+	raw, err := r.client.Get(ctx, lastKey(userID)).Result()
+	if err != nil {
+		return time.Time{}, false
+	}
+	at, err := time.Parse(time.RFC3339Nano, raw)
+	return at, err == nil
 }

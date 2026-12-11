@@ -368,6 +368,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err := setupIAMFeatures(engine, cfg, iamDependencies{
 		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
 		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate, userRepo: userRepo,
+		directory: directoryService, background: context.Background(),
 		audit: auditSink, auditChain: auditChain, sessions: sessionService, refresh: refreshService,
 	}); err != nil {
 		_ = redisClient.Close()
