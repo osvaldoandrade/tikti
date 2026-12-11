@@ -32,13 +32,17 @@ Related: `internal/services/authentication_rate_limit.go`, IAM-03 (audit)
    * optional breach screening via k-anonymity range queries (only the first
      5 hex characters of the SHA-1 leave the process), fail-open by default.
 4. Every lock, spray block and policy rejection is audited (no secrets).
+5. **Transparent rehash** (`passwordPolicy.rehashToArgon2id`): after a
+   successful password sign-in a bcrypt verifier is replaced by Argon2id
+   (PHC, m=64 MiB, t=3, p=4 — the lower bound already accepted by
+   `utils.ValidatePasswordHash`). The write goes through the directory
+   revision CAS, so a concurrent suspension or password change wins and the
+   rehash is simply skipped; `tokenVersion` is untouched (no logout).
+   Accounts with `passwordChangeRequired` are never rehashed because the
+   temporary-password rotation requires bcrypt cost-10 verifiers.
 
 Non-goals
 
-* **Rehash bcrypt → Argon2id on login** is deliberately excluded: the identity
-  directory requires bcrypt cost-10 verifiers (`ChangeTemporaryPassword`,
-  repository invariants), so changing the stored format needs a directory
-  migration first. Tracked as a follow-up.
 * Composition rules (symbols/upper case), which 800-63B advises against.
 
 ## 3. Architecture
@@ -88,6 +92,7 @@ iam:
       minLength: 12           # 12..64
       historySize: 5          # 0..24
       blocklistFile: ""       # optional newline-separated extra entries
+      rehashToArgon2id: false   # 64 MiB per upgraded sign-in
       breachCheck:
         enabled: false
         rangeUrl: https://api.pwnedpasswords.com/range/

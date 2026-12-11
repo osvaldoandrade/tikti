@@ -43,6 +43,7 @@ type Service struct {
 	policy     Policy
 	now        func() time.Time
 	random     io.Reader
+	webauthn   *webauthnFactor
 }
 
 // Option customizes a Service.
@@ -83,15 +84,12 @@ func (s *Service) BeginSignIn(ctx context.Context, user *domain.User) (*domain.M
 		return nil, err
 	}
 	switch {
-	case enrollment != nil && enrollment.Activated:
+	case enrollment.Enrolled():
 		id, err := s.newChallenge(ctx, PurposeSignIn, user)
 		if err != nil {
 			return nil, err
 		}
-		methods := []string{MethodTOTP}
-		if len(enrollment.RecoveryCodes) > 0 {
-			methods = append(methods, MethodRecoveryCode)
-		}
+		methods := s.methods(enrollment)
 		return &domain.MFAChallengeError{Kind: domain.MFAChallengeRequired, Credential: id, Methods: methods}, nil
 	case s.requiredFor(user):
 		id, err := s.newChallenge(ctx, PurposeEnroll, user)
@@ -150,7 +148,12 @@ func (s *Service) Finalize(ctx context.Context, challengeID, method, code string
 	if err := s.throttle(ctx, challenge.UserID); err != nil {
 		return nil, err
 	}
-	amr, err := s.verifyFactor(ctx, challenge.UserID, method, code)
+	var amr []string
+	if method == MethodWebAuthn {
+		amr, err = s.verifyWebAuthn(ctx, challengeID, challenge.UserID, code)
+	} else {
+		amr, err = s.verifyFactor(ctx, challenge.UserID, method, code)
+	}
 	if err != nil {
 		if errors.Is(err, ErrInvalidCode) {
 			if attempts, recordErr := s.challenges.RecordFailure(ctx, challengeID); recordErr == nil && attempts >= maxChallengeAttempts {
@@ -179,11 +182,14 @@ func (s *Service) verifyFactor(ctx context.Context, userID, method, code string)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	if enrollment == nil || !enrollment.Activated {
+	if !enrollment.Enrolled() {
 		return nil, ErrNotEnrolled
 	}
 	switch method {
 	case MethodTOTP, "":
+		if !enrollment.Activated {
+			return nil, ErrInvalidCode
+		}
 		if err := s.acceptTOTP(ctx, enrollment, code); err != nil {
 			return nil, err
 		}
@@ -229,13 +235,11 @@ func (s *Service) Status(ctx context.Context, user *domain.User) (*Status, error
 		return nil, ErrUnavailable
 	}
 	status := &Status{Methods: []string{}, Required: s.requiredFor(user)}
-	if enrollment != nil && enrollment.Activated {
+	if enrollment.Enrolled() {
 		status.Enrolled = true
-		status.Methods = append(status.Methods, MethodTOTP)
+		status.Methods = s.methods(enrollment)
 		status.RecoveryCodesRemaining = len(enrollment.RecoveryCodes)
-		if status.RecoveryCodesRemaining > 0 {
-			status.Methods = append(status.Methods, MethodRecoveryCode)
-		}
+		status.Authenticators = authenticatorViews(enrollment)
 	}
 	return status, nil
 }
@@ -257,10 +261,11 @@ func (s *Service) StartEnrollment(ctx context.Context, user *domain.User) (*Enro
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	enrollment := &Enrollment{UserID: user.Id, TOTPSealed: sealed, UpdatedAt: s.now().UTC()}
+	enrollment := &Enrollment{UserID: user.Id}
 	if existing != nil {
-		enrollment.Revision = existing.Revision
+		enrollment = existing // keep WebAuthn credentials and recovery codes
 	}
+	enrollment.TOTPSealed, enrollment.Activated, enrollment.UpdatedAt = sealed, false, s.now().UTC()
 	if err := s.store.Save(ctx, enrollment); err != nil {
 		return nil, err
 	}
@@ -290,13 +295,16 @@ func (s *Service) Activate(ctx context.Context, user *domain.User, code string) 
 	if matched < 0 {
 		return nil, ErrInvalidCode
 	}
-	codes, hashes, err := s.newRecoveryCodes(user.Id)
-	if err != nil {
-		return nil, err
+	var codes []string
+	if len(enrollment.RecoveryCodes) == 0 {
+		var hashes [][]byte
+		if codes, hashes, err = s.newRecoveryCodes(user.Id); err != nil {
+			return nil, err
+		}
+		enrollment.RecoveryCodes = hashes
 	}
 	enrollment.Activated = true
 	enrollment.LastStep = matched
-	enrollment.RecoveryCodes = hashes
 	enrollment.UpdatedAt = s.now().UTC()
 	if err := s.store.Save(ctx, enrollment); err != nil {
 		return nil, err
@@ -456,4 +464,18 @@ func constantTimeEqual(a, b []byte) bool {
 func challengeKey(id string) string {
 	sum := sha256.Sum256([]byte(id))
 	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func (s *Service) methods(enrollment *Enrollment) []string {
+	methods := []string{}
+	if enrollment.Activated {
+		methods = append(methods, MethodTOTP)
+	}
+	if len(enrollment.WebAuthn) > 0 && s.webauthn != nil {
+		methods = append(methods, MethodWebAuthn)
+	}
+	if len(enrollment.RecoveryCodes) > 0 {
+		methods = append(methods, MethodRecoveryCode)
+	}
+	return methods
 }
