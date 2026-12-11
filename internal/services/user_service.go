@@ -1811,27 +1811,8 @@ func (s *userService) ResetPassword(ctx context.Context, req domain.ResetPwdReq)
 	if u == nil {
 		return domain.ErrNotFound
 	}
-	if !passwordCredentialEligible(u) {
-		return domain.ErrNotFound
-	}
-	if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: u.Id, Email: u.Email, CurrentHash: u.Password}, newPassword); err != nil {
-		return err
-	}
-	hash, hashErr := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if hashErr != nil {
-		return domain.ErrInvalidArgument
-	}
-	previousHash := u.Password
-	u.Password = string(hash)
-	u.PasswordChangeRequired = false
-	u.TokenVersion++
-	if e3 := s.repo.UpdateUser(ctx, u); e3 != nil {
-		return e3
-	}
-	if s.passwordPolicy != nil && previousHash != "" {
-		s.passwordPolicy.Replaced(ctx, u.Id, previousHash)
-	}
-	return nil
+	_, err := s.SetRecoveredPassword(ctx, u, newPassword)
+	return err
 }
 
 func passwordCredentialEligible(user *domain.User) bool {

@@ -370,6 +370,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate, userRepo: userRepo,
 		directory: directoryService, background: context.Background(),
 		audit: auditSink, auditChain: auditChain, sessions: sessionService, refresh: refreshService,
+		credentialGuard: credentialGuardOf(credentials),
 	}); err != nil {
 		_ = redisClient.Close()
 		return nil, err

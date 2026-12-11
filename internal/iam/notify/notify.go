@@ -1,0 +1,40 @@
+// Package notify publishes identity notification events (spec:
+// docs/iam/10-account-recovery.md). Tikti never sends e-mail itself; a
+// notification worker consumes the events.
+package notify
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// Event types (stable API values).
+const (
+	TypePasswordResetRequested     = "identity.password_reset.requested"
+	TypePasswordChanged            = "identity.password_changed"
+	TypeEmailVerificationRequested = "identity.email_verification.requested"
+)
+
+// Event is one notification. ActionURL is the only field that may carry a
+// one-time code, and only inside its fragment.
+type Event struct {
+	EventID    string    `json:"eventId"`
+	Type       string    `json:"type"`
+	OccurredAt time.Time `json:"occurredAt"`
+	TenantID   string    `json:"tenantId,omitempty"`
+	UserID     string    `json:"userId"`
+	Email      string    `json:"email"`
+	ActionURL  string    `json:"actionUrl,omitempty"`
+	ExpiresAt  time.Time `json:"expiresAt,omitzero"`
+}
+
+// Publisher delivers events. Implementations must be safe for concurrent use
+// and must never log the event body (it may carry a code).
+type Publisher interface {
+	Publish(ctx context.Context, event Event) error
+}
+
+// ErrUnavailable reports a delivery failure without details that could leak
+// the payload.
+var ErrUnavailable = errors.New("notification delivery unavailable")
