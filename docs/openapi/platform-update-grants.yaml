@@ -9,7 +9,10 @@ info:
     path is NOT registered, even with platformUpdateGrants.enabled. Phase 2
     mounts it behind the API's machine credential; browser sessions never
     call it. The caller must treat any non-200 status, timeout or
-    undecodable body as "not granted".
+    undecodable body as "not granted". With an authentication object the
+    lookup also proves recent authentication (ADR-0031 §1 "Fresh
+    sessions"); the API sends it when it accepts an apply or a rollback and
+    on every license change, and omits it on stage re-checks.
 x-tikti-route-status: unregistered (CFP-121 Phase 2 registers it)
 paths:
   /v1/internal/platform-update-grants/lookup:
@@ -17,9 +20,17 @@ paths:
       operationId: lookupPlatformUpdateGrant
       summary: Is this principal explicitly granted this role on this scope?
       description: >-
-        Reads only explicit grant records. No tenant role, membership, group
-        or platform-admin privilege implies a grant. Every failure answers
-        granted=false without a grant ID or grantor.
+        Reads only explicit grant records. No tenant role, membership, group,
+        JIT elevation or platform-admin privilege implies a grant. Every
+        failure answers granted=false without a grant ID or grantor. When
+        the request carries authentication, granted also requires that the
+        principal authenticated in that live session within the installation's
+        window (default 15 minutes) and, unless the installation opted out,
+        with MFA (amr "mfa"); this is read from the session registry and the
+        user record, never from token iat. If the grant is valid and only
+        that proof fails, the answer is granted=false with
+        stepUpRequired=true: the principal signs in again and the caller
+        retries with the new session.
       requestBody:
         required: true
         content:
@@ -91,6 +102,28 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        authentication:
+          $ref: '#/components/schemas/Authentication'
+    Authentication:
+      description: >-
+        The bearer the API verified for the principal: its sid and ver
+        claims. Both are required; a bearer without sid predates the session
+        registry and gets stepUpRequired.
+      type: object
+      additionalProperties: false
+      required: [sessionId, tokenVersion]
+      properties:
+        sessionId:
+          description: The sid claim (128-bit, unpadded base64url).
+          type: string
+          pattern: '^[A-Za-z0-9_-]{22}$'
+        tokenVersion:
+          description: >-
+            The ver claim. It must equal the user's current token version, so
+            a bearer issued before a global revocation, an MFA reset or a
+            suspension never proves recent authentication.
+          type: integer
+          minimum: 0
     LookupResponse:
       type: object
       additionalProperties: false
@@ -109,6 +142,20 @@ components:
             Present only when granted. A Tikti user subject, or
             "@installation-bootstrap" for a bootstrap grant.
           type: string
+        authenticatedAt:
+          description: >-
+            Present only when granted and the request carried authentication:
+            the session's interactive authentication instant (UTC).
+          type: string
+          format: date-time
+        stepUpRequired:
+          description: >-
+            Present (true) only with granted=false, when the grant is valid
+            and the one unmet condition is recent authentication. Never
+            present without a valid grant, or when the proof failed for any
+            other reason (inactive user, unavailable registry).
+          type: boolean
+          const: true
     NotGranted:
       type: object
       additionalProperties: false
@@ -120,6 +167,37 @@ components:
         granted:
           type: boolean
           const: false
+    GrantSession:
+      description: >-
+        Input of the Phase 2 grant endpoints (not of the lookup): the
+        grantor's session as the API verified it. Tikti refuses the grant
+        when the tenant was rewritten, when either tenant is empty or they
+        differ, when platformPrivilege is non-empty, when scopes contains
+        code-admin:tenants:admin, or when authentication does not prove
+        recent authentication. Bootstrap grants carry no session.
+      type: object
+      additionalProperties: false
+      required: [principalTenantId, sessionTenantId, tenantRewritten, authentication]
+      properties:
+        principalTenantId:
+          description: The token's principal_tid.
+          type: string
+        sessionTenantId:
+          description: The token's tid as the API received it.
+          type: string
+        tenantRewritten:
+          description: True when the API substituted the session's tenant.
+          type: boolean
+        platformPrivilege:
+          description: The token's tikti_platform_privilege, verbatim, or absent.
+          type: string
+        scopes:
+          description: The token's scope claim, split on spaces, verbatim.
+          type: array
+          items:
+            type: string
+        authentication:
+          $ref: '#/components/schemas/Authentication'
     GrantNotification:
       description: >-
         Event tikti.platform-update-grant.created.v1 for a WORKLOAD_ADMIN

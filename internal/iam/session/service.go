@@ -152,6 +152,31 @@ func validID(id string) bool {
 	return err == nil
 }
 
+var _ services.SessionAuthenticationReader = (*Service)(nil)
+
+// SessionAuthentication implements services.SessionAuthenticationReader: the
+// authentication evidence of one live session of userID, or (nil, nil) when
+// there is none. CreatedAt is the interactive authentication instant; Extend
+// (refresh) never moves it, so it proves recency where a token's iat cannot.
+func (s *Service) SessionAuthentication(ctx context.Context, userID, sessionID string) (*services.SessionAuthentication, error) {
+	if strings.TrimSpace(userID) == "" || !validID(sessionID) {
+		return nil, nil
+	}
+	sessions, err := s.store.List(ctx, userID, s.now())
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	for _, session := range sessions {
+		if session.ID == sessionID && session.UserID == userID {
+			return &services.SessionAuthentication{
+				UserID: session.UserID, SessionID: session.ID, AuthenticatedAt: session.CreatedAt.UTC(),
+				ExpiresAt: session.ExpiresAt.UTC(), AMR: slices.Clone(session.AMR),
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
 // LastSignIn reports when the user last started an interactive session.
 func (s *Service) LastSignIn(ctx context.Context, userID string) (time.Time, bool) {
 	return s.store.LastSignIn(ctx, userID)

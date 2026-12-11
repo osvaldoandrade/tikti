@@ -3,10 +3,12 @@ package services
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -14,6 +16,17 @@ import (
 // platformUpdateGrantLookupTimeout bounds one live lookup so that a slow
 // store becomes a refusal, never a hang in the API's admission path.
 const platformUpdateGrantLookupTimeout = 2 * time.Second
+
+// Audit actions of grant writes (docs/18_platform_update_grants.md).
+const (
+	// PlatformUpdateGrantAuditIntent is appended to the hash-chained trail
+	// before a grant is written. If it cannot be appended, the grant is not
+	// written.
+	PlatformUpdateGrantAuditIntent = "platform_update_grant.intent"
+	// PlatformUpdateGrantAuditCreate records the outcome of a grant write,
+	// including refusals.
+	PlatformUpdateGrantAuditCreate = "platform_update_grant.create"
+)
 
 // PlatformUpdateGrantService owns the CFP-121 platform update grants. Phase 1
 // does not wire it into the application or any route.
@@ -26,41 +39,101 @@ type PlatformUpdateGrantService interface {
 	Lookup(ctx context.Context, req domain.PlatformUpdateGrantLookupRequest) domain.PlatformUpdateGrantLookupResponse
 }
 
+// SessionAuthentication is the authentication evidence of one live session
+// in the session registry (docs/iam/04): when it was interactively
+// authenticated and with which methods. A refresh never changes either.
+type SessionAuthentication struct {
+	UserID          string
+	SessionID       string
+	AuthenticatedAt time.Time
+	ExpiresAt       time.Time
+	AMR             []string
+}
+
+// SessionAuthenticationReader reads one live session. It returns (nil, nil)
+// when userID has no live session sessionID.
+type SessionAuthenticationReader interface {
+	SessionAuthentication(ctx context.Context, userID, sessionID string) (*SessionAuthentication, error)
+}
+
+// PlatformUpdatePrincipalReader reads the principal's current status and
+// token version.
+type PlatformUpdatePrincipalReader interface {
+	FindByID(ctx context.Context, id string) (*domain.User, error)
+}
+
+// PlatformUpdateGrantOption configures the service.
+type PlatformUpdateGrantOption func(*platformUpdateGrantService)
+
+// WithPlatformUpdateGrantAudit sets the audit sink, normally the process-wide
+// hash-chained trail (docs/iam/03). Without one, every grant write is refused.
+func WithPlatformUpdateGrantAudit(sink audit.Sink) PlatformUpdateGrantOption {
+	return func(s *platformUpdateGrantService) { s.audit = sink }
+}
+
+// WithPlatformUpdateFreshAuthentication sets the recent-authentication proof.
+// Without it, every non-bootstrap grant is refused and a lookup that carries
+// authentication answers not granted.
+func WithPlatformUpdateFreshAuthentication(policy domain.PlatformUpdateFreshAuthenticationPolicy, sessions SessionAuthenticationReader, users PlatformUpdatePrincipalReader) PlatformUpdateGrantOption {
+	return func(s *platformUpdateGrantService) { s.fresh, s.sessions, s.users = policy, sessions, users }
+}
+
 type platformUpdateGrantService struct {
-	policy domain.PlatformUpdateGrantPolicy
-	repo   repository.PlatformUpdateGrantRepository
-	now    func() time.Time
-	newID  func() string
+	policy   domain.PlatformUpdateGrantPolicy
+	repo     repository.PlatformUpdateGrantRepository
+	audit    audit.Sink
+	fresh    domain.PlatformUpdateFreshAuthenticationPolicy
+	sessions SessionAuthenticationReader
+	users    PlatformUpdatePrincipalReader
+	now      func() time.Time
+	newID    func() string
 }
 
 // NewPlatformUpdateGrantService binds the service to installation policy.
-func NewPlatformUpdateGrantService(policy domain.PlatformUpdateGrantPolicy, repo repository.PlatformUpdateGrantRepository) PlatformUpdateGrantService {
-	return newPlatformUpdateGrantService(policy, repo, time.Now, func() string { return "pug_" + uuid.NewString() })
+func NewPlatformUpdateGrantService(policy domain.PlatformUpdateGrantPolicy, repo repository.PlatformUpdateGrantRepository, options ...PlatformUpdateGrantOption) PlatformUpdateGrantService {
+	return newPlatformUpdateGrantService(policy, repo, time.Now, func() string { return "pug_" + uuid.NewString() }, options...)
 }
 
-func newPlatformUpdateGrantService(policy domain.PlatformUpdateGrantPolicy, repo repository.PlatformUpdateGrantRepository, now func() time.Time, newID func() string) *platformUpdateGrantService {
-	return &platformUpdateGrantService{policy: policy, repo: repo, now: now, newID: newID}
+func newPlatformUpdateGrantService(policy domain.PlatformUpdateGrantPolicy, repo repository.PlatformUpdateGrantRepository, now func() time.Time, newID func() string, options ...PlatformUpdateGrantOption) *platformUpdateGrantService {
+	service := &platformUpdateGrantService{policy: policy, repo: repo, now: now, newID: newID}
+	for _, option := range options {
+		if option != nil {
+			option(service)
+		}
+	}
+	return service
 }
 
 func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, *domain.PlatformUpdateGrantNotification, error) {
-	if s == nil || s.repo == nil {
+	if s == nil || s.repo == nil || s.audit == nil {
 		return nil, nil, domain.ErrPlatformUpdateGrantUnavailable
 	}
 	requirement, err := domain.AuthorizePlatformUpdateGrant(s.policy, req)
 	if err != nil {
+		s.recordRefusal(ctx, req, false, err)
 		return nil, nil, err
+	}
+	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
+		// AuthorizePlatformUpdateGrant guarantees a session here.
+		if _, err := s.freshAuthentication(ctx, req.Grantor, req.Session.Authentication); err != nil {
+			s.recordRefusal(ctx, req, true, err)
+			return nil, nil, err
+		}
 	}
 	var grantor *repository.StoredPlatformUpdateGrant
 	if requirement.GrantorGrant != nil {
 		grantor, err = s.repo.Get(ctx, *requirement.GrantorGrant)
 		if err != nil && !errors.Is(err, domain.ErrPlatformUpdateGrantInvariant) {
+			s.recordRefusal(ctx, req, true, domain.ErrPlatformUpdateGrantUnavailable)
 			return nil, nil, domain.ErrPlatformUpdateGrantUnavailable
 		}
 		// Only a present, currently valid grant entitles. Nothing else does:
-		// no role, membership or platform privilege is consulted.
+		// no role, membership, JIT elevation or platform privilege is
+		// consulted.
 		if err != nil || grantor == nil ||
 			domain.ValidatePlatformUpdateGrantRecord(s.policy, *requirement.GrantorGrant, grantor.Grant) != nil ||
 			!sameClusterOwner(req.Cluster, grantor.Grant.Cluster, requirement.GrantorGrant.Role) {
+			s.recordRefusal(ctx, req, true, domain.ErrPlatformUpdateGrantDenied)
 			return nil, nil, domain.ErrPlatformUpdateGrantDenied
 		}
 	}
@@ -73,20 +146,31 @@ func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.Platf
 		grant.Cluster = &cluster
 	}
 	if err := domain.ValidatePlatformUpdateGrantRecord(s.policy, grant.Key(), grant); err != nil {
+		s.recordRefusal(ctx, req, true, err)
 		return nil, nil, err
+	}
+	// Write-ahead audit, fail closed: no grant exists without a chained
+	// record that precedes it. A failed append (chain contention, Redis
+	// unavailable) refuses the write.
+	if err := s.audit.Record(ctx, s.auditEvent(PlatformUpdateGrantAuditIntent, audit.OutcomeSuccess, req, true, grant.ID, "")); err != nil {
+		return nil, nil, domain.ErrPlatformUpdateGrantUnavailable
 	}
 	holders, err := s.repo.Create(ctx, grant, requirement, grantor)
 	switch {
 	case err == nil:
 	case errors.Is(err, domain.ErrPlatformUpdateGrantExists):
+		s.recordOutcome(ctx, req, grant.ID, domain.ErrPlatformUpdateGrantExists)
 		return nil, nil, domain.ErrPlatformUpdateGrantExists
 	case errors.Is(err, repository.ErrPlatformUpdateGrantScopeOccupied),
 		errors.Is(err, repository.ErrPlatformUpdateGrantorChanged),
 		errors.Is(err, repository.ErrPlatformUpdateGrantScopeFull):
+		s.recordOutcome(ctx, req, grant.ID, domain.ErrPlatformUpdateGrantDenied)
 		return nil, nil, domain.ErrPlatformUpdateGrantDenied
 	default:
+		s.recordOutcome(ctx, req, grant.ID, domain.ErrPlatformUpdateGrantUnavailable)
 		return nil, nil, domain.ErrPlatformUpdateGrantUnavailable
 	}
+	s.recordOutcome(ctx, req, grant.ID, nil)
 	if grant.Role != domain.PlatformUpdateRoleWorkloadAdmin {
 		return grant, nil, nil
 	}
@@ -97,6 +181,107 @@ func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.Platf
 		return grant, nil, domain.ErrPlatformUpdateGrantInvariant
 	}
 	return grant, &notification, nil
+}
+
+// freshAuthentication proves recent authentication of principal from the
+// session registry and the user record. Missing collaborators fail closed.
+func (s *platformUpdateGrantService) freshAuthentication(ctx context.Context, principal string, presented *domain.PlatformUpdateAuthentication) (*domain.PlatformUpdateSessionEvidence, error) {
+	if s.sessions == nil || s.users == nil || !s.fresh.Valid() {
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	if !presented.Valid() {
+		// Classifies a missing sid (step-up) and a malformed one (invalid).
+		return nil, domain.VerifyPlatformUpdateFreshAuthentication(s.fresh, s.now(), principal, presented, nil)
+	}
+	session, err := s.sessions.SessionAuthentication(ctx, principal, presented.SessionID)
+	if err != nil {
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	var evidence *domain.PlatformUpdateSessionEvidence
+	if session != nil {
+		user, err := s.users.FindByID(ctx, principal)
+		switch {
+		case errors.Is(err, domain.ErrNotFound), err == nil && user == nil:
+			return nil, domain.ErrPlatformUpdateGrantDenied
+		case err != nil:
+			return nil, domain.ErrPlatformUpdateGrantUnavailable
+		}
+		evidence = &domain.PlatformUpdateSessionEvidence{
+			UserID: session.UserID, SessionID: session.SessionID, AuthenticatedAt: session.AuthenticatedAt,
+			ExpiresAt: session.ExpiresAt, AMR: slices.Clone(session.AMR),
+			UserActive: user.Id == principal && user.Status == domain.UserStatusActive, TokenVersion: user.TokenVersion,
+		}
+	}
+	if err := domain.VerifyPlatformUpdateFreshAuthentication(s.fresh, s.now(), principal, presented, evidence); err != nil {
+		return nil, err
+	}
+	return evidence, nil
+}
+
+// auditEvent builds one trail entry. Request values are written only when
+// they validated, so a refused request cannot inject arbitrary text; the
+// session ID and every token value stay out of the trail. A grant on a
+// tenant's cluster is also copied to that tenant's stream.
+func (s *platformUpdateGrantService) auditEvent(action, outcome string, req domain.PlatformUpdateGrantRequest, authorized bool, grantID, reason string) audit.Event {
+	clean := func(valid bool, value string) string {
+		if valid {
+			return value
+		}
+		return "invalid"
+	}
+	validRole := domain.ValidPlatformUpdateRole(req.Role)
+	details := map[string]string{
+		"role":  clean(validRole, string(req.Role)),
+		"scope": clean(validRole && domain.ValidPlatformUpdateScope(s.policy, req.Role, req.Scope), req.Scope),
+		"basis": clean(req.Basis == domain.PlatformUpdateGrantBasisBootstrap || req.Basis == domain.PlatformUpdateGrantBasisAttach ||
+			req.Basis == domain.PlatformUpdateGrantBasisDelegated, string(req.Basis)),
+	}
+	if grantID != "" {
+		details["grant"] = grantID
+	}
+	event := audit.Event{
+		Time: s.now().UTC(), Action: action, Outcome: outcome,
+		Actor:  clean(req.Grantor == domain.PlatformUpdateBootstrapGrantor || domain.ValidPlatformUpdatePrincipal(req.Grantor), req.Grantor),
+		Target: clean(domain.ValidPlatformUpdatePrincipal(req.Principal), req.Principal),
+		Reason: reason, Details: details,
+	}
+	if authorized && req.Cluster != nil && req.Cluster.Kind == domain.PlatformUpdateClusterOwnerTenant {
+		event.TenantID = req.Cluster.TenantID
+	}
+	return event
+}
+
+// recordRefusal appends a refusal that happened before the write-ahead
+// record. It is best effort: a refusal writes nothing to protect.
+func (s *platformUpdateGrantService) recordRefusal(ctx context.Context, req domain.PlatformUpdateGrantRequest, authorized bool, cause error) {
+	outcome, reason := platformUpdateGrantAuditOutcome(cause)
+	_ = s.audit.Record(ctx, s.auditEvent(PlatformUpdateGrantAuditCreate, outcome, req, authorized, "", reason))
+}
+
+// recordOutcome appends the outcome of a write that the intent record
+// already precedes. It is best effort: the intent is the fail-closed record.
+func (s *platformUpdateGrantService) recordOutcome(ctx context.Context, req domain.PlatformUpdateGrantRequest, grantID string, cause error) {
+	outcome, reason := platformUpdateGrantAuditOutcome(cause)
+	_ = s.audit.Record(ctx, s.auditEvent(PlatformUpdateGrantAuditCreate, outcome, req, true, grantID, reason))
+}
+
+func platformUpdateGrantAuditOutcome(cause error) (string, string) {
+	switch {
+	case cause == nil:
+		return audit.OutcomeSuccess, ""
+	case errors.Is(cause, domain.ErrPlatformUpdateStepUpRequired):
+		return audit.OutcomeDenied, "step_up_required"
+	case errors.Is(cause, domain.ErrPlatformUpdateGrantDenied):
+		return audit.OutcomeDenied, "denied"
+	case errors.Is(cause, domain.ErrPlatformUpdateGrantExists):
+		return audit.OutcomeDenied, "exists"
+	case errors.Is(cause, domain.ErrInvalidArgument):
+		return audit.OutcomeError, "invalid_argument"
+	case errors.Is(cause, domain.ErrPlatformUpdateGrantInvariant):
+		return audit.OutcomeError, "invariant"
+	default:
+		return audit.OutcomeError, "unavailable"
+	}
 }
 
 // sameClusterOwner binds a delegated WORKLOAD_ADMIN grant to the cluster
@@ -129,8 +314,27 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 		domain.ValidatePlatformUpdateGrantRecord(s.policy, key, stored.Grant) != nil {
 		return response
 	}
-	return domain.PlatformUpdateGrantLookupResponse{
+	granted := domain.PlatformUpdateGrantLookupResponse{
 		Version: domain.PlatformUpdateGrantLookupVersion, Granted: true,
 		GrantID: stored.Grant.ID, Grantor: stored.Grant.Grantor,
+	}
+	if req.Authentication == nil {
+		return granted
+	}
+	// The grant is valid; it is granted for this request only if the
+	// principal also authenticated recently in the presented session.
+	evidence, err := s.freshAuthentication(ctx, req.Principal, req.Authentication)
+	switch {
+	case ctx.Err() != nil:
+		return response
+	case err == nil:
+		authenticatedAt := evidence.AuthenticatedAt.UTC()
+		granted.AuthenticatedAt = &authenticatedAt
+		return granted
+	case errors.Is(err, domain.ErrPlatformUpdateStepUpRequired):
+		response.StepUpRequired = true
+		return response
+	default:
+		return response
 	}
 }

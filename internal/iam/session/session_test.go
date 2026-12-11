@@ -113,3 +113,47 @@ func TestSessionExpiryAndTenantVersion(t *testing.T) {
 		t.Fatal("expired session started")
 	}
 }
+
+func TestSessionAuthenticationEvidence(t *testing.T) {
+	svc, mini := newService(t, 10)
+	ctx := context.Background()
+	// The Redis store derives TTLs from the wall clock.
+	at := time.Now().UTC().Truncate(time.Second)
+	svc.now = func() time.Time { return at }
+	id, err := svc.Start(ctx, services.SessionStart{UserID: "alice", AMR: []string{"mfa", "otp", "pwd"}, ExpiresAt: at.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := start(t, svc, "bob")
+
+	// A refresh moves the expiry, never the authentication instant.
+	svc.now = func() time.Time { return at.Add(time.Second) }
+	if err := svc.Extend(ctx, "alice", id, at.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.SessionAuthentication(ctx, "alice", id)
+	if err != nil || got == nil || !got.AuthenticatedAt.Equal(at) || !got.ExpiresAt.Equal(at.Add(2*time.Hour)) ||
+		got.UserID != "alice" || got.SessionID != id || len(got.AMR) != 3 || got.AMR[0] != "mfa" {
+		t.Fatalf("SessionAuthentication() = %+v, %v", got, err)
+	}
+
+	for _, test := range []struct{ name, user, sid string }{
+		{"another user's session", "alice", other},
+		{"malformed id", "alice", "not-a-session"},
+		{"empty user", "", id},
+	} {
+		if got, err := svc.SessionAuthentication(ctx, test.user, test.sid); got != nil || err != nil {
+			t.Fatalf("%s: SessionAuthentication() = %+v, %v", test.name, got, err)
+		}
+	}
+	if err := svc.Revoke(ctx, "alice", id, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := svc.SessionAuthentication(ctx, "alice", id); got != nil || err != nil {
+		t.Fatalf("revoked session: %+v, %v", got, err)
+	}
+	mini.Close()
+	if _, err := svc.SessionAuthentication(ctx, "bob", other); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unavailable registry error = %v", err)
+	}
+}

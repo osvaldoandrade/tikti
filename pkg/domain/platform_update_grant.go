@@ -145,6 +145,25 @@ type PlatformUpdateGrantSession struct {
 	TenantRewritten bool `json:"tenantRewritten"`
 	// PlatformPrivilege is the token's tikti_platform_privilege, or empty.
 	PlatformPrivilege string `json:"platformPrivilege,omitempty"`
+	// Scopes is the token's scope claim, split on spaces. Tikti, not the
+	// caller, decides which scopes carry platform authority.
+	Scopes []string `json:"scopes,omitempty"`
+	// Authentication is the token's sid and ver, for the recent
+	// authentication proof every non-bootstrap grant requires.
+	Authentication *PlatformUpdateAuthentication `json:"authentication,omitempty"`
+}
+
+// platformAuthority fails closed: Tikti marks platform-admin authority with
+// the tikti_platform_privilege claim (any value) together with the
+// code-admin:tenants:admin scope, and the IAM program (JIT elevation on the
+// MASTER tenant, the ADMIN-role bootstrap fix) did not add another marker.
+// Either half alone is refused, so a token that carries the platform scope
+// without the claim, or the claim with any value, never grants.
+func (s PlatformUpdateGrantSession) platformAuthority() bool {
+	if s.PlatformPrivilege != "" {
+		return true
+	}
+	return slices.Contains(s.Scopes, PlatformTenantAdminScope)
 }
 
 // rewritten fails closed: an explicit rewrite, a missing tenant on either
@@ -274,9 +293,11 @@ func AuthorizePlatformUpdateGrant(policy PlatformUpdateGrantPolicy, req Platform
 		return none, ErrPlatformUpdateGrantDenied
 	}
 	// Authority derived from platform-admin never grants. A session that
-	// carries any platform privilege is ambiguous about which authority it
-	// exercises, so it is refused for every role.
-	if req.Session.PlatformPrivilege != "" {
+	// carries any platform authority marker is ambiguous about which
+	// authority it exercises, so it is refused for every role. This covers a
+	// MASTER-tenant ADMIN elevated just in time: the elevation reaches the
+	// token only through these markers.
+	if req.Session.platformAuthority() {
 		return none, ErrPlatformUpdateGrantDenied
 	}
 
@@ -379,15 +400,27 @@ type PlatformUpdateGrantLookupRequest struct {
 	Principal string             `json:"principal"`
 	Role      PlatformUpdateRole `json:"role"`
 	Scope     string             `json:"scope"`
+	// Authentication, when present, makes granted also require recent
+	// authentication of Principal in that session. The API sends it when it
+	// accepts an apply or a rollback and on every license change; stage
+	// re-checks of an accepted operation omit it.
+	Authentication *PlatformUpdateAuthentication `json:"authentication,omitempty"`
 }
 
-// PlatformUpdateGrantLookupResponse is the v1 lookup output. GrantID and
-// Grantor are set only when Granted is true.
+// PlatformUpdateGrantLookupResponse is the v1 lookup output. GrantID,
+// Grantor and AuthenticatedAt are set only when Granted is true.
 type PlatformUpdateGrantLookupResponse struct {
 	Version string `json:"version"`
 	Granted bool   `json:"granted"`
 	GrantID string `json:"grantId,omitempty"`
 	Grantor string `json:"grantor,omitempty"`
+	// AuthenticatedAt is the session's authentication instant, when the
+	// request carried authentication and it was proven recent.
+	AuthenticatedAt *time.Time `json:"authenticatedAt,omitempty"`
+	// StepUpRequired is true, with Granted false, only when the grant is
+	// valid and the one unmet condition is recent authentication: the
+	// principal must sign in again (with MFA when required) and retry.
+	StepUpRequired bool `json:"stepUpRequired,omitempty"`
 }
 
 // NotGrantedPlatformUpdateLookup is the only failure answer.

@@ -36,6 +36,7 @@ func TestPlatformUpdateGrantLookupWireContract(t *testing.T) {
 	handler := NewPlatformUpdateGrantLookupHandler(fake)
 	engine.Any("/lookup", handler)
 	valid := `{"version":"platform-update-grants.tikti/v1","principal":"operator","role":"MASTER_ADMIN","scope":"code"}`
+	authenticated := strings.Replace(valid, `"scope":"code"`, `"scope":"code","authentication":{"sessionId":"AAAAAAAAAAAAAAAAAAAAAA","tokenVersion":2}`, 1)
 	for _, test := range []struct {
 		name        string
 		method      string
@@ -50,6 +51,8 @@ func TestPlatformUpdateGrantLookupWireContract(t *testing.T) {
 		{"GET", http.MethodGet, "/lookup", "application/json", "", http.StatusBadRequest, false},
 		{"query", http.MethodPost, "/lookup?principal=operator", "application/json", valid, http.StatusBadRequest, false},
 		{"form body", http.MethodPost, "/lookup", "application/x-www-form-urlencoded", valid, http.StatusUnsupportedMediaType, false},
+		{"with authentication", http.MethodPost, "/lookup", "application/json", authenticated, http.StatusOK, true},
+		{"unknown authentication field", http.MethodPost, "/lookup", "application/json", strings.Replace(authenticated, `"tokenVersion"`, `"amr":["mfa"],"tokenVersion"`, 1), http.StatusBadRequest, false},
 		{"unknown field", http.MethodPost, "/lookup", "application/json", strings.Replace(valid, `"scope"`, `"platformAdmin":true,"scope"`, 1), http.StatusBadRequest, false},
 		{"trailing object", http.MethodPost, "/lookup", "application/json", valid + valid, http.StatusBadRequest, false},
 		{"malformed", http.MethodPost, "/lookup", "application/json", "{", http.StatusBadRequest, false},
@@ -71,8 +74,11 @@ func TestPlatformUpdateGrantLookupWireContract(t *testing.T) {
 			}
 		})
 	}
-	if len(fake.seen) != 2 {
-		t.Fatalf("service saw %d requests, want only the 2 well-formed ones", len(fake.seen))
+	if len(fake.seen) != 3 {
+		t.Fatalf("service saw %d requests, want only the 3 well-formed ones", len(fake.seen))
+	}
+	if got := fake.seen[2].Authentication; got == nil || got.SessionID != "AAAAAAAAAAAAAAAAAAAAAA" || got.TokenVersion == nil || *got.TokenVersion != 2 {
+		t.Fatalf("authentication decoded as %+v", got)
 	}
 
 	unavailable := gin.New()

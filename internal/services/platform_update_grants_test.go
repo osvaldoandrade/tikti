@@ -10,6 +10,7 @@ import (
 	miniredis "github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 
+	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -27,6 +28,63 @@ type pugFixture struct {
 	service *platformUpdateGrantService
 	client  *redis.Client
 	server  *miniredis.Miniredis
+	audit   *pugAudit
+	auth    *pugAuth
+}
+
+const pugSID = "AAAAAAAAAAAAAAAAAAAAAA"
+
+var pugNow = time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+// pugAudit records trail events; fail makes every append fail.
+type pugAudit struct {
+	events []audit.Event
+	fail   bool
+}
+
+func (a *pugAudit) Record(_ context.Context, event audit.Event) error {
+	if a.fail {
+		return errors.New("audit chain unavailable")
+	}
+	a.events = append(a.events, event)
+	return nil
+}
+
+func (a *pugAudit) actions() []string {
+	out := make([]string, 0, len(a.events))
+	for _, event := range a.events {
+		out = append(out, event.Action+":"+event.Outcome)
+	}
+	return out
+}
+
+// pugAuth serves the session registry and the user record. By default every
+// user has a live session pugSID, authenticated five minutes ago with TOTP.
+type pugAuth struct {
+	authenticatedAt time.Time
+	amr             []string
+	tokenVersion    int
+	status          domain.UserStatus
+	sessionErr      error
+	userErr         error
+	missingSession  bool
+}
+
+func (a *pugAuth) SessionAuthentication(_ context.Context, userID, sessionID string) (*SessionAuthentication, error) {
+	if a.sessionErr != nil {
+		return nil, a.sessionErr
+	}
+	if a.missingSession || sessionID != pugSID {
+		return nil, nil
+	}
+	return &SessionAuthentication{UserID: userID, SessionID: sessionID, AuthenticatedAt: a.authenticatedAt, ExpiresAt: pugNow.Add(time.Hour), AMR: a.amr}, nil
+}
+
+func (a *pugAuth) FindByID(_ context.Context, id string) (*domain.User, error) {
+	if a.userErr != nil {
+		return nil, a.userErr
+	}
+	return &domain.User{Id: id, Status: a.status, TokenVersion: a.tokenVersion}, nil
 }
 
 func newPUGFixture(t *testing.T) pugFixture {
@@ -35,17 +93,26 @@ func newPUGFixture(t *testing.T) pugFixture {
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	next := 0
+	sink := &pugAudit{}
+	auth := &pugAuth{authenticatedAt: pugNow.Add(-5 * time.Minute), amr: []string{"mfa", "otp", "pwd"}, tokenVersion: 2, status: domain.UserStatusActive}
 	service := newPlatformUpdateGrantService(
 		domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation},
 		repository.NewPlatformUpdateGrantRepo(client),
-		func() time.Time { return time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC) },
+		func() time.Time { return pugNow },
 		func() string { next++; return "pug_" + string(rune('a'+next)) },
+		WithPlatformUpdateGrantAudit(sink),
+		WithPlatformUpdateFreshAuthentication(domain.PlatformUpdateFreshAuthenticationPolicy{MaxAge: 15 * time.Minute, RequireMFA: true}, auth, auth),
 	)
-	return pugFixture{service: service, client: client, server: server}
+	return pugFixture{service: service, client: client, server: server, audit: sink, auth: auth}
+}
+
+func pugAuthentication() *domain.PlatformUpdateAuthentication {
+	version := 2
+	return &domain.PlatformUpdateAuthentication{SessionID: pugSID, TokenVersion: &version}
 }
 
 func pugSession(tenant string) *domain.PlatformUpdateGrantSession {
-	return &domain.PlatformUpdateGrantSession{PrincipalTenantID: tenant, SessionTenantID: tenant}
+	return &domain.PlatformUpdateGrantSession{PrincipalTenantID: tenant, SessionTenantID: tenant, Authentication: pugAuthentication()}
 }
 
 func pugTenantOwner() *domain.PlatformUpdateClusterOwner {
@@ -140,7 +207,8 @@ func TestPlatformUpdateGrantsEntitlementFlow(t *testing.T) {
 	}
 
 	// A platform-admin session can neither grant nor reach a tenant's cluster.
-	platform := &domain.PlatformUpdateGrantSession{PrincipalTenantID: domain.MasterTenantID, SessionTenantID: pugTenant, TenantRewritten: true, PlatformPrivilege: domain.PlatformPrivilegeAdmin}
+	platform := &domain.PlatformUpdateGrantSession{PrincipalTenantID: domain.MasterTenantID, SessionTenantID: pugTenant, TenantRewritten: true,
+		PlatformPrivilege: domain.PlatformPrivilegeAdmin, Authentication: pugAuthentication()}
 	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "platform-user", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
 		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "attacher", Session: platform, Cluster: pugTenantOwner()}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
 		t.Fatalf("platform-admin grant error = %v", err)
