@@ -9,12 +9,53 @@ import (
 // default-off and validated independently so enabling one never changes the
 // behavior of another.
 type IAMConfig struct {
-	APIKeys     APIKeysConfig     `yaml:"apiKeys"`
-	KeyRotation KeyRotationConfig `yaml:"keyRotation"`
-	MFA         MFAConfig         `yaml:"mfa"`
-	Audit       AuditConfig       `yaml:"audit"`
+	APIKeys       APIKeysConfig       `yaml:"apiKeys"`
+	KeyRotation   KeyRotationConfig   `yaml:"keyRotation"`
+	MFA           MFAConfig           `yaml:"mfa"`
+	Audit         AuditConfig         `yaml:"audit"`
 	Sessions      SessionsConfig      `yaml:"sessions"`
 	RefreshTokens RefreshTokensConfig `yaml:"refreshTokens"`
+	Credentials   CredentialsConfig   `yaml:"credentials"`
+}
+
+// CredentialsConfig controls lockout and password policy (docs/iam/06).
+type CredentialsConfig struct {
+	Enabled        bool                 `yaml:"enabled"`
+	Lockout        LockoutConfig        `yaml:"lockout"`
+	PasswordPolicy PasswordPolicyConfig `yaml:"passwordPolicy"`
+}
+
+// LockoutConfig configures progressive lockout and spray detection.
+type LockoutConfig struct {
+	Threshold             int `yaml:"threshold"`
+	BaseSeconds           int `yaml:"baseSeconds"`
+	MaxSeconds            int `yaml:"maxSeconds"`
+	SprayDistinctAccounts int `yaml:"sprayDistinctAccounts"`
+	SprayWindowSeconds    int `yaml:"sprayWindowSeconds"`
+}
+
+// PasswordPolicyConfig configures the password rules.
+type PasswordPolicyConfig struct {
+	MinLength     int               `yaml:"minLength"`
+	HistorySize   *int              `yaml:"historySize"`
+	BlocklistFile string            `yaml:"blocklistFile"`
+	BreachCheck   BreachCheckConfig `yaml:"breachCheck"`
+}
+
+// History returns the effective history size (default 5).
+func (p PasswordPolicyConfig) History() int {
+	if p.HistorySize == nil {
+		return 5
+	}
+	return *p.HistorySize
+}
+
+// BreachCheckConfig configures k-anonymity breach screening.
+type BreachCheckConfig struct {
+	Enabled    bool   `yaml:"enabled"`
+	RangeURL   string `yaml:"rangeUrl"`
+	TimeoutMs  int    `yaml:"timeoutMs"`
+	FailClosed bool   `yaml:"failClosed"`
 }
 
 // RefreshTokensConfig controls rotating refresh tokens (docs/iam/05).
@@ -139,6 +180,9 @@ func (c *Config) ValidateIAM() error {
 		return fmt.Errorf("iam.sessions.maxSessionsPerUser must be between 1 and 1000")
 	}
 	if err := c.validateRefreshTokens(); err != nil {
+		return err
+	}
+	if err := c.validateCredentials(); err != nil {
 		return err
 	}
 	if c.IAM.Audit.MaxEvents == 0 {
@@ -268,6 +312,43 @@ func (c *Config) validateRefreshTokens() error {
 		return fmt.Errorf("iam.refreshTokens.idTokenTTLSeconds must be 0 or between 300 and 3600")
 	case r.AccessTokenMaxTTLSeconds != 0 && (r.AccessTokenMaxTTLSeconds < 300 || r.AccessTokenMaxTTLSeconds > 86400):
 		return fmt.Errorf("iam.refreshTokens.accessTokenMaxTTLSeconds must be 0 or between 300 and 86400")
+	}
+	return nil
+}
+
+func (c *Config) validateCredentials() error {
+	cred := &c.IAM.Credentials
+	l := &cred.Lockout
+	defaults := []struct {
+		target *int
+		value  int
+	}{{&l.Threshold, 5}, {&l.BaseSeconds, 60}, {&l.MaxSeconds, 3600}, {&l.SprayDistinctAccounts, 20}, {&l.SprayWindowSeconds, 600},
+		{&cred.PasswordPolicy.MinLength, 12}, {&cred.PasswordPolicy.BreachCheck.TimeoutMs, 1500}}
+	for _, d := range defaults {
+		if *d.target == 0 {
+			*d.target = d.value
+		}
+	}
+	if cred.PasswordPolicy.BreachCheck.RangeURL == "" {
+		cred.PasswordPolicy.BreachCheck.RangeURL = "https://api.pwnedpasswords.com/range/"
+	}
+	if !cred.Enabled {
+		return nil
+	}
+	p := cred.PasswordPolicy
+	switch {
+	case l.Threshold < 3 || l.Threshold > 20:
+		return fmt.Errorf("iam.credentials.lockout.threshold must be between 3 and 20")
+	case l.BaseSeconds < 1 || l.BaseSeconds > 3600 || l.MaxSeconds < l.BaseSeconds || l.MaxSeconds > 86400:
+		return fmt.Errorf("iam.credentials.lockout durations are outside the reviewed bounds")
+	case l.SprayDistinctAccounts < 5 || l.SprayDistinctAccounts > 1000 || l.SprayWindowSeconds < 60 || l.SprayWindowSeconds > 86400:
+		return fmt.Errorf("iam.credentials.lockout spray settings are outside the reviewed bounds")
+	case p.MinLength < 12 || p.MinLength > 64:
+		return fmt.Errorf("iam.credentials.passwordPolicy.minLength must be between 12 and 64")
+	case p.History() < 0 || p.History() > 24:
+		return fmt.Errorf("iam.credentials.passwordPolicy.historySize must be between 0 and 24")
+	case p.BreachCheck.Enabled && (p.BreachCheck.TimeoutMs < 100 || p.BreachCheck.TimeoutMs > 10000):
+		return fmt.Errorf("iam.credentials.passwordPolicy.breachCheck.timeoutMs must be between 100 and 10000")
 	}
 	return nil
 }

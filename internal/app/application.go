@@ -135,6 +135,11 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		_ = redisClient.Close()
 		return nil, err
 	}
+	credentials, err := newCredentialFeatures(cfg, redisClient, auditSink)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
 	tenantRepo := repository.NewTenantRepo(redisClient)
 	retiredDefault, err := tenantRepo.RetireLegacyDefault(context.Background())
 	if err != nil {
@@ -173,6 +178,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		directoryRepo, userRepo, exactTenants, exactRoles, cfg.IdentityGroupsV1,
 		services.WithIdentityDirectoryRateLimits(cfg.HTTP.RateLimits),
 		services.WithDirectoryNativeClients(nativeClients),
+		credentialDirectoryOption(credentials),
 	)
 
 	retainedTenants, retainedOK := tenantRepo.(repository.RetainedTenantRepository)
@@ -216,6 +222,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		sessionRegistryOption(cfg, sessionService),
 	}
 	userServiceOptions = append(userServiceOptions, refreshOptions(cfg, refreshService)...)
+	userServiceOptions = append(userServiceOptions, credentialUserOptions(credentials)...)
 	userService := services.NewUserService(
 		userRepo,
 		membershipRepo,

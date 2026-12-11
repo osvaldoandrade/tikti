@@ -124,6 +124,8 @@ type userService struct {
 	sessions                          SessionRegistry
 	requireSessionID                  bool
 	refresh                           RefreshTokenIssuer
+	credentialGuard                   CredentialGuard
+	passwordPolicy                    PasswordPolicy
 	idTokenTTL                        time.Duration
 	accessTokenMaxTTL                 time.Duration
 	cliTenantEnrollment               nativeauth.CLITenantEnrollment
@@ -255,6 +257,16 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 		}
 	}
 
+	if s.credentialGuard != nil {
+		if guardErr := s.credentialGuard.Check(ctx, email, authenticationClientIP(ctx)); guardErr != nil {
+			// Keep the cost profile of a real attempt while locked.
+			_ = s.verifyPassword(temporaryPasswordDummyHash, req.Password)
+			if errors.Is(guardErr, domain.ErrRateLimited) {
+				return nil, domain.ErrRateLimited
+			}
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+	}
 	u, err := s.repo.FindByEmail(ctx, email)
 	eligible := err == nil && u != nil && u.Status == domain.UserStatusActive && passwordCredentialEligible(u)
 	passwordHash := temporaryPasswordDummyHash
@@ -263,7 +275,13 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 	}
 	verified := s.verifyPassword(passwordHash, req.Password)
 	if !eligible || !verified {
+		if s.credentialGuard != nil {
+			s.credentialGuard.Failure(ctx, email, authenticationClientIP(ctx))
+		}
 		return nil, domain.ErrInvalidCreds
+	}
+	if s.credentialGuard != nil {
+		s.credentialGuard.Success(ctx, email)
 	}
 	if u.PasswordChangeRequired && s.directoryAccess == nil {
 		return nil, domain.ErrInvalidCreds
@@ -1569,6 +1587,7 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 	if req.Email != "" {
 		u.Email = req.Email
 	}
+	previousHash := ""
 	if req.Password != "" {
 		if !passwordCredentialEligible(u) {
 			return nil, domain.ErrInvalidArgument
@@ -1576,16 +1595,23 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 		if !validDirectoryPassword(req.Password) {
 			return nil, domain.ErrInvalidArgument
 		}
+		if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: u.Id, Email: u.Email, CurrentHash: u.Password}, req.Password); err != nil {
+			return nil, err
+		}
 		hash, hashErr := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if hashErr != nil {
 			return nil, domain.ErrInvalidArgument
 		}
+		previousHash = u.Password
 		u.Password = string(hash)
 		u.PasswordChangeRequired = false
 		u.TokenVersion++
 	}
 	if e2 := s.repo.UpdateUser(ctx, u); e2 != nil {
 		return nil, e2
+	}
+	if previousHash != "" && s.passwordPolicy != nil {
+		s.passwordPolicy.Replaced(ctx, u.Id, previousHash)
 	}
 	return &domain.UpdateResp{
 		LocalId: u.Id,
@@ -1783,15 +1809,22 @@ func (s *userService) ResetPassword(ctx context.Context, req domain.ResetPwdReq)
 	if !passwordCredentialEligible(u) {
 		return domain.ErrNotFound
 	}
+	if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: u.Id, Email: u.Email, CurrentHash: u.Password}, newPassword); err != nil {
+		return err
+	}
 	hash, hashErr := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if hashErr != nil {
 		return domain.ErrInvalidArgument
 	}
+	previousHash := u.Password
 	u.Password = string(hash)
 	u.PasswordChangeRequired = false
 	u.TokenVersion++
 	if e3 := s.repo.UpdateUser(ctx, u); e3 != nil {
 		return e3
+	}
+	if s.passwordPolicy != nil && previousHash != "" {
+		s.passwordPolicy.Replaced(ctx, u.Id, previousHash)
 	}
 	return nil
 }

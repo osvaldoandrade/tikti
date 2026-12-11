@@ -61,6 +61,7 @@ type identityDirectoryService struct {
 	verifyPassword func(string, string) bool
 	rateLimits     config.AuthenticationRateLimitsConfig
 	nativeClients  *nativepolicy.Registry
+	passwordPolicy PasswordPolicy
 }
 
 type IdentityDirectoryServiceOption func(*identityDirectoryService)
@@ -96,6 +97,9 @@ func (s *identityDirectoryService) CreateUser(ctx context.Context, request domai
 	email := normalizeIdentityEmail(request.Email)
 	if email == "" || !validDirectoryPassword(request.TemporaryPassword) {
 		return nil, domain.ErrInvalidArgument
+	}
+	if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{Email: email}, request.TemporaryPassword); err != nil {
+		return nil, err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(request.TemporaryPassword), bcrypt.DefaultCost)
 	if err != nil {
@@ -155,6 +159,11 @@ func (s *identityDirectoryService) ChangeTemporaryPassword(ctx context.Context, 
 	passwordMatches := verifier(verificationHash, request.TemporaryPassword)
 	if !eligible || !passwordMatches {
 		return domain.ErrInvalidCreds
+	}
+	// Evaluated only after the temporary credential verified, so the policy
+	// cannot be used as an unauthenticated oracle.
+	if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: user.Id, Email: user.Email, CurrentHash: user.Password}, request.NewPassword); err != nil {
+		return err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(request.NewPassword), bcrypt.DefaultCost)
 	if err != nil {

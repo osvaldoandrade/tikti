@@ -16,6 +16,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/httpidentity"
 	"github.com/osvaldoandrade/tikti/internal/iam/apikey"
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
+	"github.com/osvaldoandrade/tikti/internal/iam/credential"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
@@ -392,4 +393,60 @@ func installationAPIKey(cfg *config.Config) gin.HandlerFunc {
 		return utils.RequiredApiKeyHeader(cfg.ApiKey)
 	}
 	return utils.RequiredAPIKeyHeaderSet(ring.AcceptedAPIKeys)
+}
+
+// credentialFeatures holds the lockout guard and password policy.
+type credentialFeatures struct {
+	guard  *credential.Guard
+	policy *credential.Policy
+}
+
+// newCredentialFeatures builds lockout and policy when enabled.
+func newCredentialFeatures(cfg *config.Config, client redis.UniversalClient, sink audit.Sink) (*credentialFeatures, error) {
+	if cfg == nil || !cfg.IAM.Credentials.Enabled {
+		return nil, nil
+	}
+	c := cfg.IAM.Credentials
+	guard, err := credential.NewGuard(client, credential.LockoutPolicy{
+		Threshold: c.Lockout.Threshold, Base: time.Duration(c.Lockout.BaseSeconds) * time.Second,
+		Max: time.Duration(c.Lockout.MaxSeconds) * time.Second, SprayDistinctAccounts: c.Lockout.SprayDistinctAccounts,
+		SprayWindow: time.Duration(c.Lockout.SprayWindowSeconds) * time.Second,
+	}, sink)
+	if err != nil {
+		return nil, err
+	}
+	extra := ""
+	if c.PasswordPolicy.BlocklistFile != "" {
+		if extra, err = keyring.ReadKeyFile(c.PasswordPolicy.BlocklistFile); err != nil {
+			return nil, fmt.Errorf("password blocklist: %w", err)
+		}
+	}
+	options := credential.PolicyOptions{
+		MinLength: c.PasswordPolicy.MinLength, HistorySize: c.PasswordPolicy.History(),
+		Blocklist: credential.NewBlocklist(extra), History: credential.NewRedisHistory(client), Audit: sink,
+	}
+	if c.PasswordPolicy.BreachCheck.Enabled {
+		checker, err := credential.NewRangeBreachChecker(c.PasswordPolicy.BreachCheck.RangeURL, time.Duration(c.PasswordPolicy.BreachCheck.TimeoutMs)*time.Millisecond)
+		if err != nil {
+			return nil, err
+		}
+		options.Breach, options.FailClosed = checker, c.PasswordPolicy.BreachCheck.FailClosed
+	}
+	return &credentialFeatures{guard: guard, policy: credential.NewPolicy(options)}, nil
+}
+
+// credentialUserOptions returns UserService options (typed-nil safe).
+func credentialUserOptions(features *credentialFeatures) []services.UserServiceOption {
+	if features == nil {
+		return []services.UserServiceOption{services.WithCredentialGuard(nil), services.WithPasswordPolicy(nil)}
+	}
+	return []services.UserServiceOption{services.WithCredentialGuard(features.guard), services.WithPasswordPolicy(features.policy)}
+}
+
+// credentialDirectoryOption returns the directory policy option.
+func credentialDirectoryOption(features *credentialFeatures) services.IdentityDirectoryServiceOption {
+	if features == nil {
+		return services.WithDirectoryPasswordPolicy(nil)
+	}
+	return services.WithDirectoryPasswordPolicy(features.policy)
 }
