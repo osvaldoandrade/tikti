@@ -62,3 +62,20 @@ func validArgon2idHash() string {
 		base64.RawStdEncoding.EncodeToString(salt) + "$" +
 		base64.RawStdEncoding.EncodeToString(hash)
 }
+
+func TestHashPasswordArgon2idRoundTrip(t *testing.T) {
+	encoded, err := HashPasswordArgon2id("correct horse battery staple")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsArgon2idHash(encoded) || ValidatePasswordHash(encoded) != nil {
+		t.Fatalf("produced hash outside the accepted parameters: %s", encoded)
+	}
+	if !VerifyPassword(encoded, "correct horse battery staple") || VerifyPassword(encoded, "wrong") {
+		t.Fatal("argon2id verification mismatch")
+	}
+	other, _ := HashPasswordArgon2id("correct horse battery staple")
+	if other == encoded {
+		t.Fatal("salt is not random")
+	}
+}

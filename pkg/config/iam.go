@@ -80,6 +80,8 @@ type PasswordPolicyConfig struct {
 	HistorySize   *int              `yaml:"historySize"`
 	BlocklistFile string            `yaml:"blocklistFile"`
 	BreachCheck   BreachCheckConfig `yaml:"breachCheck"`
+	// RehashToArgon2id upgrades bcrypt verifiers to Argon2id on sign-in.
+	RehashToArgon2id bool `yaml:"rehashToArgon2id"`
 }
 
 // History returns the effective history size (default 5).

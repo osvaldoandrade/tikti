@@ -437,6 +437,7 @@ func installationAPIKey(cfg *config.Config) gin.HandlerFunc {
 type credentialFeatures struct {
 	guard  *credential.Guard
 	policy *credential.Policy
+	rehash bool
 }
 
 // newCredentialFeatures builds lockout and policy when enabled.
@@ -470,7 +471,7 @@ func newCredentialFeatures(cfg *config.Config, client redis.UniversalClient, sin
 		}
 		options.Breach, options.FailClosed = checker, c.PasswordPolicy.BreachCheck.FailClosed
 	}
-	return &credentialFeatures{guard: guard, policy: credential.NewPolicy(options)}, nil
+	return &credentialFeatures{guard: guard, policy: credential.NewPolicy(options), rehash: c.PasswordPolicy.RehashToArgon2id}, nil
 }
 
 // credentialUserOptions returns UserService options (typed-nil safe).
@@ -478,7 +479,11 @@ func credentialUserOptions(features *credentialFeatures) []services.UserServiceO
 	if features == nil {
 		return []services.UserServiceOption{services.WithCredentialGuard(nil), services.WithPasswordPolicy(nil)}
 	}
-	return []services.UserServiceOption{services.WithCredentialGuard(features.guard), services.WithPasswordPolicy(features.policy)}
+	options := []services.UserServiceOption{services.WithCredentialGuard(features.guard), services.WithPasswordPolicy(features.policy)}
+	if features.rehash {
+		options = append(options, services.WithPasswordUpgrader(credential.Argon2idUpgrader{}))
+	}
+	return options
 }
 
 // credentialDirectoryOption returns the directory policy option.
