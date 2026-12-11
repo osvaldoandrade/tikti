@@ -286,10 +286,19 @@ func setupMFA(engine *gin.Engine, cfg *config.Config, deps iamDependencies) erro
 		return err
 	}
 	directory := mfaUserDirectory{byID: deps.userByID, users: deps.users}
+	var options []mfa.Option
+	if w := cfg.IAM.MFA.WebAuthn; w.Enabled {
+		option, err := mfa.WithWebAuthn(mfa.WebAuthnConfig{RPID: w.RPID, RPDisplayName: w.RPDisplayName, Origins: w.Origins}, mfa.NewRedisCeremonyStore(deps.redis))
+		if err != nil {
+			return err
+		}
+		options = append(options, option)
+	}
 	svc, err := mfa.NewService(
 		mfa.NewRedisStore(deps.redis), mfa.NewRedisChallengeStore(deps.redis), sealer,
 		issuer, directory, deps.limiter, deps.audit,
 		mfa.Policy{Issuer: cfg.IAM.MFA.Issuer, RequiredForAdmins: cfg.IAM.MFA.RequiredForAdmins, ChallengeTTL: time.Duration(cfg.IAM.MFA.ChallengeTTLSeconds) * time.Second},
+		options...,
 	)
 	if err != nil {
 		return err
@@ -437,6 +446,7 @@ func installationAPIKey(cfg *config.Config) gin.HandlerFunc {
 type credentialFeatures struct {
 	guard  *credential.Guard
 	policy *credential.Policy
+	rehash bool
 }
 
 // newCredentialFeatures builds lockout and policy when enabled.
@@ -470,7 +480,7 @@ func newCredentialFeatures(cfg *config.Config, client redis.UniversalClient, sin
 		}
 		options.Breach, options.FailClosed = checker, c.PasswordPolicy.BreachCheck.FailClosed
 	}
-	return &credentialFeatures{guard: guard, policy: credential.NewPolicy(options)}, nil
+	return &credentialFeatures{guard: guard, policy: credential.NewPolicy(options), rehash: c.PasswordPolicy.RehashToArgon2id}, nil
 }
 
 // credentialUserOptions returns UserService options (typed-nil safe).
@@ -478,7 +488,11 @@ func credentialUserOptions(features *credentialFeatures) []services.UserServiceO
 	if features == nil {
 		return []services.UserServiceOption{services.WithCredentialGuard(nil), services.WithPasswordPolicy(nil)}
 	}
-	return []services.UserServiceOption{services.WithCredentialGuard(features.guard), services.WithPasswordPolicy(features.policy)}
+	options := []services.UserServiceOption{services.WithCredentialGuard(features.guard), services.WithPasswordPolicy(features.policy)}
+	if features.rehash {
+		options = append(options, services.WithPasswordUpgrader(credential.Argon2idUpgrader{}))
+	}
+	return options
 }
 
 // credentialDirectoryOption returns the directory policy option.
