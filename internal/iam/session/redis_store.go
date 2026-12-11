@@ -67,6 +67,39 @@ func (r *RedisStore) Exists(ctx context.Context, userID, sessionID string) (bool
 	return session.UserID == userID, nil
 }
 
+// Extend implements Store with a WATCH/MULTI read-modify-write so a
+// concurrent revocation (DEL) wins.
+func (r *RedisStore) Extend(ctx context.Context, userID, sessionID string, expiresAt time.Time) error {
+	key := sessionKey(sessionID)
+	err := r.client.Watch(ctx, func(tx *redis.Tx) error {
+		raw, err := tx.Get(ctx, key).Bytes()
+		if errors.Is(err, redis.Nil) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var session Session
+		if json.Unmarshal(raw, &session) != nil || session.UserID != userID {
+			return ErrNotFound
+		}
+		session.ExpiresAt = expiresAt
+		updated, err := json.Marshal(session)
+		if err != nil {
+			return err
+		}
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.Set(ctx, key, updated, time.Until(expiresAt))
+			return nil
+		})
+		return err
+	}, key)
+	if errors.Is(err, redis.TxFailedErr) {
+		return ErrNotFound
+	}
+	return err
+}
+
 // List implements Store, pruning index entries whose record expired.
 func (r *RedisStore) List(ctx context.Context, userID string, now time.Time) ([]Session, error) {
 	ids, err := r.client.ZRange(ctx, userKey(userID), 0, -1).Result()

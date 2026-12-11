@@ -18,6 +18,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
+	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
 	"github.com/osvaldoandrade/tikti/internal/iam/session"
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
 	"github.com/osvaldoandrade/tikti/internal/repository"
@@ -39,7 +40,46 @@ type iamDependencies struct {
 	audit      audit.Sink
 	auditChain *audit.RedisChainSink
 	sessions   *session.Service
+	refresh    *refresh.Service
 	clientIP   func(*gin.Context) string
+}
+
+// newRefreshService returns the refresh-token service when enabled. The
+// session issuer is bound after UserService exists.
+func newRefreshService(cfg *config.Config, client redis.UniversalClient, sessions *session.Service, sink audit.Sink) (*refresh.Service, error) {
+	if cfg == nil || !cfg.IAM.RefreshTokens.Enabled {
+		return nil, nil
+	}
+	var revoker refresh.SessionRevoker
+	if sessions != nil {
+		revoker = sessions
+	}
+	return refresh.NewService(refresh.NewRedisStore(client), revoker, sink, refresh.Policy{
+		AbsoluteLifetime: time.Duration(cfg.IAM.RefreshTokens.AbsoluteLifetimeHours) * time.Hour,
+		IdleTimeout:      time.Duration(cfg.IAM.RefreshTokens.IdleTimeoutHours) * time.Hour,
+	})
+}
+
+// refreshOptions returns the UserService options for refresh tokens.
+func refreshOptions(cfg *config.Config, svc *refresh.Service) []services.UserServiceOption {
+	if svc == nil {
+		return []services.UserServiceOption{services.WithRefreshTokens(nil)}
+	}
+	r := cfg.IAM.RefreshTokens
+	return []services.UserServiceOption{
+		services.WithRefreshTokens(svc),
+		services.WithTokenLifetimes(time.Duration(r.IDTokenTTLSeconds)*time.Second, time.Duration(r.AccessTokenMaxTTLSeconds)*time.Second),
+	}
+}
+
+func setupRefresh(engine *gin.Engine, deps iamDependencies) error {
+	issuer, ok := deps.users.(refresh.SessionIssuer)
+	if !ok {
+		return errors.New("token authority cannot issue refreshed sessions")
+	}
+	deps.refresh.BindSessionIssuer(issuer)
+	refresh.NewHandler(deps.refresh).Register(engine.Group("/v1/accounts"))
+	return nil
 }
 
 // newSessionService returns the session registry when enabled.
@@ -131,6 +171,11 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 	if deps.sessions != nil {
 		if err := setupSessions(engine, cfg, deps); err != nil {
 			return fmt.Errorf("iam sessions: %w", err)
+		}
+	}
+	if deps.refresh != nil {
+		if err := setupRefresh(engine, deps); err != nil {
+			return fmt.Errorf("iam refresh tokens: %w", err)
 		}
 	}
 	if cfg.IAM.APIKeys.Enabled {

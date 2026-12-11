@@ -61,6 +61,18 @@ func (s *Service) Active(ctx context.Context, userID, sessionID string) (bool, e
 	return s.store.Exists(ctx, userID, sessionID)
 }
 
+// Extend implements services.SessionRegistry. Only an active session owned
+// by userID can be extended.
+func (s *Service) Extend(ctx context.Context, userID, sessionID string, expiresAt time.Time) error {
+	if !validID(sessionID) || !expiresAt.After(s.now()) {
+		return ErrInvalid
+	}
+	if err := s.store.Extend(ctx, userID, sessionID, expiresAt.UTC()); err != nil {
+		return err
+	}
+	return nil
+}
+
 // TenantVersion implements services.SessionRegistry.
 func (s *Service) TenantVersion(ctx context.Context, userID, tenantID string) (int64, error) {
 	return s.store.TenantVersion(ctx, userID, tenantID)

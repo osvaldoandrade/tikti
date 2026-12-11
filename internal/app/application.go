@@ -130,6 +130,11 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		_ = redisClient.Close()
 		return nil, err
 	}
+	refreshService, err := newRefreshService(cfg, redisClient, sessionService, auditSink)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
 	tenantRepo := repository.NewTenantRepo(redisClient)
 	retiredDefault, err := tenantRepo.RetireLegacyDefault(context.Background())
 	if err != nil {
@@ -183,16 +188,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 			return nil, err
 		}
 	}
-	userService := services.NewUserService(
-		userRepo,
-		membershipRepo,
-		roleService,
-		clientService,
-		cfg.JwtSecret,
-		cfg.IssuerBaseURL,
-		cfg.DefaultAudience,
-		cfg.JwksPrivateKey,
-		cfg.JwksKeyID,
+	userServiceOptions := []services.UserServiceOption{
 		services.WithTenantScopedTokenClaimsV1(
 			cfg.TenantScopedTokenClaimsV1,
 			cfg.TenantScopedTokenClaimsV1Tenants,
@@ -214,9 +210,23 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithCodeAdminCLI(cfg.CodeAdminCLIEnabled, cliRolloutPercent),
 		services.WithCLITenantEnrollment(cliEnrollment),
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
+		// IAM roadmap features (docs/iam); each is a no-op when disabled.
 		keyringOption(tokenKeyring),
 		mfaGateOption(cfg, mfaGate),
 		sessionRegistryOption(cfg, sessionService),
+	}
+	userServiceOptions = append(userServiceOptions, refreshOptions(cfg, refreshService)...)
+	userService := services.NewUserService(
+		userRepo,
+		membershipRepo,
+		roleService,
+		clientService,
+		cfg.JwtSecret,
+		cfg.IssuerBaseURL,
+		cfg.DefaultAudience,
+		cfg.JwksPrivateKey,
+		cfg.JwksKeyID,
+		userServiceOptions...,
 	)
 
 	workloadVerifier, err := newWorkloadTokenVerifier(cfg.WorkloadIdentity)
@@ -351,7 +361,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err := setupIAMFeatures(engine, cfg, iamDependencies{
 		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
 		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate,
-		audit: auditSink, auditChain: auditChain, sessions: sessionService,
+		audit: auditSink, auditChain: auditChain, sessions: sessionService, refresh: refreshService,
 	}); err != nil {
 		_ = redisClient.Close()
 		return nil, err

@@ -13,7 +13,17 @@ type IAMConfig struct {
 	KeyRotation KeyRotationConfig `yaml:"keyRotation"`
 	MFA         MFAConfig         `yaml:"mfa"`
 	Audit       AuditConfig       `yaml:"audit"`
-	Sessions    SessionsConfig    `yaml:"sessions"`
+	Sessions      SessionsConfig      `yaml:"sessions"`
+	RefreshTokens RefreshTokensConfig `yaml:"refreshTokens"`
+}
+
+// RefreshTokensConfig controls rotating refresh tokens (docs/iam/05).
+type RefreshTokensConfig struct {
+	Enabled                  bool `yaml:"enabled"`
+	AbsoluteLifetimeHours    int  `yaml:"absoluteLifetimeHours"`
+	IdleTimeoutHours         int  `yaml:"idleTimeoutHours"`
+	IDTokenTTLSeconds        int  `yaml:"idTokenTTLSeconds"`
+	AccessTokenMaxTTLSeconds int  `yaml:"accessTokenMaxTTLSeconds"`
 }
 
 // SessionsConfig controls the session registry (docs/iam/04-sessions.md).
@@ -128,6 +138,9 @@ func (c *Config) ValidateIAM() error {
 	if c.IAM.Sessions.Enabled && (c.IAM.Sessions.MaxSessionsPerUser < 1 || c.IAM.Sessions.MaxSessionsPerUser > 1000) {
 		return fmt.Errorf("iam.sessions.maxSessionsPerUser must be between 1 and 1000")
 	}
+	if err := c.validateRefreshTokens(); err != nil {
+		return err
+	}
 	if c.IAM.Audit.MaxEvents == 0 {
 		c.IAM.Audit.MaxEvents = 100000
 	}
@@ -231,6 +244,30 @@ func (c *Config) validateMFA() error {
 	}
 	if len(m.Issuer) > 64 {
 		return fmt.Errorf("iam.mfa.issuer must be at most 64 characters")
+	}
+	return nil
+}
+
+func (c *Config) validateRefreshTokens() error {
+	r := &c.IAM.RefreshTokens
+	if r.AbsoluteLifetimeHours == 0 {
+		r.AbsoluteLifetimeHours = 720
+	}
+	if r.IdleTimeoutHours == 0 {
+		r.IdleTimeoutHours = 168
+	}
+	if !r.Enabled {
+		return nil
+	}
+	switch {
+	case r.AbsoluteLifetimeHours < 1 || r.AbsoluteLifetimeHours > 2160:
+		return fmt.Errorf("iam.refreshTokens.absoluteLifetimeHours must be between 1 and 2160")
+	case r.IdleTimeoutHours < 1 || r.IdleTimeoutHours > r.AbsoluteLifetimeHours:
+		return fmt.Errorf("iam.refreshTokens.idleTimeoutHours must be between 1 and absoluteLifetimeHours")
+	case r.IDTokenTTLSeconds != 0 && (r.IDTokenTTLSeconds < 300 || r.IDTokenTTLSeconds > 3600):
+		return fmt.Errorf("iam.refreshTokens.idTokenTTLSeconds must be 0 or between 300 and 3600")
+	case r.AccessTokenMaxTTLSeconds != 0 && (r.AccessTokenMaxTTLSeconds < 300 || r.AccessTokenMaxTTLSeconds > 86400):
+		return fmt.Errorf("iam.refreshTokens.accessTokenMaxTTLSeconds must be 0 or between 300 and 86400")
 	}
 	return nil
 }

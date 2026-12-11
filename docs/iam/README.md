@@ -17,3 +17,4 @@ follows the same layering:
 | 02 | [Multi-factor authentication (TOTP + recovery codes)](02-mfa.md) | `iam.mfa.enabled` |
 | 03 | [Unified, tamper-evident audit trail](03-audit-trail.md) | `iam.audit.enabled` |
 | 04 | [Session registry and tenant-scoped revocation](04-sessions.md) | `iam.sessions.enabled` |
+| 05 | [Refresh tokens with rotation and reuse detection](05-refresh-tokens.md) | `iam.refreshTokens.enabled` |
