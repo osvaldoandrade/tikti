@@ -224,8 +224,17 @@ The wire format is `docs/openapi/platform-update-grants.yaml`.
   tenant (new UID), a re-attached cluster or a changed owner kind leaves the
   grant without effect.
 - **Live principal.** Every lookup, with or without `authentication`, reads the
-  principal's user record. A principal that no longer exists or is not
-  `ACTIVE` is not granted, and neither is one whose record cannot be read.
+  principal's user record and re-applies the grant-time grantee rules
+  (Invariants, "The grantee") through the same code path, so the two cannot
+  diverge (ADR-0031 §1: platform-admin authority can neither grant nor hold).
+  The principal must exist, be `ACTIVE` and human (not a machine subject, a
+  non-password/SAML `authSource` or a workload account), hold the role
+  `COMPANY_ADMIN` or `COMPANY_EMPLOYEE` (never `ADMIN`, empty or unknown) and,
+  for WORKLOAD_ADMIN on a tenant's cluster, have `companyId` equal to the
+  tenant ID the grant recorded. A holder later promoted to platform-admin,
+  moved to another tenant or whose role is emptied is not granted. So is a
+  principal whose record or workload-account check cannot be read, or a
+  service built without that check.
 - **Output:** `version` and `granted`, plus `grantId` and `grantor` when it is
   granted, and `authenticatedAt` when the request carried authentication.
 - With `authentication`, `granted` also requires
@@ -242,7 +251,8 @@ ID or grantor:
 - a scope outside the policy;
 - a WORKLOAD_ADMIN lookup without `cluster`, or with an owner that differs
   from the grant's; any other role with `cluster`;
-- a principal that does not exist or is not `ACTIVE`, or a user store error;
+- a principal that is no longer an eligible grantee (see "Live principal"),
+  or a user store or workload-account check error;
 - a missing or invalid record;
 - a store error;
 - a 2-second timeout;

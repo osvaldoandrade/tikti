@@ -468,3 +468,90 @@ func TestPlatformUpdateGrantLookupChecksLiveOwnerAndPrincipal(t *testing.T) {
 		*f.auth, f.service.users = saved, users
 	}
 }
+
+// ADR-0031 §1 "The grantee", held, not only granted: every lookup re-applies
+// the grant-time grantee rules to the principal's current record. A holder
+// that later gains platform-admin authority, moves to another tenant, loses
+// its role or becomes a workload account answers not granted, with or without
+// authentication.
+func TestPlatformUpdateGrantLookupRechecksTheGrantee(t *testing.T) {
+	f := newPUGFixture(t)
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
+	f.mustBootstrap(t, pugBootstrap())
+	lookup := func(principal string, role domain.PlatformUpdateRole, scope string, authentication bool) domain.PlatformUpdateGrantLookupResponse {
+		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope,
+			Cluster: pugCurrentOwner(role, scope)}
+		if authentication {
+			req.Authentication = pugAuthentication()
+		}
+		return f.service.Lookup(context.Background(), req)
+	}
+	holders := []struct {
+		principal string
+		role      domain.PlatformUpdateRole
+		scope     string
+		tenant    string
+	}{
+		{"attacher", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster, pugTenant},
+		{"operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation, pugOperatorHome},
+	}
+	record := func(id, tenant string, role domain.UserRole) *domain.User {
+		return &domain.User{Id: id, Status: domain.UserStatusActive, TokenVersion: 2, Role: role, AuthSource: domain.AuthSourcePassword, CompanyId: ptrString(tenant)}
+	}
+	for _, holder := range holders {
+		for _, authentication := range []bool{false, true} {
+			if got := lookup(holder.principal, holder.role, holder.scope, authentication); !got.Granted {
+				t.Fatalf("%s baseline (authentication %v): lookup = %+v", holder.principal, authentication, got)
+			}
+		}
+	}
+
+	for name, change := range map[string]func(id, tenant string){
+		"promoted to platform-admin": func(id, tenant string) {
+			f.auth.users = map[string]*domain.User{id: record(id, tenant, domain.RoleAdmin)}
+		},
+		"role emptied": func(id, tenant string) { f.auth.users = map[string]*domain.User{id: record(id, tenant, "")} },
+		"unknown role": func(id, tenant string) { f.auth.users = map[string]*domain.User{id: record(id, tenant, "OWNER")} },
+		"machine auth source": func(id, tenant string) {
+			user := record(id, tenant, domain.RoleCompanyEmployee)
+			user.AuthSource = "service-account"
+			f.auth.users = map[string]*domain.User{id: user}
+		},
+		"workload account": func(id, _ string) { f.auth.workloadAccounts = map[string]bool{id: true} },
+		"workload account check down": func(string, string) { f.auth.workloadAccountErr = errors.New("down") },
+		"no workload account check": func(string, string) { f.service.workloadAccounts = nil },
+	} {
+		for _, holder := range holders {
+			saved, accounts := *f.auth, f.service.workloadAccounts
+			change(holder.principal, holder.tenant)
+			for _, authentication := range []bool{false, true} {
+				if got := lookup(holder.principal, holder.role, holder.scope, authentication); got.Granted || got.StepUpRequired || got.GrantID != "" || got.Grantor != "" {
+					t.Fatalf("%s, %s (authentication %v): lookup = %+v", name, holder.principal, authentication, got)
+				}
+			}
+			*f.auth, f.service.workloadAccounts = saved, accounts
+		}
+	}
+
+	// A WORKLOAD_ADMIN of a tenant's cluster that moves to another tenant, or
+	// loses its tenant, no longer holds; an installation-scoped role has no
+	// tenant to belong to, so the same move leaves MASTER_ADMIN held.
+	for name, tenant := range map[string]*string{"another tenant": ptrString("other-tenant"), "no tenant": nil, "retired default tenant": ptrString(domain.RetiredDefaultTenantID)} {
+		for _, authentication := range []bool{false, true} {
+			user := record("attacher", pugTenant, domain.RoleCompanyAdmin)
+			user.CompanyId = tenant
+			f.auth.users = map[string]*domain.User{"attacher": user}
+			if got := lookup("attacher", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster, authentication); got.Granted || got.StepUpRequired || got.GrantID != "" {
+				t.Fatalf("%s (authentication %v): WORKLOAD_ADMIN lookup = %+v", name, authentication, got)
+			}
+			moved := record("operator", pugOperatorHome, domain.RoleCompanyAdmin)
+			moved.CompanyId = tenant
+			f.auth.users = map[string]*domain.User{"operator": moved}
+			if got := lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation, authentication); !got.Granted {
+				t.Fatalf("%s (authentication %v): MASTER_ADMIN lookup = %+v", name, authentication, got)
+			}
+		}
+	}
+	f.auth.users = nil
+}

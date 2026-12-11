@@ -352,7 +352,15 @@ func (s *platformUpdateGrantService) checkGrantee(ctx context.Context, req domai
 	if err != nil {
 		return err
 	}
-	if !domain.PlatformUpdateGranteeEligible(user, req.Principal, req.Cluster) {
+	return s.granteeEligible(ctx, user, req.Principal, req.Cluster)
+}
+
+// granteeEligible is the one grantee rule set, applied at grant time to the
+// requested cluster owner and at every lookup to the owner the grant
+// recorded, so a holder who later gains platform-admin authority, changes
+// tenant, loses its role or becomes a workload account no longer holds.
+func (s *platformUpdateGrantService) granteeEligible(ctx context.Context, user *domain.User, principal string, cluster *domain.PlatformUpdateClusterOwner) error {
+	if !domain.PlatformUpdateGranteeEligible(user, principal, cluster) {
 		return domain.ErrPlatformUpdateGrantDenied
 	}
 	if s.workloadAccounts == nil {
@@ -552,10 +560,13 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 	if req.Role == domain.PlatformUpdateRoleWorkloadAdmin && (stored.Grant.Cluster == nil || *req.Cluster != *stored.Grant.Cluster) {
 		return response
 	}
-	// The principal must still be an existing, active user, whether or not
-	// the request carries authentication.
-	user, err := s.users.FindByID(ctx, req.Principal)
-	if err != nil || user == nil || ctx.Err() != nil || user.Id != req.Principal || user.Status != domain.UserStatusActive {
+	// The principal must still be an eligible grantee under the grant-time
+	// rules (ADR-0031 §1 "The grantee"), whether or not the request carries
+	// authentication: an existing, active human, not a workload account, with
+	// no persisted platform-admin authority and, on a tenant's cluster, a
+	// member of the tenant the grant recorded.
+	user, err := s.loadPrincipal(ctx, req.Principal)
+	if err != nil || s.granteeEligible(ctx, user, req.Principal, stored.Grant.Cluster) != nil || ctx.Err() != nil {
 		return response
 	}
 	granted := domain.PlatformUpdateGrantLookupResponse{

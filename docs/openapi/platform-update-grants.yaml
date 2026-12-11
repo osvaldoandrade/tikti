@@ -23,8 +23,14 @@ paths:
         Reads only explicit grant records. No tenant role, membership, group,
         JIT elevation or platform-admin privilege implies a grant. Every
         lookup, with or without authentication, also reads the principal's
-        user record and answers granted=false unless it exists and is
-        ACTIVE. A WORKLOAD_ADMIN lookup must carry the cluster's current
+        user record and re-applies the grant-time grantee rules, answering
+        granted=false unless the principal exists, is ACTIVE and human (not
+        a machine subject or workload account), has the role COMPANY_ADMIN
+        or COMPANY_EMPLOYEE (no persisted platform-admin authority) and, for
+        WORKLOAD_ADMIN on a tenant's cluster, has companyId equal to the
+        tenant the grant recorded. A holder later promoted to platform-admin,
+        moved to another tenant or whose role is emptied is not granted.
+        A WORKLOAD_ADMIN lookup must carry the cluster's current
         owner, which must equal the owner recorded on the grant. Every
         failure answers granted=false without a grant ID or grantor. When
         the request carries authentication, granted also requires that the
