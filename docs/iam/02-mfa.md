@@ -1,4 +1,4 @@
-# IAM-02 — Multi-factor authentication (TOTP + recovery codes)
+# IAM-02 — Multi-factor authentication (TOTP, WebAuthn/passkeys, recovery codes)
 
 Status: Implemented (feature flag `iam.mfa.enabled`, default **off**)
 Related: IAM-01 (amr claims), IAM-03 (audit)
@@ -22,14 +22,14 @@ Goals
 3. Policy `requiredForAdmins`: password `ADMIN` users who are not enrolled are
    forced through enrolment at their next sign-in (no lock-out, no idToken
    without MFA).
-4. Issued idTokens carry RFC 8176 `amr` (`pwd`, `otp`, `mfa`), which the
+4. **WebAuthn / passkeys** (phishing-resistant, W3C WebAuthn Level 3) as a
+   second factor next to TOTP: users register one or more authenticators
+   (security keys, platform passkeys) and answer an assertion at sign-in.
+5. Issued idTokens carry RFC 8176 `amr` (`pwd`, `otp`, `mfa`), which the
    existing exchange already propagates to access tokens.
 
 Non-goals (this PR)
 
-* WebAuthn/passkeys. The factor abstraction (`Verifier` port) is designed so a
-  WebAuthn verifier plugs in without changing the use cases (OCP); it ships in
-  a follow-up because it needs an RP-ID/origin contract with the Console.
 * SMS/e-mail OTP (phishable and SIM-swappable; intentionally excluded).
 * MFA for OOB e-mail sign-in and SAML (the IdP owns SAML MFA).
 
@@ -70,6 +70,39 @@ Administrative reset (lost device): `POST /v1/admin/identity/users/{userId}/mfa/
 (installation API key + current admin bearer + platform provenance). The reset
 also bumps the user's `tokenVersion`, ending every session.
 
+### 3.4 WebAuthn ceremonies (IAM-02b)
+
+```
+POST /v1/accounts/mfa/webauthn/register/begin   {idToken | mfaEnrollmentTicket}
+  → {registrationId, options: PublicKeyCredentialCreationOptions}
+POST /v1/accounts/mfa/webauthn/register/finish  {idToken | mfaEnrollmentTicket,
+       registrationId, name, credential: <navigator.credentials.create() JSON>}
+  → {recoveryCodes? (first factor only), session? (ticket flow)}
+POST /v1/accounts/mfa/webauthn/assert/begin     {mfaPendingCredential}
+  → {options: PublicKeyCredentialRequestOptions}
+POST /v1/accounts/mfa/finalize {mfaPendingCredential, method:"webauthn",
+       credential: <navigator.credentials.get() JSON>}
+  → SignInResp (amr = ["hwk","mfa","pwd"])
+POST /v1/accounts/mfa/webauthn/remove {idToken, credentialId, method, code}
+```
+
+* **RP-ID/origin contract** (the Console agreement): `iam.mfa.webauthn.rpId`
+  (registrable domain, e.g. `example.com`) and the exact `origins` allowed
+  (`https://console.example.com`; `http://localhost` only for development).
+  Assertions from any other origin or RP-ID hash are rejected by the library.
+* Ceremony `SessionData` (challenge, user handle, allowed credentials, user
+  verification) is kept **server-side** in Redis for 5 minutes and consumed
+  once; registration sessions are bound to the user, assertion sessions to
+  the MFA challenge.
+* User verification is `preferred`; resident keys `preferred` (passkeys).
+* Attestation `none` (privacy; no enterprise attestation policy in v1).
+* Each user gets a random 64-byte WebAuthn user handle; credential IDs are
+  unique per user; at most 10 credentials.
+* **Clone detection**: a non-zero sign counter that does not increase fails
+  the assertion and is audited (`mfa.webauthn.clone_warning`).
+* Removing a credential requires a current TOTP or recovery code; removing
+  the last factor of an admin under `requiredForAdmins` is refused.
+
 ## 4. Domain model
 
 ```
@@ -77,6 +110,9 @@ Enrollment (per user)
   UserID
   TOTP          { SecretCiphertext, Activated bool, LastStep int64 }
   RecoveryCodes []Hash            // HMAC-SHA256(pepper, code), single use
+  WebAuthnHandle []byte           // random 64-byte user handle
+  WebAuthn      []{Name, CreatedAt, LastUsedAt, Credential (public key,
+                   sign count, transports, flags)}
   UpdatedAt
 
 Challenge (Redis, TTL 5 min, single use)
@@ -131,6 +167,11 @@ iam:
     encryptionKeyFile: /etc/tikti/mfa.key   # ≥ 32 bytes (or encryptionKey)
     requiredForAdmins: false
     challengeTTLSeconds: 300        # 60..600
+    webauthn:
+      enabled: false
+      rpId: example.com
+      rpDisplayName: Tikti
+      origins: ["https://console.example.com"]
 ```
 
 ## 7. Test plan
@@ -143,3 +184,6 @@ iam:
   disable rules, admin reset.
 * HTTP: full password → MFA_REQUIRED → finalize flow, forced enrolment flow,
   response shapes, `no-store`.
+* WebAuthn with a software ES256 authenticator: registration, assertion,
+  wrong origin, replayed/foreign ceremony session, sign-count regression,
+  credential removal, WebAuthn-only enrolment counts as MFA.

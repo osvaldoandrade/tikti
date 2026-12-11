@@ -122,3 +122,41 @@ func (r *RedisChallengeStore) Consume(ctx context.Context, id string) (bool, err
 	deleted, err := r.client.Del(ctx, challengeRedisKey(id)).Result()
 	return deleted == 1, err
 }
+
+// RedisCeremonyStore implements CeremonyStore.
+type RedisCeremonyStore struct{ client redis.UniversalClient }
+
+// NewRedisCeremonyStore returns the Redis ceremony adapter.
+func NewRedisCeremonyStore(client redis.UniversalClient) *RedisCeremonyStore {
+	return &RedisCeremonyStore{client: client}
+}
+
+func ceremonyKey(id string) string { return redisPrefix + "ceremony:" + challengeKey(id) }
+
+// Put implements CeremonyStore.
+func (r *RedisCeremonyStore) Put(ctx context.Context, id string, ceremony Ceremony, ttl time.Duration) error {
+	raw, err := json.Marshal(ceremony)
+	if err != nil {
+		return err
+	}
+	return r.client.Set(ctx, ceremonyKey(id), raw, ttl).Err()
+}
+
+// Take implements CeremonyStore (GET+DEL in one transaction).
+func (r *RedisCeremonyStore) Take(ctx context.Context, id string) (*Ceremony, error) {
+	pipe := r.client.TxPipeline()
+	get := pipe.Get(ctx, ceremonyKey(id))
+	pipe.Del(ctx, ceremonyKey(id))
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, ErrUnavailable
+	}
+	raw, err := get.Bytes()
+	if err != nil {
+		return nil, ErrInvalidChallenge
+	}
+	var ceremony Ceremony
+	if json.Unmarshal(raw, &ceremony) != nil {
+		return nil, ErrInvalidChallenge
+	}
+	return &ceremony, nil
+}

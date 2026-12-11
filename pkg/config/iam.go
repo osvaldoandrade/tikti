@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -128,12 +130,21 @@ func (a AuditConfig) LogSinkEnabled() bool { return a.LogSink == nil || *a.LogSi
 
 // MFAConfig controls TOTP multi-factor authentication (docs/iam/02-mfa.md).
 type MFAConfig struct {
-	Enabled             bool   `yaml:"enabled"`
-	Issuer              string `yaml:"issuer"`
-	EncryptionKey       string `yaml:"encryptionKey"`
-	EncryptionKeyFile   string `yaml:"encryptionKeyFile"`
-	RequiredForAdmins   bool   `yaml:"requiredForAdmins"`
-	ChallengeTTLSeconds int    `yaml:"challengeTTLSeconds"`
+	Enabled             bool           `yaml:"enabled"`
+	Issuer              string         `yaml:"issuer"`
+	EncryptionKey       string         `yaml:"encryptionKey"`
+	EncryptionKeyFile   string         `yaml:"encryptionKeyFile"`
+	RequiredForAdmins   bool           `yaml:"requiredForAdmins"`
+	ChallengeTTLSeconds int            `yaml:"challengeTTLSeconds"`
+	WebAuthn            WebAuthnConfig `yaml:"webauthn"`
+}
+
+// WebAuthnConfig is the RP-ID/origin contract for passkeys (docs/iam/02 §3.4).
+type WebAuthnConfig struct {
+	Enabled       bool     `yaml:"enabled"`
+	RPID          string   `yaml:"rpId"`
+	RPDisplayName string   `yaml:"rpDisplayName"`
+	Origins       []string `yaml:"origins"`
 }
 
 // KeyRotationConfig declares overlapping keys (docs/iam/01-signing-key-rotation.md).
@@ -349,6 +360,25 @@ func (c *Config) validateMFA() error {
 	}
 	if len(m.Issuer) > 64 {
 		return fmt.Errorf("iam.mfa.issuer must be at most 64 characters")
+	}
+	if w := &m.WebAuthn; w.Enabled {
+		if w.RPDisplayName == "" {
+			w.RPDisplayName = m.Issuer
+		}
+		if w.RPID == "" || strings.ContainsAny(w.RPID, ":/ ") || len(w.Origins) == 0 {
+			return fmt.Errorf("iam.mfa.webauthn requires an rpId (domain) and at least one origin")
+		}
+		for _, origin := range w.Origins {
+			u, err := url.Parse(origin)
+			local := err == nil && u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
+			if err != nil || u.Path != "" && u.Path != "/" || !local && (u.Scheme != "https" || u.Host == "") {
+				return fmt.Errorf("iam.mfa.webauthn.origins must be https origins (http only for localhost)")
+			}
+			host := u.Hostname()
+			if host != w.RPID && !strings.HasSuffix(host, "."+w.RPID) && !local {
+				return fmt.Errorf("iam.mfa.webauthn origin %q is not within rpId %q", origin, w.RPID)
+			}
+		}
 	}
 	return nil
 }
