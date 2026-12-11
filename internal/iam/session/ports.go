@@ -14,4 +14,5 @@ type Store interface {
 	Delete(ctx context.Context, userID string, sessionIDs ...string) (int, error)
 	TenantVersion(ctx context.Context, userID, tenantID string) (int64, error)
 	IncrementTenantVersion(ctx context.Context, userID, tenantID string) (int64, error)
+	LastSignIn(ctx context.Context, userID string) (time.Time, bool)
 }

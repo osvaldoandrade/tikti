@@ -19,6 +19,21 @@ type IAMConfig struct {
 	SCIM          SCIMConfig          `yaml:"scim"`
 	OIDC          OIDCConfig          `yaml:"oidc"`
 	Introspection FeatureToggle       `yaml:"introspection"`
+	JIT           JITConfig           `yaml:"jit"`
+	AccessReviews AccessReviewsConfig `yaml:"accessReviews"`
+}
+
+// JITConfig controls just-in-time elevation (docs/iam/09).
+type JITConfig struct {
+	Enabled              bool `yaml:"enabled"`
+	MaxDurationMinutes   int  `yaml:"maxDurationMinutes"`
+	BreakGlassMaxMinutes int  `yaml:"breakGlassMaxMinutes"`
+}
+
+// AccessReviewsConfig controls access reviews (docs/iam/09).
+type AccessReviewsConfig struct {
+	Enabled         bool `yaml:"enabled"`
+	RevokeUndecided bool `yaml:"revokeUndecided"`
 }
 
 // FeatureToggle is a feature with no settings besides its flag.
@@ -212,6 +227,16 @@ func (c *Config) ValidateIAM() error {
 	}
 	if err := c.validateOIDC(); err != nil {
 		return err
+	}
+	jit := &c.IAM.JIT
+	if jit.MaxDurationMinutes == 0 {
+		jit.MaxDurationMinutes = 480
+	}
+	if jit.BreakGlassMaxMinutes == 0 {
+		jit.BreakGlassMaxMinutes = 60
+	}
+	if jit.Enabled && (jit.MaxDurationMinutes < 15 || jit.MaxDurationMinutes > 1440 || jit.BreakGlassMaxMinutes < 5 || jit.BreakGlassMaxMinutes > jit.MaxDurationMinutes) {
+		return fmt.Errorf("iam.jit durations are outside the reviewed bounds")
 	}
 	if c.IAM.SCIM.MaxPageSize == 0 {
 		c.IAM.SCIM.MaxPageSize = 200

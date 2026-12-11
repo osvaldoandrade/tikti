@@ -151,3 +151,8 @@ func validID(id string) bool {
 	_, err := base64.RawURLEncoding.DecodeString(id)
 	return err == nil
 }
+
+// LastSignIn reports when the user last started an interactive session.
+func (s *Service) LastSignIn(ctx context.Context, userID string) (time.Time, bool) {
+	return s.store.LastSignIn(ctx, userID)
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,10 +22,12 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/credential"
 	"github.com/osvaldoandrade/tikti/internal/iam/introspect"
+	"github.com/osvaldoandrade/tikti/internal/iam/jit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/iam/oidc"
 	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
+	"github.com/osvaldoandrade/tikti/internal/iam/review"
 	"github.com/osvaldoandrade/tikti/internal/iam/scim"
 	"github.com/osvaldoandrade/tikti/internal/iam/session"
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
@@ -52,7 +55,10 @@ type iamDependencies struct {
 	// oidcHTTP overrides the SSRF-safe client (tests only).
 	oidcHTTP     *http.Client
 	oidcInsecure bool
-	clientIP     func(*gin.Context) string
+	directory    services.IdentityDirectoryService
+	// background is the lifetime context for background workers.
+	background context.Context
+	clientIP   func(*gin.Context) string
 }
 
 // newRefreshService returns the refresh-token service when enabled. The
@@ -192,6 +198,11 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 	if cfg.IAM.SCIM.Enabled {
 		if err := setupSCIM(engine, cfg, deps); err != nil {
 			return fmt.Errorf("iam scim: %w", err)
+		}
+	}
+	if cfg.IAM.JIT.Enabled || cfg.IAM.AccessReviews.Enabled {
+		if err := setupAccessGovernance(engine, cfg, deps); err != nil {
+			return fmt.Errorf("iam access governance: %w", err)
 		}
 	}
 	var partnerKeys *apikey.Service
@@ -647,4 +658,167 @@ func signatureVerifier(cfg *config.Config) (introspect.SignatureVerifier, error)
 	return func(token, issuer, audience string) (jwt.MapClaims, error) {
 		return utils.ValidateRS256(token, &key.PublicKey, issuer, audience)
 	}, nil
+}
+
+// directoryAssignments adapts direct user assignments for JIT and reviews.
+type directoryAssignments struct {
+	directory services.IdentityDirectoryService
+}
+
+func (d directoryAssignments) etag(assignment *domain.AccessAssignment) string {
+	if assignment == nil {
+		return ""
+	}
+	return repository.IdentityETag(assignment.Version)
+}
+
+func (d directoryAssignments) current(ctx context.Context, tenantID, userID string) (*domain.AccessAssignment, error) {
+	assignment, err := d.directory.GetAssignment(ctx, tenantID, domain.AccessPrincipalUser, userID)
+	if errors.Is(err, domain.ErrNotFound) {
+		return nil, nil
+	}
+	return assignment, err
+}
+
+// AddRole implements jit.Assignments with version CAS and bounded retries.
+func (d directoryAssignments) AddRole(ctx context.Context, tenantID, userID, role string) (bool, error) {
+	for range 8 {
+		assignment, err := d.current(ctx, tenantID, userID)
+		if err != nil {
+			return false, jit.ErrUnavailable
+		}
+		roles := []string{}
+		if assignment != nil {
+			if slices.Contains(assignment.Roles, role) {
+				return false, nil
+			}
+			roles = append(roles, assignment.Roles...)
+		}
+		_, _, err = d.directory.PutAssignment(ctx, tenantID, domain.AccessPrincipalUser, userID, append(roles, role), d.etag(assignment))
+		switch {
+		case err == nil:
+			return true, nil
+		case errors.Is(err, domain.ErrVersionConflict):
+			continue
+		case errors.Is(err, domain.ErrMembershipDependencyNotFound), errors.Is(err, domain.ErrDirectoryInvariant),
+			errors.Is(err, domain.ErrNotFound), errors.Is(err, domain.ErrMembershipDependencyInactive), errors.Is(err, domain.ErrInvalidArgument):
+			return false, jit.ErrInvalid
+		default:
+			return false, jit.ErrUnavailable
+		}
+	}
+	return false, jit.ErrUnavailable
+}
+
+// RemoveRole implements jit.Assignments.
+func (d directoryAssignments) RemoveRole(ctx context.Context, tenantID, userID, role string) error {
+	for range 8 {
+		assignment, err := d.current(ctx, tenantID, userID)
+		if err != nil {
+			return jit.ErrUnavailable
+		}
+		if assignment == nil || !slices.Contains(assignment.Roles, role) {
+			return nil
+		}
+		remaining := slices.DeleteFunc(slices.Clone(assignment.Roles), func(r string) bool { return r == role })
+		if len(remaining) == 0 {
+			_, err = d.directory.DeleteAssignment(ctx, tenantID, domain.AccessPrincipalUser, userID, d.etag(assignment))
+		} else {
+			_, _, err = d.directory.PutAssignment(ctx, tenantID, domain.AccessPrincipalUser, userID, remaining, d.etag(assignment))
+		}
+		if errors.Is(err, domain.ErrVersionConflict) {
+			continue
+		}
+		if err != nil {
+			return jit.ErrUnavailable
+		}
+		return nil
+	}
+	return jit.ErrUnavailable
+}
+
+// List implements review.AssignmentCatalog.
+func (d directoryAssignments) List(ctx context.Context, tenantID string) ([]review.Assignment, error) {
+	out := []review.Assignment{}
+	token := ""
+	for range 1000 {
+		page, err := d.directory.ListAssignments(ctx, tenantID, token, 200)
+		if err != nil {
+			return nil, err
+		}
+		for _, assignment := range page.Assignments {
+			out = append(out, review.Assignment{PrincipalType: string(assignment.PrincipalType), PrincipalID: assignment.PrincipalID, Roles: assignment.Roles, Version: assignment.Version})
+		}
+		if page.NextPageToken == "" {
+			return out, nil
+		}
+		token = page.NextPageToken
+	}
+	return nil, errors.New("assignment listing did not terminate")
+}
+
+// Remove implements review.AssignmentCatalog.
+func (d directoryAssignments) Remove(ctx context.Context, tenantID string, assignment review.Assignment) error {
+	deleted, err := d.directory.DeleteAssignment(ctx, tenantID, domain.AccessPrincipalType(assignment.PrincipalType), assignment.PrincipalID, repository.IdentityETag(assignment.Version))
+	switch {
+	case errors.Is(err, domain.ErrVersionConflict), errors.Is(err, domain.ErrNotFound), err == nil && !deleted:
+		return review.ErrStale
+	case err != nil:
+		return err
+	}
+	return nil
+}
+
+func setupAccessGovernance(engine *gin.Engine, cfg *config.Config, deps iamDependencies) error {
+	if deps.directory == nil || deps.redis == nil || deps.users == nil {
+		return errors.New("identity directory, redis and token authority are required")
+	}
+	assignments := directoryAssignments{directory: deps.directory}
+	base := "/v1/admin/tenants/:tenantId"
+	admin := []gin.HandlerFunc{installationAPIKey(cfg), controllers.RequireCurrentAdminToken(deps.users, cfg)}
+	read := append(slices.Clone(admin), controllers.RequireTenantIdentityAuthority(cfg, false))
+	write := append(slices.Clone(admin), controllers.RequireTenantIdentityAuthority(cfg, true))
+	if cfg.IAM.JIT.Enabled {
+		var revoker jit.SessionRevoker
+		if deps.sessions != nil {
+			revoker = deps.sessions
+		}
+		svc, err := jit.NewService(jit.NewRedisStore(deps.redis), assignments, revoker, deps.audit, jit.Policy{
+			MaxDuration:        time.Duration(cfg.IAM.JIT.MaxDurationMinutes) * time.Minute,
+			BreakGlassDuration: time.Duration(cfg.IAM.JIT.BreakGlassMaxMinutes) * time.Minute,
+		})
+		if err != nil {
+			return err
+		}
+		handler := jit.NewHandler(svc, controllers.CurrentAdminSubject, func(c *gin.Context) bool {
+			return controllers.HasTenantIdentityWrite(c, cfg, c.Param("tenantId"))
+		})
+		engine.POST(base+"/access-requests", append(slices.Clone(read), handler.Request)...)
+		engine.POST(base+"/access-requests/break-glass", append(slices.Clone(write), handler.BreakGlass)...)
+		engine.GET(base+"/access-requests", append(slices.Clone(read), handler.List)...)
+		engine.POST(base+"/access-requests/:id/approve", append(slices.Clone(write), handler.Approve)...)
+		engine.POST(base+"/access-requests/:id/deny", append(slices.Clone(write), handler.Deny)...)
+		engine.POST(base+"/access-requests/:id/revoke", append(slices.Clone(write), handler.Revoke)...)
+		if deps.background != nil {
+			go svc.RunSweeper(deps.background, 30*time.Second)
+		}
+	}
+	if cfg.IAM.AccessReviews.Enabled {
+		var lastSignIn review.LastSignIn
+		var revoker review.SessionRevoker
+		if deps.sessions != nil {
+			lastSignIn, revoker = deps.sessions, deps.sessions
+		}
+		svc, err := review.NewService(review.NewRedisStore(deps.redis), assignments, lastSignIn, revoker, deps.audit, cfg.IAM.AccessReviews.RevokeUndecided)
+		if err != nil {
+			return err
+		}
+		handler := review.NewHandler(svc, controllers.CurrentAdminSubject)
+		engine.POST(base+"/access-reviews", append(slices.Clone(write), handler.Open)...)
+		engine.GET(base+"/access-reviews", append(slices.Clone(read), handler.List)...)
+		engine.GET(base+"/access-reviews/:id", append(slices.Clone(read), handler.Get)...)
+		engine.POST(base+"/access-reviews/:id/items/:itemId/decision", append(slices.Clone(write), handler.Decide)...)
+		engine.POST(base+"/access-reviews/:id/complete", append(slices.Clone(write), handler.Complete)...)
+	}
+	return nil
 }
