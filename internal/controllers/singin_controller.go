@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -37,6 +38,11 @@ func (ctrl *SignInController) Handle(ctx *gin.Context) {
 	})
 	result := <-ch
 	if e, ok := result.(error); ok {
+		var challenge *domain.MFAChallengeError
+		if errors.As(e, &challenge) {
+			mfa.WriteChallenge(ctx, challenge)
+			return
+		}
 		switch {
 		case errors.Is(e, domain.ErrRateLimited):
 			ctx.JSON(http.StatusTooManyRequests, gin.H{"error": domain.ErrRateLimited.Error()})
