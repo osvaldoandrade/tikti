@@ -518,9 +518,9 @@ func TestPlatformUpdateGrantLookupRechecksTheGrantee(t *testing.T) {
 			user.AuthSource = "service-account"
 			f.auth.users = map[string]*domain.User{id: user}
 		},
-		"workload account": func(id, _ string) { f.auth.workloadAccounts = map[string]bool{id: true} },
+		"workload account":            func(id, _ string) { f.auth.workloadAccounts = map[string]bool{id: true} },
 		"workload account check down": func(string, string) { f.auth.workloadAccountErr = errors.New("down") },
-		"no workload account check": func(string, string) { f.service.workloadAccounts = nil },
+		"no workload account check":   func(string, string) { f.service.workloadAccounts = nil },
 	} {
 		for _, holder := range holders {
 			saved, accounts := *f.auth, f.service.workloadAccounts
