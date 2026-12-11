@@ -125,6 +125,7 @@ type userService struct {
 	requireSessionID                  bool
 	refresh                           RefreshTokenIssuer
 	credentialGuard                   CredentialGuard
+	passwordUpgrader                  PasswordUpgrader
 	passwordPolicy                    PasswordPolicy
 	idTokenTTL                        time.Duration
 	accessTokenMaxTTL                 time.Duration
@@ -289,6 +290,7 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 	if u.PasswordChangeRequired {
 		return nil, domain.ErrPasswordChangeRequired
 	}
+	s.upgradePassword(ctx, u, req.Password)
 	if s.mfaGate != nil {
 		challenge, gateErr := s.mfaGate.BeginSignIn(ctx, u)
 		if gateErr != nil {

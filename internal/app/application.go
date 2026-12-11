@@ -367,7 +367,8 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	setupAIGatewayIdentityMappings(engine, cfg, services.NewAIGatewayIdentityService(tenantRepo, roleService, aiClients, aiAssignments), userService)
 	if err := setupIAMFeatures(engine, cfg, iamDependencies{
 		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
-		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate,
+		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate, userRepo: userRepo,
+		directory: directoryService, background: context.Background(),
 		audit: auditSink, auditChain: auditChain, sessions: sessionService, refresh: refreshService,
 	}); err != nil {
 		_ = redisClient.Close()

@@ -2,6 +2,8 @@ package config
 
 import (
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 )
 
@@ -16,6 +18,46 @@ type IAMConfig struct {
 	Sessions      SessionsConfig      `yaml:"sessions"`
 	RefreshTokens RefreshTokensConfig `yaml:"refreshTokens"`
 	Credentials   CredentialsConfig   `yaml:"credentials"`
+	SCIM          SCIMConfig          `yaml:"scim"`
+	OIDC          OIDCConfig          `yaml:"oidc"`
+	Introspection FeatureToggle       `yaml:"introspection"`
+	JIT           JITConfig           `yaml:"jit"`
+	AccessReviews AccessReviewsConfig `yaml:"accessReviews"`
+}
+
+// JITConfig controls just-in-time elevation (docs/iam/09).
+type JITConfig struct {
+	Enabled              bool `yaml:"enabled"`
+	MaxDurationMinutes   int  `yaml:"maxDurationMinutes"`
+	BreakGlassMaxMinutes int  `yaml:"breakGlassMaxMinutes"`
+}
+
+// AccessReviewsConfig controls access reviews (docs/iam/09).
+type AccessReviewsConfig struct {
+	Enabled         bool `yaml:"enabled"`
+	RevokeUndecided bool `yaml:"revokeUndecided"`
+}
+
+// FeatureToggle is a feature with no settings besides its flag.
+type FeatureToggle struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+// OIDCConfig controls inbound OIDC federation (docs/iam/08-oidc.md).
+type OIDCConfig struct {
+	Enabled              bool     `yaml:"enabled"`
+	EncryptionKey        string   `yaml:"encryptionKey"`
+	EncryptionKeyFile    string   `yaml:"encryptionKeyFile"`
+	CookieName           string   `yaml:"cookieName"`
+	CookieDomain         string   `yaml:"cookieDomain"`
+	AllowedReturnOrigins []string `yaml:"allowedReturnOrigins"`
+	ClockSkewSeconds     int      `yaml:"clockSkewSeconds"`
+}
+
+// SCIMConfig controls SCIM 2.0 provisioning (docs/iam/07-scim.md).
+type SCIMConfig struct {
+	Enabled     bool `yaml:"enabled"`
+	MaxPageSize int  `yaml:"maxPageSize"`
 }
 
 // CredentialsConfig controls lockout and password policy (docs/iam/06).
@@ -40,6 +82,8 @@ type PasswordPolicyConfig struct {
 	HistorySize   *int              `yaml:"historySize"`
 	BlocklistFile string            `yaml:"blocklistFile"`
 	BreachCheck   BreachCheckConfig `yaml:"breachCheck"`
+	// RehashToArgon2id upgrades bcrypt verifiers to Argon2id on sign-in.
+	RehashToArgon2id bool `yaml:"rehashToArgon2id"`
 }
 
 // History returns the effective history size (default 5).
@@ -86,12 +130,21 @@ func (a AuditConfig) LogSinkEnabled() bool { return a.LogSink == nil || *a.LogSi
 
 // MFAConfig controls TOTP multi-factor authentication (docs/iam/02-mfa.md).
 type MFAConfig struct {
-	Enabled             bool   `yaml:"enabled"`
-	Issuer              string `yaml:"issuer"`
-	EncryptionKey       string `yaml:"encryptionKey"`
-	EncryptionKeyFile   string `yaml:"encryptionKeyFile"`
-	RequiredForAdmins   bool   `yaml:"requiredForAdmins"`
-	ChallengeTTLSeconds int    `yaml:"challengeTTLSeconds"`
+	Enabled             bool           `yaml:"enabled"`
+	Issuer              string         `yaml:"issuer"`
+	EncryptionKey       string         `yaml:"encryptionKey"`
+	EncryptionKeyFile   string         `yaml:"encryptionKeyFile"`
+	RequiredForAdmins   bool           `yaml:"requiredForAdmins"`
+	ChallengeTTLSeconds int            `yaml:"challengeTTLSeconds"`
+	WebAuthn            WebAuthnConfig `yaml:"webauthn"`
+}
+
+// WebAuthnConfig is the RP-ID/origin contract for passkeys (docs/iam/02 §3.4).
+type WebAuthnConfig struct {
+	Enabled       bool     `yaml:"enabled"`
+	RPID          string   `yaml:"rpId"`
+	RPDisplayName string   `yaml:"rpDisplayName"`
+	Origins       []string `yaml:"origins"`
 }
 
 // KeyRotationConfig declares overlapping keys (docs/iam/01-signing-key-rotation.md).
@@ -184,6 +237,25 @@ func (c *Config) ValidateIAM() error {
 	}
 	if err := c.validateCredentials(); err != nil {
 		return err
+	}
+	if err := c.validateOIDC(); err != nil {
+		return err
+	}
+	jit := &c.IAM.JIT
+	if jit.MaxDurationMinutes == 0 {
+		jit.MaxDurationMinutes = 480
+	}
+	if jit.BreakGlassMaxMinutes == 0 {
+		jit.BreakGlassMaxMinutes = 60
+	}
+	if jit.Enabled && (jit.MaxDurationMinutes < 15 || jit.MaxDurationMinutes > 1440 || jit.BreakGlassMaxMinutes < 5 || jit.BreakGlassMaxMinutes > jit.MaxDurationMinutes) {
+		return fmt.Errorf("iam.jit durations are outside the reviewed bounds")
+	}
+	if c.IAM.SCIM.MaxPageSize == 0 {
+		c.IAM.SCIM.MaxPageSize = 200
+	}
+	if c.IAM.SCIM.Enabled && (c.IAM.SCIM.MaxPageSize < 1 || c.IAM.SCIM.MaxPageSize > 1000) {
+		return fmt.Errorf("iam.scim.maxPageSize must be between 1 and 1000")
 	}
 	if c.IAM.Audit.MaxEvents == 0 {
 		c.IAM.Audit.MaxEvents = 100000
@@ -289,6 +361,25 @@ func (c *Config) validateMFA() error {
 	if len(m.Issuer) > 64 {
 		return fmt.Errorf("iam.mfa.issuer must be at most 64 characters")
 	}
+	if w := &m.WebAuthn; w.Enabled {
+		if w.RPDisplayName == "" {
+			w.RPDisplayName = m.Issuer
+		}
+		if w.RPID == "" || strings.ContainsAny(w.RPID, ":/ ") || len(w.Origins) == 0 {
+			return fmt.Errorf("iam.mfa.webauthn requires an rpId (domain) and at least one origin")
+		}
+		for _, origin := range w.Origins {
+			u, err := url.Parse(origin)
+			local := err == nil && u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
+			if err != nil || u.Path != "" && u.Path != "/" || !local && (u.Scheme != "https" || u.Host == "") {
+				return fmt.Errorf("iam.mfa.webauthn.origins must be https origins (http only for localhost)")
+			}
+			host := u.Hostname()
+			if host != w.RPID && !strings.HasSuffix(host, "."+w.RPID) && !local {
+				return fmt.Errorf("iam.mfa.webauthn origin %q is not within rpId %q", origin, w.RPID)
+			}
+		}
+	}
 	return nil
 }
 
@@ -349,6 +440,37 @@ func (c *Config) validateCredentials() error {
 		return fmt.Errorf("iam.credentials.passwordPolicy.historySize must be between 0 and 24")
 	case p.BreachCheck.Enabled && (p.BreachCheck.TimeoutMs < 100 || p.BreachCheck.TimeoutMs > 10000):
 		return fmt.Errorf("iam.credentials.passwordPolicy.breachCheck.timeoutMs must be between 100 and 10000")
+	}
+	return nil
+}
+
+func (c *Config) validateOIDC() error {
+	o := &c.IAM.OIDC
+	if o.CookieName == "" {
+		o.CookieName = "tikti_idt"
+	}
+	if o.ClockSkewSeconds == 0 {
+		o.ClockSkewSeconds = 120
+	}
+	if !o.Enabled {
+		return nil
+	}
+	if (o.EncryptionKey == "") == (o.EncryptionKeyFile == "") {
+		return fmt.Errorf("iam.oidc requires exactly one of encryptionKey or encryptionKeyFile")
+	}
+	if o.EncryptionKey != "" && len(o.EncryptionKey) < 32 {
+		return fmt.Errorf("iam.oidc.encryptionKey must be at least 32 bytes")
+	}
+	if o.ClockSkewSeconds < 0 || o.ClockSkewSeconds > 600 {
+		return fmt.Errorf("iam.oidc.clockSkewSeconds must be between 0 and 600")
+	}
+	for _, origin := range o.AllowedReturnOrigins {
+		if !validHTTPSOrigin(origin) {
+			return fmt.Errorf("iam.oidc.allowedReturnOrigins entries must be https origins")
+		}
+	}
+	if c.IssuerBaseURL == "" {
+		return fmt.Errorf("iam.oidc requires issuerBaseUrl for the redirect URI")
 	}
 	return nil
 }

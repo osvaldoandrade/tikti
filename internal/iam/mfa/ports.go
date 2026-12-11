@@ -25,6 +25,12 @@ type ChallengeStore interface {
 	Consume(ctx context.Context, id string) (bool, error)
 }
 
+// CeremonyStore keeps WebAuthn ceremony state server-side, single use.
+type CeremonyStore interface {
+	Put(ctx context.Context, id string, ceremony Ceremony, ttl time.Duration) error
+	Take(ctx context.Context, id string) (*Ceremony, error)
+}
+
 // SessionIssuer issues an idToken once every factor has been verified.
 type SessionIssuer interface {
 	IssueMFASession(ctx context.Context, userID string, tokenVersion int, amr []string) (*domain.SignInResp, error)
