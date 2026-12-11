@@ -2,6 +2,7 @@ package refresh
 
 import (
 	"context"
+	"time"
 
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -16,8 +17,10 @@ type Store interface {
 }
 
 // SessionIssuer re-validates the user/session and issues a new idToken.
+// authenticatedAt is the family's original sign-in (Family.CreatedAt): a
+// refresh never renews the authentication instant.
 type SessionIssuer interface {
-	IssueRefreshedSession(ctx context.Context, userID string, tokenVersion int, amr []string, sessionID string) (*domain.SignInResp, error)
+	IssueRefreshedSession(ctx context.Context, userID string, tokenVersion int, amr []string, sessionID string, authenticatedAt time.Time) (*domain.SignInResp, error)
 }
 
 // SessionRevoker ends the session bound to a compromised family (optional).

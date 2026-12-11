@@ -46,7 +46,14 @@ func (s *Service) Start(ctx context.Context, start services.SessionStart) (strin
 		return "", ErrUnavailable
 	}
 	id := base64.RawURLEncoding.EncodeToString(raw)
-	session := Session{ID: id, UserID: start.UserID, CreatedAt: s.now().UTC(), ExpiresAt: start.ExpiresAt.UTC(), AMR: slices.Clone(start.AMR)}
+	now := s.now().UTC()
+	// A zero AuthenticatedAt is a sign-in: now. A later one (replica clock
+	// drift) is clamped to now, so it can never look more recent than now.
+	authenticatedAt := start.AuthenticatedAt.UTC()
+	if start.AuthenticatedAt.IsZero() || authenticatedAt.After(now) {
+		authenticatedAt = now
+	}
+	session := Session{ID: id, UserID: start.UserID, CreatedAt: now, ExpiresAt: start.ExpiresAt.UTC(), AMR: slices.Clone(start.AMR), AuthenticatedAt: authenticatedAt}
 	if err := s.store.Create(ctx, session, s.maxPerUser); err != nil {
 		return "", ErrUnavailable
 	}
@@ -156,8 +163,10 @@ var _ services.SessionAuthenticationReader = (*Service)(nil)
 
 // SessionAuthentication implements services.SessionAuthenticationReader: the
 // authentication evidence of one live session of userID, or (nil, nil) when
-// there is none. CreatedAt is the interactive authentication instant; Extend
-// (refresh) never moves it, so it proves recency where a token's iat cannot.
+// there is none. AuthenticatedAt is the interactive authentication instant,
+// never CreatedAt: a refresh of a family without a session starts a new
+// session (new CreatedAt) that carries the family's original sign-in, and
+// Extend never moves either, so it proves recency where a token's iat cannot.
 func (s *Service) SessionAuthentication(ctx context.Context, userID, sessionID string) (*services.SessionAuthentication, error) {
 	if strings.TrimSpace(userID) == "" || !validID(sessionID) {
 		return nil, nil
@@ -169,7 +178,7 @@ func (s *Service) SessionAuthentication(ctx context.Context, userID, sessionID s
 	for _, session := range sessions {
 		if session.ID == sessionID && session.UserID == userID {
 			return &services.SessionAuthentication{
-				UserID: session.UserID, SessionID: session.ID, AuthenticatedAt: session.CreatedAt.UTC(),
+				UserID: session.UserID, SessionID: session.ID, AuthenticatedAt: session.AuthenticationInstant().UTC(),
 				ExpiresAt: session.ExpiresAt.UTC(), AMR: slices.Clone(session.AMR),
 			}, nil
 		}

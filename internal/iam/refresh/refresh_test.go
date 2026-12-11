@@ -14,15 +14,17 @@ import (
 )
 
 type fakeIssuer struct {
-	err    error
-	issued int
+	err             error
+	issued          int
+	authenticatedAt []time.Time
 }
 
-func (f *fakeIssuer) IssueRefreshedSession(_ context.Context, userID string, _ int, _ []string, sid string) (*domain.SignInResp, error) {
+func (f *fakeIssuer) IssueRefreshedSession(_ context.Context, userID string, _ int, _ []string, sid string, authenticatedAt time.Time) (*domain.SignInResp, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
 	f.issued++
+	f.authenticatedAt = append(f.authenticatedAt, authenticatedAt)
 	return &domain.SignInResp{IdToken: "id-" + userID + "-" + sid, LocalId: userID}, nil
 }
 
@@ -68,6 +70,13 @@ func TestRotationChain(t *testing.T) {
 			t.Fatalf("refresh %d: %+v %v", i, resp, err)
 		}
 		token = resp.RefreshToken
+	}
+	// Every rotation passes the family's original sign-in, never its own time.
+	signedIn := f.now.Add(-3 * time.Minute).UTC()
+	for i, at := range f.issuer.authenticatedAt {
+		if !at.Equal(signedIn) {
+			t.Fatalf("rotation %d passed authenticatedAt %v, want the sign-in %v", i, at, signedIn)
+		}
 	}
 }
 

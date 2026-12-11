@@ -135,21 +135,28 @@ changes. CFP-121 also requires it for every grant write except bootstrap.
 | Condition | Source |
 |---|---|
 | the session exists, is live and belongs to the principal | session registry (`sid`) |
-| `now - authenticatedAt <= maxAge` (default 15 min, 60 s..1 h; 30 s skew) | the session's `CreatedAt` |
+| `now - authenticatedAt <= maxAge` (default 15 min, 60 s..1 h; 30 s skew) | the session's `authenticatedAt` (never its `createdAt`) |
 | `amr` contains `mfa`, unless `allowSingleFactor` | the session's `amr` |
 | the bearer's `ver` equals the user's current token version | user record |
 | the user is `ACTIVE` | user record |
 
 - **Why not `iat` or `auth_time`.** Tokens carry no `auth_time`, and a refresh
   (docs/iam/05) re-signs the idToken with a new `iat` under the same session.
-  The registry's `CreatedAt` is set at interactive sign-in and never moved by a
-  refresh, so it is the authentication instant.
+- **Why not the session's `createdAt`.** A refresh family without a session
+  (issued before the registry was enabled) starts a new session on every
+  refresh, with a new `createdAt` and the family's original `amr`, possibly
+  `mfa`. The registry therefore records `authenticatedAt`: the sign-in time
+  for a sign-in, and the family's `createdAt` (its original sign-in) for a
+  session a refresh starts. A refresh that extends a session moves neither.
+  A refresh therefore never renews the window. A record written before the
+  field existed reads as its `createdAt`; such a record lives at most one
+  idToken lifetime (1 h), which ends long before Phase 2 enables the feature.
 - **Why `ver`.** A global revocation, an MFA reset or a suspension bumps the
   user's token version but leaves session records in place; comparing `ver`
   closes that gap.
 - **Step-up.** There is no in-session step-up ceremony: the principal signs in
   again with password and a second factor (TOTP, recovery code or WebAuthn),
-  which starts a new session with a fresh `CreatedAt` and `amr`
+  which starts a new session with a fresh `authenticatedAt` and `amr`
   `["mfa",...]`, and the caller retries with the new bearer.
 - **Federated sessions.** SAML (`amr ["saml"]`) and OIDC
   (`["fed","oidc"]`) sessions never satisfy the MFA requirement in Phase 1.

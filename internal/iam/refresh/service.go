@@ -109,7 +109,7 @@ func (s *Service) Refresh(ctx context.Context, token string) (*domain.SignInResp
 		return nil, ErrInvalidGrant
 	}
 	// Re-validate first: a transient failure must not consume the token.
-	session, err := s.sessions.IssueRefreshedSession(ctx, family.UserID, family.TokenVersion, family.AMR, family.SessionID)
+	session, err := s.sessions.IssueRefreshedSession(ctx, family.UserID, family.TokenVersion, family.AMR, family.SessionID, family.CreatedAt)
 	if err != nil {
 		if errors.Is(err, domain.ErrAuthenticationUnavailable) {
 			return nil, ErrUnavailable

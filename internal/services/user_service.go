@@ -75,6 +75,11 @@ type SessionStart struct {
 	UserID    string
 	AMR       []string
 	ExpiresAt time.Time
+	// AuthenticatedAt is the interactive authentication the session rests
+	// on. Zero means a sign-in now. A refresh that has to start a session
+	// passes its family's original sign-in, so the new session never looks
+	// like a recent authentication.
+	AuthenticatedAt time.Time
 }
 
 // SessionRegistry is the server-side session authority (docs/iam/04).
@@ -351,9 +356,18 @@ func (s *userService) withRefreshToken(ctx context.Context, u *domain.User, amr 
 	return resp, nil
 }
 
+// unknownAuthentication stands for a refresh family whose sign-in instant is
+// unknown: far in the past, so it never proves recent authentication.
+var unknownAuthentication = time.Unix(0, 0).UTC()
+
 // IssueRefreshedSession re-validates the user and session of a refresh-token
 // family and issues a new idToken on the same session (docs/iam/05).
-func (s *userService) IssueRefreshedSession(ctx context.Context, userID string, tokenVersion int, amr []string, sessionID string) (*domain.SignInResp, error) {
+// authenticatedAt is the family's original sign-in. When the family has no
+// session, the session started here carries it, never the refresh time.
+func (s *userService) IssueRefreshedSession(ctx context.Context, userID string, tokenVersion int, amr []string, sessionID string, authenticatedAt time.Time) (*domain.SignInResp, error) {
+	if authenticatedAt.IsZero() {
+		authenticatedAt = unknownAuthentication
+	}
 	byID, ok := s.repo.(repository.UserIDRepository)
 	if !ok {
 		return nil, domain.ErrAuthenticationUnavailable
@@ -374,7 +388,7 @@ func (s *userService) IssueRefreshedSession(ctx context.Context, userID string, 
 			return nil, domain.ErrInvalidToken
 		}
 	}
-	signed, expiresIn, err := s.issueIDTokenForSession(u, amr, "", time.Time{}, sessionID)
+	signed, expiresIn, err := s.issueIDTokenForSession(u, amr, "", time.Time{}, sessionID, authenticatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -1847,12 +1861,14 @@ func (s *userService) issueIDTokenWithPlatformPrivilege(u *domain.User, amr []st
 }
 
 func (s *userService) issueIDTokenWithPlatformPrivilegeUntil(u *domain.User, amr []string, requestedPlatformPrivilege string, absoluteExpiry time.Time) (string, int, error) {
-	return s.issueIDTokenForSession(u, amr, requestedPlatformPrivilege, absoluteExpiry, "")
+	return s.issueIDTokenForSession(u, amr, requestedPlatformPrivilege, absoluteExpiry, "", time.Time{})
 }
 
 // issueIDTokenForSession issues an idToken. existingSID re-binds the token to
 // an already registered session (refresh) instead of starting a new one.
-func (s *userService) issueIDTokenForSession(u *domain.User, amr []string, requestedPlatformPrivilege string, absoluteExpiry time.Time, existingSID string) (string, int, error) {
+// authenticatedAt is recorded on a new session: zero for a sign-in (now), the
+// family's original sign-in for a refresh.
+func (s *userService) issueIDTokenForSession(u *domain.User, amr []string, requestedPlatformPrivilege string, absoluteExpiry time.Time, existingSID string, authenticatedAt time.Time) (string, int, error) {
 	if u == nil {
 		return "", 0, domain.ErrInvalidArgument
 	}
@@ -1905,7 +1921,10 @@ func (s *userService) issueIDTokenForSession(u *domain.User, amr []string, reque
 		sid := existingSID
 		var err error
 		if sid == "" {
-			sid, err = s.sessions.Start(ctx, SessionStart{UserID: u.Id, AMR: amr, ExpiresAt: expiresAt})
+			if authenticatedAt.IsZero() {
+				authenticatedAt = now
+			}
+			sid, err = s.sessions.Start(ctx, SessionStart{UserID: u.Id, AMR: amr, ExpiresAt: expiresAt, AuthenticatedAt: authenticatedAt})
 		} else {
 			err = s.sessions.Extend(ctx, u.Id, sid, expiresAt)
 		}

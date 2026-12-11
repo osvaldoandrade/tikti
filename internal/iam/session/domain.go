@@ -22,4 +22,17 @@ type Session struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 	AMR       []string  `json:"amr,omitempty"`
 	Current   bool      `json:"current,omitempty"`
+	// AuthenticatedAt is the interactive authentication the session rests
+	// on: the sign-in time, or, for a session a refresh started, the refresh
+	// family's original sign-in. A record written before the field existed
+	// reads as CreatedAt (see AuthenticationInstant).
+	AuthenticatedAt time.Time `json:"authenticatedAt,omitzero"`
+}
+
+// AuthenticationInstant is AuthenticatedAt, or CreatedAt for an older record.
+func (s Session) AuthenticationInstant() time.Time {
+	if s.AuthenticatedAt.IsZero() {
+		return s.CreatedAt
+	}
+	return s.AuthenticatedAt
 }

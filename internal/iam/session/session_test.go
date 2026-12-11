@@ -157,3 +157,51 @@ func TestSessionAuthenticationEvidence(t *testing.T) {
 		t.Fatalf("unavailable registry error = %v", err)
 	}
 }
+
+// A session that a refresh starts carries the family's original sign-in, so
+// its new CreatedAt never reads as a recent (MFA) authentication.
+func TestSessionAuthenticationIsTheOriginalSignInNotCreation(t *testing.T) {
+	svc, mini := newService(t, 10)
+	ctx := context.Background()
+	at := time.Now().UTC().Truncate(time.Second)
+	svc.now = func() time.Time { return at }
+	signedIn := at.Add(-40 * time.Minute)
+
+	refreshed, err := svc.Start(ctx, services.SessionStart{UserID: "alice", AMR: []string{"mfa", "otp", "pwd"}, ExpiresAt: at.Add(time.Hour), AuthenticatedAt: signedIn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := svc.SessionAuthentication(ctx, "alice", refreshed)
+	if err != nil || got == nil || !got.AuthenticatedAt.Equal(signedIn) {
+		t.Fatalf("refresh-started session = %+v, %v; want authenticatedAt %v", got, err, signedIn)
+	}
+	list, _ := svc.List(ctx, "alice", "")
+	if len(list) != 1 || !list[0].CreatedAt.Equal(at) || !list[0].AuthenticatedAt.Equal(signedIn) {
+		t.Fatalf("stored session = %+v", list)
+	}
+
+	// A sign-in (zero) is now; a future instant (clock drift) is clamped to now.
+	for name, start := range map[string]time.Time{"sign-in": {}, "future": at.Add(time.Hour)} {
+		id, err := svc.Start(ctx, services.SessionStart{UserID: "alice", ExpiresAt: at.Add(time.Hour), AuthenticatedAt: start})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := svc.SessionAuthentication(ctx, "alice", id); got == nil || !got.AuthenticatedAt.Equal(at) {
+			t.Fatalf("%s: SessionAuthentication() = %+v", name, got)
+		}
+	}
+
+	// A record written before AuthenticatedAt existed reads as CreatedAt.
+	legacy := "BBBBBBBBBBBBBBBBBBBBBB"
+	created := at.Add(-2 * time.Minute)
+	if err := mini.Set(sessionKey(legacy), `{"id":"`+legacy+`","userId":"alice","createdAt":"`+created.Format(time.RFC3339Nano)+
+		`","expiresAt":"`+at.Add(time.Hour).Format(time.RFC3339Nano)+`","amr":["pwd"]}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mini.ZAdd(userKey("alice"), float64(created.UnixNano()), legacy); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := svc.SessionAuthentication(ctx, "alice", legacy); err != nil || got == nil || !got.AuthenticatedAt.Equal(created) {
+		t.Fatalf("legacy record = %+v, %v", got, err)
+	}
+}
