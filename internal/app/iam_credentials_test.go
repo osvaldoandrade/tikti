@@ -83,14 +83,16 @@ func TestCredentialHardeningOnRealUserService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := json.Marshal(domain.UpdateReq{IdToken: fresh.IdToken, Password: "Welcome2026!"})
-	req := httptest.NewRequest(http.MethodPost, "/v1/accounts/update", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	var answer map[string]string
-	_ = json.Unmarshal(rec.Body.Bytes(), &answer)
-	if rec.Code != http.StatusBadRequest || answer["reason"] != "blocklisted" || answer["error"] != domain.ErrInvalidArgument.Error() {
-		t.Fatalf("policy rejection must carry its reason: %d %s", rec.Code, rec.Body)
+	for candidate, reason := range map[string]string{"Welcome2026!": "blocklisted", "short": "length"} {
+		body, _ := json.Marshal(domain.UpdateReq{IdToken: fresh.IdToken, Password: candidate})
+		req := httptest.NewRequest(http.MethodPost, "/v1/accounts/update", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		var answer map[string]string
+		_ = json.Unmarshal(rec.Body.Bytes(), &answer)
+		if rec.Code != http.StatusBadRequest || answer["reason"] != reason || answer["error"] != domain.ErrInvalidArgument.Error() {
+			t.Fatalf("%q: policy rejection must carry reason %q: %d %s", candidate, reason, rec.Code, rec.Body)
+		}
 	}
 }

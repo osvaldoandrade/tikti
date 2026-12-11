@@ -1592,8 +1592,8 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 		if !passwordCredentialEligible(u) {
 			return nil, domain.ErrInvalidArgument
 		}
-		if !validDirectoryPassword(req.Password) {
-			return nil, domain.ErrInvalidArgument
+		if err := checkNewPasswordShape(req.Password); err != nil {
+			return nil, err
 		}
 		if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: u.Id, Email: u.Email, CurrentHash: u.Password}, req.Password); err != nil {
 			return nil, err
@@ -1792,8 +1792,11 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 func (s *userService) ResetPassword(ctx context.Context, req domain.ResetPwdReq) error {
 	code := strings.TrimSpace(req.OobCode)
 	newPassword := req.NewPassword
-	if code == "" || !validDirectoryPassword(newPassword) {
+	if code == "" {
 		return domain.ErrInvalidArgument
+	}
+	if err := checkNewPasswordShape(newPassword); err != nil {
+		return err
 	}
 
 	u, e := s.consumeAccountOOB(ctx, code, "PASSWORD_RESET")

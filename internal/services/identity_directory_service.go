@@ -95,8 +95,11 @@ func (s *identityDirectoryService) CreateUser(ctx context.Context, request domai
 		return nil, domain.ErrDirectoryInvariant
 	}
 	email := normalizeIdentityEmail(request.Email)
-	if email == "" || !validDirectoryPassword(request.TemporaryPassword) {
+	if email == "" {
 		return nil, domain.ErrInvalidArgument
+	}
+	if err := checkNewPasswordShape(request.TemporaryPassword); err != nil {
+		return nil, err
 	}
 	if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{Email: email}, request.TemporaryPassword); err != nil {
 		return nil, err
@@ -118,8 +121,11 @@ func (s *identityDirectoryService) ChangeTemporaryPassword(ctx context.Context, 
 		return domain.ErrDirectoryInvariant
 	}
 	email := normalizeIdentityEmail(request.Email)
-	if email == "" || !validDirectoryPassword(request.TemporaryPassword) || !validDirectoryPassword(request.NewPassword) || request.TemporaryPassword == request.NewPassword {
+	if email == "" || !validDirectoryPassword(request.TemporaryPassword) || request.TemporaryPassword == request.NewPassword {
 		return domain.ErrInvalidArgument
+	}
+	if err := checkNewPasswordShape(request.NewPassword); err != nil {
+		return err
 	}
 	limit := s.rateLimits.Login
 	allowed := true

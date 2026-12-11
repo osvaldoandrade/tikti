@@ -2,6 +2,8 @@ package services
 
 import (
 	"context"
+
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 // CredentialGuard adds progressive lockout and spray detection to password
@@ -47,4 +49,26 @@ func validatePassword(ctx context.Context, policy PasswordPolicy, subject Passwo
 		return nil
 	}
 	return policy.Validate(ctx, subject, candidate)
+}
+
+// passwordLengthError is the 400 for a password outside the hard 12..72 byte
+// bounds checked before any policy. It reports the same stable reason as the
+// credential policy ("length") so clients can explain the rejection.
+type passwordLengthError struct{}
+
+func (passwordLengthError) Error() string {
+	return domain.ErrInvalidArgument.Error() + ": password rejected by policy (length)"
+}
+
+func (passwordLengthError) Unwrap() error { return domain.ErrInvalidArgument }
+
+// PolicyReason is read by the delivery layer (see controllers.invalidArgumentBody).
+func (passwordLengthError) PolicyReason() string { return "length" }
+
+// checkNewPasswordShape validates the bounds of a password being set.
+func checkNewPasswordShape(candidate string) error {
+	if !validDirectoryPassword(candidate) {
+		return passwordLengthError{}
+	}
+	return nil
 }
