@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 
+	"encoding/json"
+
 	"github.com/gin-gonic/gin"
 
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -35,6 +37,11 @@ type request struct {
 	PendingCredential string `json:"mfaPendingCredential"`
 	Method            string `json:"method"`
 	Code              string `json:"code"`
+	// WebAuthn (IAM-02b)
+	RegistrationID string          `json:"registrationId"`
+	Name           string          `json:"name"`
+	CredentialID   string          `json:"credentialId"`
+	Credential     json.RawMessage `json:"credential"`
 }
 
 // Register mounts the self-service routes on group (typically /v1/accounts).
@@ -45,6 +52,10 @@ func (h *Handler) Register(group gin.IRoutes) {
 	group.POST("/mfa/totp/activate", h.Activate)
 	group.POST("/mfa/recovery-codes/regenerate", h.Regenerate)
 	group.POST("/mfa/disable", h.Disable)
+	group.POST("/mfa/webauthn/register/begin", h.WebAuthnRegisterBegin)
+	group.POST("/mfa/webauthn/register/finish", h.WebAuthnRegisterFinish)
+	group.POST("/mfa/webauthn/assert/begin", h.WebAuthnAssertBegin)
+	group.POST("/mfa/webauthn/remove", h.WebAuthnRemove)
 }
 
 func (h *Handler) bind(c *gin.Context) (*request, bool) {
@@ -76,7 +87,11 @@ func (h *Handler) Finalize(c *gin.Context) {
 	if !ok {
 		return
 	}
-	session, err := h.svc.Finalize(c.Request.Context(), req.PendingCredential, req.Method, req.Code)
+	code := req.Code
+	if req.Method == MethodWebAuthn {
+		code = string(req.Credential)
+	}
+	session, err := h.svc.Finalize(c.Request.Context(), req.PendingCredential, req.Method, code)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -222,6 +237,8 @@ func writeError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, ErrInvalidCode), errors.Is(err, ErrInvalidChallenge), errors.Is(err, domain.ErrInvalidCreds):
 		status, message = http.StatusUnauthorized, err.Error()
+	case errors.Is(err, ErrWebAuthnDisabled):
+		status, message = http.StatusNotFound, err.Error()
 	case errors.Is(err, ErrNotEnrolled):
 		status, message = http.StatusPreconditionFailed, err.Error()
 	case errors.Is(err, ErrAlreadyEnrolled), errors.Is(err, ErrConflict):
@@ -236,4 +253,93 @@ func writeError(c *gin.Context, err error) {
 		status, message = http.StatusPreconditionRequired, err.Error()
 	}
 	c.JSON(status, gin.H{"error": message})
+}
+
+// subject resolves the user from an idToken or a forced-enrolment ticket.
+func (h *Handler) subject(c *gin.Context, req *request) (*domain.User, bool) {
+	if req.EnrollmentTicket != "" {
+		user, _, err := h.svc.EnrollmentTicketUser(c.Request.Context(), req.EnrollmentTicket)
+		if err != nil {
+			writeError(c, err)
+			return nil, false
+		}
+		return user, true
+	}
+	return h.user(c, req)
+}
+
+// WebAuthnRegisterBegin handles POST /v1/accounts/mfa/webauthn/register/begin.
+func (h *Handler) WebAuthnRegisterBegin(c *gin.Context) {
+	req, ok := h.bind(c)
+	if !ok {
+		return
+	}
+	user, ok := h.subject(c, req)
+	if !ok {
+		return
+	}
+	id, options, err := h.svc.BeginWebAuthnRegistration(c.Request.Context(), user)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"registrationId": id, "options": options})
+}
+
+// WebAuthnRegisterFinish handles POST /v1/accounts/mfa/webauthn/register/finish.
+func (h *Handler) WebAuthnRegisterFinish(c *gin.Context) {
+	req, ok := h.bind(c)
+	if !ok {
+		return
+	}
+	if req.EnrollmentTicket != "" {
+		codes, session, err := h.svc.FinishWebAuthnRegistrationWithTicket(c.Request.Context(), req.EnrollmentTicket, req.RegistrationID, req.Name, req.Credential)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"recoveryCodes": codes, "session": session})
+		return
+	}
+	user, ok := h.user(c, req)
+	if !ok {
+		return
+	}
+	codes, err := h.svc.FinishWebAuthnRegistration(c.Request.Context(), user, req.RegistrationID, req.Name, req.Credential)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"recoveryCodes": codes})
+}
+
+// WebAuthnAssertBegin handles POST /v1/accounts/mfa/webauthn/assert/begin.
+func (h *Handler) WebAuthnAssertBegin(c *gin.Context) {
+	req, ok := h.bind(c)
+	if !ok {
+		return
+	}
+	options, err := h.svc.BeginWebAuthnAssertion(c.Request.Context(), req.PendingCredential)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"options": options})
+}
+
+// WebAuthnRemove handles POST /v1/accounts/mfa/webauthn/remove.
+func (h *Handler) WebAuthnRemove(c *gin.Context) {
+	req, ok := h.bind(c)
+	if !ok {
+		return
+	}
+	user, ok := h.user(c, req)
+	if !ok {
+		return
+	}
+	if err := h.svc.RemoveWebAuthn(c.Request.Context(), user, req.CredentialID, req.Method, req.Code); err != nil {
+		writeError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }

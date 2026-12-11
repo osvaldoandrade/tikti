@@ -286,10 +286,19 @@ func setupMFA(engine *gin.Engine, cfg *config.Config, deps iamDependencies) erro
 		return err
 	}
 	directory := mfaUserDirectory{byID: deps.userByID, users: deps.users}
+	var options []mfa.Option
+	if w := cfg.IAM.MFA.WebAuthn; w.Enabled {
+		option, err := mfa.WithWebAuthn(mfa.WebAuthnConfig{RPID: w.RPID, RPDisplayName: w.RPDisplayName, Origins: w.Origins}, mfa.NewRedisCeremonyStore(deps.redis))
+		if err != nil {
+			return err
+		}
+		options = append(options, option)
+	}
 	svc, err := mfa.NewService(
 		mfa.NewRedisStore(deps.redis), mfa.NewRedisChallengeStore(deps.redis), sealer,
 		issuer, directory, deps.limiter, deps.audit,
 		mfa.Policy{Issuer: cfg.IAM.MFA.Issuer, RequiredForAdmins: cfg.IAM.MFA.RequiredForAdmins, ChallengeTTL: time.Duration(cfg.IAM.MFA.ChallengeTTLSeconds) * time.Second},
+		options...,
 	)
 	if err != nil {
 		return err
