@@ -91,6 +91,66 @@ var (
 type PlatformUpdateGrantPolicy struct {
 	InstallationID        string
 	LicenseInstallationID string
+	// BootstrapWorkload is the installation's workload identity, the only
+	// caller of bootstrap grants. Unset, no bootstrap grant is possible.
+	BootstrapWorkload PlatformUpdateBootstrapWorkload
+}
+
+// PlatformUpdateBootstrapWorkload names a Kubernetes ServiceAccount on one
+// trusted workload-identity provider (its operator-configured clusterRef).
+type PlatformUpdateBootstrapWorkload struct {
+	ClusterRef     string
+	Namespace      string
+	ServiceAccount string
+}
+
+// Subject is the ServiceAccount's canonical token subject.
+func (w PlatformUpdateBootstrapWorkload) Subject() string {
+	return workloadSubjectPrefix + w.Namespace + ":" + w.ServiceAccount
+}
+
+// Valid reports whether the identity is fully and canonically named.
+func (w PlatformUpdateBootstrapWorkload) Valid() bool {
+	parsed, ok := ParseWorkloadSubject(w.Subject())
+	return ok && parsed.Namespace == w.Namespace && parsed.ServiceAccount == w.ServiceAccount && ValidWorkloadClusterRef(w.ClusterRef)
+}
+
+// PlatformUpdateGrantCallerKind is who calls the grant service. Grant writes
+// are made either by a user in a session or, for bootstrap only, by the
+// installation's workload identity; never one for the other.
+type PlatformUpdateGrantCallerKind string
+
+const (
+	// PlatformUpdateGrantCallerUserSession is a user's verified bearer session.
+	PlatformUpdateGrantCallerUserSession PlatformUpdateGrantCallerKind = "user-session"
+	// PlatformUpdateGrantCallerInstallationWorkload is the installation's own
+	// workload, authenticated by a verified projected ServiceAccount token.
+	PlatformUpdateGrantCallerInstallationWorkload PlatformUpdateGrantCallerKind = "installation-workload"
+)
+
+// PlatformUpdateGrantCaller is the authenticated caller as the delivery layer
+// verified it. It holds no token material.
+type PlatformUpdateGrantCaller struct {
+	Kind PlatformUpdateGrantCallerKind
+	// Workload is the verified identity, for an installation workload only.
+	Workload *WorkloadSubject
+}
+
+// AuthorizePlatformUpdateBootstrapCaller admits only the installation's
+// configured workload identity, with a bound (non-legacy) token. A user
+// session, any other workload or an unset policy is refused.
+func AuthorizePlatformUpdateBootstrapCaller(policy PlatformUpdateGrantPolicy, caller PlatformUpdateGrantCaller) error {
+	expected := policy.BootstrapWorkload
+	if !policy.Valid() || !expected.Valid() || caller.Kind != PlatformUpdateGrantCallerInstallationWorkload || caller.Workload == nil {
+		return ErrPlatformUpdateGrantDenied
+	}
+	workload := *caller.Workload
+	if workload.Subject != expected.Subject() || workload.Namespace != expected.Namespace ||
+		workload.ServiceAccount != expected.ServiceAccount || workload.ClusterRef != expected.ClusterRef ||
+		strings.TrimSpace(workload.ServiceAccountUID) == "" {
+		return ErrPlatformUpdateGrantDenied
+	}
+	return nil
 }
 
 // Valid reports whether the policy can authorize anything at all.

@@ -135,7 +135,7 @@ func newPUGFixture(t *testing.T) pugFixture {
 	sink := &pugAudit{}
 	auth := &pugAuth{authenticatedAt: pugNow.Add(-5 * time.Minute), amr: []string{"mfa", "otp", "pwd"}, tokenVersion: 2, status: domain.UserStatusActive}
 	service := newPlatformUpdateGrantService(
-		domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation},
+		domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation, BootstrapWorkload: pugBootstrapWorkload},
 		repository.NewPlatformUpdateGrantRepo(client),
 		func() time.Time { return pugNow },
 		func() string { next++; return "pug_" + string(rune('a'+next)) },
@@ -162,6 +162,27 @@ func pugTenantOwner() *domain.PlatformUpdateClusterOwner {
 
 func pugOwnOwner() *domain.PlatformUpdateClusterOwner {
 	return &domain.PlatformUpdateClusterOwner{ClusterUID: pugOwnCluster, Kind: domain.PlatformUpdateClusterOwnerInstallation, InstallationID: pugInstallation}
+}
+
+// pugBootstrapWorkload is the installation's workload identity.
+var pugBootstrapWorkload = domain.PlatformUpdateBootstrapWorkload{ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"}
+
+// pugInstallationCaller is that identity as the projected-token verifier
+// reports it.
+func pugInstallationCaller() domain.PlatformUpdateGrantCaller {
+	return domain.PlatformUpdateGrantCaller{Kind: domain.PlatformUpdateGrantCallerInstallationWorkload, Workload: &domain.WorkloadSubject{
+		Subject: pugBootstrapWorkload.Subject(), Namespace: pugBootstrapWorkload.Namespace, ServiceAccount: pugBootstrapWorkload.ServiceAccount,
+		ClusterRef: pugBootstrapWorkload.ClusterRef, Issuer: "https://code-master.example", ServiceAccountUID: "9d2f0c1e-0000-4000-8000-00000000000a",
+	}}
+}
+
+func (f pugFixture) mustBootstrap(t *testing.T, req domain.PlatformUpdateGrantRequest) *domain.PlatformUpdateGrant {
+	t.Helper()
+	grant, err := f.service.Bootstrap(context.Background(), pugInstallationCaller(), req)
+	if err != nil || grant == nil {
+		t.Fatalf("Bootstrap(%+v) = %+v, %v", req, grant, err)
+	}
+	return grant
 }
 
 func (f pugFixture) mustGrant(t *testing.T, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, *domain.PlatformUpdateGrantNotification) {
@@ -198,9 +219,9 @@ func TestPlatformUpdateGrantsEntitlementFlow(t *testing.T) {
 	ctx := context.Background()
 
 	// Bootstrap: the installation's first MASTER_ADMIN and LICENSE_ADMIN.
-	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+	f.mustBootstrap(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
 		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor})
-	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "intruder", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+	if _, err := f.service.Bootstrap(ctx, pugInstallationCaller(), domain.PlatformUpdateGrantRequest{Principal: "intruder", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
 		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
 		t.Fatalf("second bootstrap error = %v", err)
 	}
@@ -285,7 +306,7 @@ func TestPlatformUpdateGrantsEntitlementFlow(t *testing.T) {
 
 func TestPlatformUpdateGrantLookupFailsClosed(t *testing.T) {
 	f := newPUGFixture(t)
-	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+	f.mustBootstrap(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
 		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor})
 	if got := f.lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation); !got.Granted {
 		t.Fatalf("baseline lookup = %+v", got)
@@ -375,7 +396,7 @@ func TestPlatformUpdateGrantLookupChecksLiveOwnerAndPrincipal(t *testing.T) {
 	f := newPUGFixture(t)
 	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
 		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
-	f.mustGrant(t, pugBootstrap())
+	f.mustBootstrap(t, pugBootstrap())
 	lookup := func(principal string, role domain.PlatformUpdateRole, scope string, cluster *domain.PlatformUpdateClusterOwner, authentication bool) domain.PlatformUpdateGrantLookupResponse {
 		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Cluster: cluster}
 		if authentication {

@@ -18,6 +18,8 @@ func TestPlatformUpdateGrantsConfig(t *testing.T) {
 	}
 	const iam = "iam:\n  audit:\n    enabled: true\n  sessions:\n    enabled: true\n  mfa:\n    enabled: true\n    encryptionKey: 0123456789abcdef0123456789abcdef\n"
 	const iamNoMFA = "iam:\n  audit:\n    enabled: true\n  sessions:\n    enabled: true\n"
+	// bootstrap is the installation's workload identity, indented under platformUpdateGrants.
+	const bootstrap = "  bootstrapWorkload:\n    clusterRef: code-master\n    namespace: code-foundry\n    serviceAccount: platform-bootstrap\n"
 	for _, test := range []struct {
 		name          string
 		body          string
@@ -25,14 +27,18 @@ func TestPlatformUpdateGrantsConfig(t *testing.T) {
 		licenseActive bool
 	}{
 		{"disabled with values", "platformUpdateGrants:\n  installationId: code\n", true, false},
-		{"enabled on Code", iam + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n  licenseInstallationId: code\n", true, true},
-		{"enabled on a customer", iam + "platformUpdateGrants:\n  enabled: true\n  installationId: customer-one\n  licenseInstallationId: code\n", true, false},
-		{"enabled without license installation", iam + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n", true, false},
+		{"enabled on Code", iam + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n  licenseInstallationId: code\n" + bootstrap, true, true},
+		{"enabled on a customer", iam + "platformUpdateGrants:\n  enabled: true\n  installationId: customer-one\n  licenseInstallationId: code\n" + bootstrap, true, false},
+		{"enabled without license installation", iam + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n" + bootstrap, true, false},
+		{"enabled without the bootstrap workload", iam + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n", false, false},
+		{"bootstrap workload without a cluster", "platformUpdateGrants:\n  bootstrapWorkload:\n    namespace: code-foundry\n    serviceAccount: platform-bootstrap\n", false, false},
+		{"bootstrap workload with a colon", "platformUpdateGrants:\n  bootstrapWorkload:\n    clusterRef: code-master\n    namespace: code-foundry:x\n    serviceAccount: platform-bootstrap\n", false, false},
+		{"bootstrap workload while disabled", "platformUpdateGrants:\n" + bootstrap, true, false},
 		{"enabled without installation", iam + "platformUpdateGrants:\n  enabled: true\n  licenseInstallationId: code\n", false, false},
-		{"enabled without the audit trail", "iam:\n  sessions:\n    enabled: true\nplatformUpdateGrants:\n  enabled: true\n  installationId: code\n  freshAuthentication:\n    allowSingleFactor: true\n", false, false},
-		{"enabled without the session registry", "iam:\n  audit:\n    enabled: true\nplatformUpdateGrants:\n  enabled: true\n  installationId: code\n  freshAuthentication:\n    allowSingleFactor: true\n", false, false},
-		{"enabled without MFA", iamNoMFA + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n", false, false},
-		{"enabled single factor by choice", iamNoMFA + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n  freshAuthentication:\n    allowSingleFactor: true\n", true, false},
+		{"enabled without the audit trail", "iam:\n  sessions:\n    enabled: true\nplatformUpdateGrants:\n  enabled: true\n  installationId: code\n  freshAuthentication:\n    allowSingleFactor: true\n" + bootstrap, false, false},
+		{"enabled without the session registry", "iam:\n  audit:\n    enabled: true\nplatformUpdateGrants:\n  enabled: true\n  installationId: code\n  freshAuthentication:\n    allowSingleFactor: true\n" + bootstrap, false, false},
+		{"enabled without MFA", iamNoMFA + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n" + bootstrap, false, false},
+		{"enabled single factor by choice", iamNoMFA + "platformUpdateGrants:\n  enabled: true\n  installationId: code\n  freshAuthentication:\n    allowSingleFactor: true\n" + bootstrap, true, false},
 		{"window too short", "platformUpdateGrants:\n  freshAuthentication:\n    maxAgeSeconds: 59\n", false, false},
 		{"window too long", "platformUpdateGrants:\n  freshAuthentication:\n    maxAgeSeconds: 3601\n", false, false},
 		{"window of five minutes", "platformUpdateGrants:\n  freshAuthentication:\n    maxAgeSeconds: 300\n", true, false},

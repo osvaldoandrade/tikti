@@ -22,6 +22,23 @@ type PlatformUpdateGrantsConfig struct {
 	// grant writes, and for apply, rollback and license changes through the
 	// lookup (ADR-0031 §1 "Fresh sessions").
 	FreshAuthentication PlatformUpdateFreshAuthenticationConfig `yaml:"freshAuthentication"`
+	// BootstrapWorkload is the installation's workload identity: the
+	// Kubernetes ServiceAccount, on one trusted workload-identity provider,
+	// that alone may write the bootstrap grants. Never a user session.
+	BootstrapWorkload PlatformUpdateBootstrapWorkloadConfig `yaml:"bootstrapWorkload"`
+}
+
+// PlatformUpdateBootstrapWorkloadConfig names the bootstrap ServiceAccount.
+// ClusterRef is the operator-configured clusterRef of the provider whose
+// projected tokens prove it.
+type PlatformUpdateBootstrapWorkloadConfig struct {
+	ClusterRef     string `yaml:"clusterRef"`
+	Namespace      string `yaml:"namespace"`
+	ServiceAccount string `yaml:"serviceAccount"`
+}
+
+func (w PlatformUpdateBootstrapWorkloadConfig) domain() domain.PlatformUpdateBootstrapWorkload {
+	return domain.PlatformUpdateBootstrapWorkload{ClusterRef: w.ClusterRef, Namespace: w.Namespace, ServiceAccount: w.ServiceAccount}
 }
 
 // PlatformUpdateFreshAuthenticationConfig sets the window and the factor.
@@ -45,7 +62,8 @@ func (c PlatformUpdateGrantsConfig) FreshAuthenticationPolicy() domain.PlatformU
 
 // Policy returns the domain policy. It carries no secret.
 func (c PlatformUpdateGrantsConfig) Policy() domain.PlatformUpdateGrantPolicy {
-	return domain.PlatformUpdateGrantPolicy{InstallationID: c.InstallationID, LicenseInstallationID: c.LicenseInstallationID}
+	return domain.PlatformUpdateGrantPolicy{InstallationID: c.InstallationID, LicenseInstallationID: c.LicenseInstallationID,
+		BootstrapWorkload: c.BootstrapWorkload.domain()}
 }
 
 // ValidatePlatformUpdateGrants refuses an enabled policy that cannot
@@ -69,11 +87,17 @@ func (c *Config) ValidatePlatformUpdateGrants() error {
 	if grants.LicenseInstallationID != "" && !domain.ValidPlatformUpdateInstallationID(grants.LicenseInstallationID) {
 		return fmt.Errorf("platformUpdateGrants.licenseInstallationId must be a lowercase installation ID")
 	}
+	if grants.BootstrapWorkload != (PlatformUpdateBootstrapWorkloadConfig{}) && !grants.BootstrapWorkload.domain().Valid() {
+		return fmt.Errorf("platformUpdateGrants.bootstrapWorkload requires a valid clusterRef, namespace and serviceAccount")
+	}
 	if !grants.Enabled {
 		return nil
 	}
 	if !grants.Policy().Valid() {
 		return fmt.Errorf("platformUpdateGrants.enabled requires installationId")
+	}
+	if !grants.BootstrapWorkload.domain().Valid() {
+		return fmt.Errorf("platformUpdateGrants.enabled requires bootstrapWorkload")
 	}
 	// Every grant write appends to the hash-chained trail first, and every
 	// fresh-authentication proof reads the session registry; MFA is needed

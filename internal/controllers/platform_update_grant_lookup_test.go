@@ -21,6 +21,10 @@ func (f *fakePlatformUpdateGrantService) Grant(context.Context, domain.PlatformU
 	return nil, nil, domain.ErrPlatformUpdateGrantDenied
 }
 
+func (f *fakePlatformUpdateGrantService) Bootstrap(context.Context, domain.PlatformUpdateGrantCaller, domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, error) {
+	return nil, domain.ErrPlatformUpdateGrantDenied
+}
+
 func (f *fakePlatformUpdateGrantService) Lookup(_ context.Context, req domain.PlatformUpdateGrantLookupRequest) domain.PlatformUpdateGrantLookupResponse {
 	f.seen = append(f.seen, req)
 	if req.Principal == "operator" {

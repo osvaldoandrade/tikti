@@ -17,7 +17,7 @@ the composition-root wiring and the delivery of notifications (see
 
 | Role | Scope | First grant | Later grants |
 |---|---|---|---|
-| `MASTER_ADMIN` | this installation's ID (`installationId`) | `bootstrap`, by `@installation-bootstrap`, only while no MASTER_ADMIN exists | `delegated`, by a current MASTER_ADMIN of the same installation |
+| `MASTER_ADMIN` | this installation's ID (`installationId`) | `bootstrap`, by `@installation-bootstrap` on the call of the installation's workload identity (`bootstrapWorkload`), only while no MASTER_ADMIN exists | `delegated`, by a current MASTER_ADMIN of the same installation |
 | `WORKLOAD_ADMIN`, a tenant's cluster | the Cluster UID (canonical lowercase UUID) | `attach`: the attaching principal grants itself, once, only while the cluster has no WORKLOAD_ADMIN | `delegated`, by a current WORKLOAD_ADMIN of that cluster |
 | `WORKLOAD_ADMIN`, an installation cluster | the Cluster UID | none | `delegated`, by a current MASTER_ADMIN of the installation |
 | `LICENSE_ADMIN` | `licenseInstallationId`, only when it equals `installationId` (Code) | `bootstrap`, as for MASTER_ADMIN | `delegated`, by a current LICENSE_ADMIN |
@@ -80,8 +80,18 @@ the composition-root wiring and the delivery of notifications (see
   service built without the workload-account check, is unavailable. These
   refusals are checked before recent authentication, so step-up is never
   offered for a grant that would be refused.
-- **Bootstrap** carries no session and only the reserved grantor
-  `@installation-bootstrap`, which is outside the principal grammar.
+- **Bootstrap** is callable only by the installation's workload identity,
+  never by a user session (ADR-0031 §1). The service has two entry points
+  with an explicit caller type: `Grant`, for a user's verified session,
+  refuses the `bootstrap` basis; `Bootstrap` takes a
+  `PlatformUpdateGrantCaller` of kind `installation-workload` whose verified
+  projected-token identity must be exactly `bootstrapWorkload` (cluster ref,
+  namespace, ServiceAccount and subject) from a bound token (a ServiceAccount
+  UID is present). A caller of kind `user-session`, any other workload, or an
+  installation without `bootstrapWorkload` is refused. A bootstrap request
+  still carries no session and only the reserved grantor
+  `@installation-bootstrap`, which is outside the principal grammar, names an
+  installation role, and is written only while the scope is vacant.
 - **Tenant identity.** A WORKLOAD_ADMIN grant records the cluster owner
   (installation ID, owner kind, tenant ID and UID, attaching principal). A
   delegated grant must name the same owner as its grantor's record, so a
@@ -259,12 +269,16 @@ platformUpdateGrants:
   freshAuthentication:
     maxAgeSeconds: 900           # 60..3600
     allowSingleFactor: false     # true drops the MFA requirement
+  bootstrapWorkload:             # the only caller of the bootstrap grants
+    clusterRef: code-master      # the trusted workload-identity provider's clusterRef
+    namespace: code-foundry
+    serviceAccount: platform-bootstrap
 ```
 
-Identifiers and the window are validated at startup even while the feature is
-disabled. `enabled: true` requires `installationId`, `iam.audit.enabled`,
-`iam.sessions.enabled` and, unless `allowSingleFactor` is true,
-`iam.mfa.enabled`.
+Identifiers, the window and `bootstrapWorkload` are validated at startup even
+while the feature is disabled. `enabled: true` requires `installationId`,
+`bootstrapWorkload`, `iam.audit.enabled`, `iam.sessions.enabled` and, unless
+`allowSingleFactor` is true, `iam.mfa.enabled`.
 
 ## Access reviews
 
@@ -282,7 +296,8 @@ these grants, so they are not a reviewable entitlement in Phase 1:
 ## Phase 2
 
 - Register the grant and lookup routes (the lookup behind the API's machine
-  credential), and wire the service in the composition root with the
+  credential; the bootstrap grant behind projected-token verification only,
+  passing the verified identity as an `installation-workload` caller), and wire the service in the composition root with the
   process-wide audit sink, the session registry, the user repository and
   `NewPlatformUpdateWorkloadAccountReader` over the configured workload-account
   brokers and the identity directory.

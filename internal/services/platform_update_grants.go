@@ -32,10 +32,15 @@ const (
 // PlatformUpdateGrantService owns the CFP-121 platform update grants. Phase 1
 // does not wire it into the application or any route.
 type PlatformUpdateGrantService interface {
-	// Grant writes one explicit grant. For WORKLOAD_ADMIN it also returns the
-	// notification for the cluster's current WORKLOAD_ADMINs (type only;
-	// delivery is Phase 2).
+	// Grant writes one explicit grant made by a user in a session. For
+	// WORKLOAD_ADMIN it also returns the notification for the cluster's
+	// current WORKLOAD_ADMINs (type only; delivery is Phase 2). It refuses
+	// the bootstrap basis: a user session never bootstraps.
 	Grant(ctx context.Context, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, *domain.PlatformUpdateGrantNotification, error)
+	// Bootstrap writes the installation's first MASTER_ADMIN or LICENSE_ADMIN.
+	// Only the installation's workload identity (policy.BootstrapWorkload)
+	// may call it, never a user session, and only while the scope is vacant.
+	Bootstrap(ctx context.Context, caller domain.PlatformUpdateGrantCaller, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, error)
 	// Lookup answers the v1 lookup contract. Every error is "not granted".
 	Lookup(ctx context.Context, req domain.PlatformUpdateGrantLookupRequest) domain.PlatformUpdateGrantLookupResponse
 }
@@ -170,6 +175,36 @@ func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.Platf
 	if s == nil || s.repo == nil || s.audit == nil {
 		return nil, nil, domain.ErrPlatformUpdateGrantUnavailable
 	}
+	if req.Basis == domain.PlatformUpdateGrantBasisBootstrap {
+		// Bootstrap is the installation workload's call (Bootstrap); a user
+		// session never reaches it.
+		s.recordRefusal(ctx, req, false, domain.ErrPlatformUpdateGrantDenied)
+		return nil, nil, domain.ErrPlatformUpdateGrantDenied
+	}
+	return s.write(ctx, req)
+}
+
+func (s *platformUpdateGrantService) Bootstrap(ctx context.Context, caller domain.PlatformUpdateGrantCaller, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, error) {
+	if s == nil || s.repo == nil || s.audit == nil {
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
+		s.recordRefusal(ctx, req, false, domain.ErrPlatformUpdateGrantDenied)
+		return nil, domain.ErrPlatformUpdateGrantDenied
+	}
+	if err := domain.AuthorizePlatformUpdateBootstrapCaller(s.policy, caller); err != nil {
+		s.recordRefusal(ctx, req, false, err)
+		return nil, err
+	}
+	// AuthorizePlatformUpdateGrant still requires no session, the reserved
+	// grantor, an installation role and, at write time, an empty scope.
+	grant, _, err := s.write(ctx, req)
+	return grant, err
+}
+
+// write authorizes and writes one grant. Its callers decide who may ask:
+// Grant for user sessions, Bootstrap for the installation workload.
+func (s *platformUpdateGrantService) write(ctx context.Context, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, *domain.PlatformUpdateGrantNotification, error) {
 	requirement, err := domain.AuthorizePlatformUpdateGrant(s.policy, req)
 	if err != nil {
 		s.recordRefusal(ctx, req, false, err)

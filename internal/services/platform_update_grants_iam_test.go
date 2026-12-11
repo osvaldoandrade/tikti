@@ -33,7 +33,7 @@ func pugDelegated(principal string) domain.PlatformUpdateGrantRequest {
 func TestPlatformUpdateGrantWritesAreAuditedWriteAhead(t *testing.T) {
 	f := newPUGFixture(t)
 	ctx := context.Background()
-	bootstrap, _ := f.mustGrant(t, pugBootstrap())
+	bootstrap := f.mustBootstrap(t, pugBootstrap())
 	if got := f.audit.actions(); !slices.Equal(got, []string{"platform_update_grant.intent:success", "platform_update_grant.create:success"}) {
 		t.Fatalf("bootstrap trail = %v", got)
 	}
@@ -86,7 +86,7 @@ func TestPlatformUpdateGrantWritesAreAuditedWriteAhead(t *testing.T) {
 
 	// Without a sink, every write is refused.
 	unaudited := newPlatformUpdateGrantService(f.service.policy, f.service.repo, f.service.now, f.service.newID)
-	if _, _, err := unaudited.Grant(ctx, pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+	if _, err := unaudited.Bootstrap(ctx, pugInstallationCaller(), pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
 		t.Fatalf("unaudited grant error = %v", err)
 	}
 }
@@ -96,7 +96,7 @@ func TestPlatformUpdateGrantWritesReachTheHashChainedTrail(t *testing.T) {
 	ctx := context.Background()
 	chain := audit.NewRedisChainSink(f.client, 1000)
 	f.service.audit = audit.Tee(chain, audit.Discard)
-	f.mustGrant(t, pugBootstrap())
+	f.mustBootstrap(t, pugBootstrap())
 	f.mustGrant(t, pugDelegated("operator-2"))
 	page, err := chain.QueryAll(ctx, "", 10)
 	if err != nil || len(page.Events) != 4 {
@@ -143,7 +143,7 @@ func TestPlatformUpdateGrantWritesRequireRecentAuthentication(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPUGFixture(t)
-			f.mustGrant(t, pugBootstrap())
+			f.mustBootstrap(t, pugBootstrap())
 			f.audit.events = nil
 			req := pugDelegated("operator-2")
 			test.mutate(&f, &req)
@@ -168,7 +168,7 @@ func (f pugFixture) lookupAuthenticated(principal string, role domain.PlatformUp
 
 func TestPlatformUpdateGrantLookupProvesRecentAuthentication(t *testing.T) {
 	f := newPUGFixture(t)
-	f.mustGrant(t, pugBootstrap())
+	f.mustBootstrap(t, pugBootstrap())
 
 	got := f.lookupAuthenticated("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation)
 	if !got.Granted || got.StepUpRequired || got.AuthenticatedAt == nil || !got.AuthenticatedAt.Equal(pugNow.Add(-5*time.Minute)) {
@@ -226,7 +226,7 @@ func (d *jitDirectory) RemoveRole(_ context.Context, tenantID, userID, role stri
 func TestPlatformUpdateGrantsIgnoreJITElevatedPlatformAuthority(t *testing.T) {
 	f := newPUGFixture(t)
 	ctx := context.Background()
-	f.mustGrant(t, pugBootstrap())
+	f.mustBootstrap(t, pugBootstrap())
 
 	// A MASTER-tenant administrator elevates just in time, by break-glass, to
 	// tenant roles named like the platform update roles and to ADMIN.
@@ -370,7 +370,7 @@ func TestPlatformUpdateGrantChecksTheGranteeAndTheGrantor(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newPUGFixture(t)
-			f.mustGrant(t, pugBootstrap())
+			f.mustBootstrap(t, pugBootstrap())
 			f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
 				Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
 			f.audit.events = nil
@@ -390,7 +390,7 @@ func TestPlatformUpdateGrantChecksTheGranteeAndTheGrantor(t *testing.T) {
 
 	// The same rules admit an eligible grantee, and a current tver.
 	f := newPUGFixture(t)
-	f.mustGrant(t, pugBootstrap())
+	f.mustBootstrap(t, pugBootstrap())
 	f.auth.tenantVersions = map[string]int64{"operator/" + pugOperatorHome: 3}
 	req := pugDelegated("target")
 	version := int64(3)
@@ -400,7 +400,7 @@ func TestPlatformUpdateGrantChecksTheGranteeAndTheGrantor(t *testing.T) {
 	// Bootstrap grantees follow the same rules.
 	f = newPUGFixture(t)
 	f.auth.users = map[string]*domain.User{"operator": user("operator", func(u *domain.User) { u.Role = domain.RoleAdmin })}
-	if _, _, err := f.service.Grant(ctx, pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+	if _, err := f.service.Bootstrap(ctx, pugInstallationCaller(), pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
 		t.Fatalf("platform-admin bootstrap grantee error = %v", err)
 	}
 }
@@ -435,5 +435,99 @@ func TestPlatformUpdateWorkloadAccountReader(t *testing.T) {
 	}
 	if _, err := NewPlatformUpdateWorkloadAccountReader(brokers, pugTenantRoles{err: errors.New("down")}).WorkloadAccount(ctx, account); err == nil {
 		t.Fatal("role reader failure must fail closed")
+	}
+}
+
+// ADR-0031 §1 "Bootstrap": only the installation's workload identity may call
+// the bootstrap grant, never a user session.
+func TestPlatformUpdateBootstrapOnlyByTheInstallationWorkload(t *testing.T) {
+	ctx := context.Background()
+	f := newPUGFixture(t)
+	written := func() bool {
+		stored, err := f.service.repo.Get(ctx, domain.PlatformUpdateGrantKey{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation})
+		return err != nil || stored != nil
+	}
+
+	// The user-session entry point refuses the bootstrap basis, with or
+	// without a session, and records the refusal.
+	withSession := pugBootstrap()
+	withSession.Session = pugSession(pugOperatorHome)
+	for name, req := range map[string]domain.PlatformUpdateGrantRequest{"no session": pugBootstrap(), "a session": withSession} {
+		f.audit.events = nil
+		if _, _, err := f.service.Grant(ctx, req); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+			t.Fatalf("Grant(bootstrap, %s) error = %v", name, err)
+		}
+		if written() || len(f.audit.events) != 1 || f.audit.events[0].Reason != "denied" {
+			t.Fatalf("Grant(bootstrap, %s): written %v, trail %+v", name, written(), f.audit.events)
+		}
+	}
+
+	caller := func(mutate func(*domain.PlatformUpdateGrantCaller)) domain.PlatformUpdateGrantCaller {
+		c := pugInstallationCaller()
+		workload := *c.Workload
+		c.Workload = &workload
+		mutate(&c)
+		return c
+	}
+	for name, c := range map[string]domain.PlatformUpdateGrantCaller{
+		"user session":            caller(func(c *domain.PlatformUpdateGrantCaller) { c.Kind = domain.PlatformUpdateGrantCallerUserSession }),
+		"no kind":                 caller(func(c *domain.PlatformUpdateGrantCaller) { c.Kind = "" }),
+		"unknown kind":            caller(func(c *domain.PlatformUpdateGrantCaller) { c.Kind = "installation" }),
+		"no workload":             caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload = nil }),
+		"another namespace":       caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.Namespace = "workload-bereia" }),
+		"another service account": caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ServiceAccount = "api" }),
+		"another cluster":         caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ClusterRef = "bereia-k3s" }),
+		"subject disagrees": caller(func(c *domain.PlatformUpdateGrantCaller) {
+			c.Workload.Subject = "system:serviceaccount:workload-bereia:api"
+		}),
+		"legacy unbound token":       caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ServiceAccountUID = "" }),
+		"tenant workload, same name": caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ClusterRef = "tenant-cluster" }),
+	} {
+		f.audit.events = nil
+		if _, err := f.service.Bootstrap(ctx, c, pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+			t.Fatalf("Bootstrap(%s) error = %v", name, err)
+		}
+		if written() || len(f.audit.events) != 1 || f.audit.events[0].Reason != "denied" {
+			t.Fatalf("Bootstrap(%s): written %v, trail %+v", name, written(), f.audit.events)
+		}
+	}
+
+	// The installation workload still cannot bootstrap anything but an
+	// installation role on a vacant scope, without a session.
+	delegated := pugBootstrap()
+	delegated.Basis = domain.PlatformUpdateGrantBasisDelegated
+	sessioned := pugBootstrap()
+	sessioned.Session = pugSession(pugOperatorHome)
+	workload := domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugOwnCluster,
+		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor, Cluster: pugOwnOwner()}
+	userGrantor := pugBootstrap()
+	userGrantor.Grantor = "operator"
+	for name, req := range map[string]domain.PlatformUpdateGrantRequest{
+		"delegated basis": delegated, "with a session": sessioned, "WORKLOAD_ADMIN": workload, "a user grantor": userGrantor,
+	} {
+		if _, err := f.service.Bootstrap(ctx, pugInstallationCaller(), req); err == nil {
+			t.Fatalf("Bootstrap(%s) accepted", name)
+		}
+	}
+
+	// Without a configured identity, nobody bootstraps.
+	unset := newPlatformUpdateGrantService(domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation}, f.service.repo, f.service.now, f.service.newID,
+		WithPlatformUpdateGrantAudit(f.audit), WithPlatformUpdateFreshAuthentication(f.service.fresh, f.auth, f.auth), WithPlatformUpdateWorkloadAccounts(f.auth))
+	if _, err := unset.Bootstrap(ctx, pugInstallationCaller(), pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("Bootstrap without a configured identity error = %v", err)
+	}
+	if written() {
+		t.Fatal("a refused bootstrap was written")
+	}
+
+	// The installation workload bootstraps MASTER_ADMIN and LICENSE_ADMIN once.
+	f.mustBootstrap(t, pugBootstrap())
+	license := pugBootstrap()
+	license.Role = domain.PlatformUpdateRoleLicenseAdmin
+	f.mustBootstrap(t, license)
+	second := pugBootstrap()
+	second.Principal = "operator-2"
+	if _, err := f.service.Bootstrap(ctx, pugInstallationCaller(), second); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("second bootstrap error = %v", err)
 	}
 }

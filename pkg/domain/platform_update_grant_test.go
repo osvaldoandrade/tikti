@@ -262,3 +262,29 @@ func TestPlatformUpdateGrantNotification(t *testing.T) {
 		})
 	}
 }
+
+func TestPlatformUpdateBootstrapWorkloadIdentity(t *testing.T) {
+	valid := PlatformUpdateBootstrapWorkload{ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"}
+	if !valid.Valid() || valid.Subject() != "system:serviceaccount:code-foundry:platform-bootstrap" {
+		t.Fatalf("valid identity: %v %q", valid.Valid(), valid.Subject())
+	}
+	for name, identity := range map[string]PlatformUpdateBootstrapWorkload{
+		"unset":                  {},
+		"no cluster":             {Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"},
+		"colon in namespace":     {ClusterRef: "code-master", Namespace: "code-foundry:x", ServiceAccount: "platform-bootstrap"},
+		"colon in account":       {ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "a:b"},
+		"uppercase namespace":    {ClusterRef: "code-master", Namespace: "Code", ServiceAccount: "platform-bootstrap"},
+		"invalid cluster ref":    {ClusterRef: "Code Master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"},
+		"padded service account": {ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: " platform-bootstrap"},
+	} {
+		if identity.Valid() {
+			t.Fatalf("%s: accepted %+v", name, identity)
+		}
+		policy := PlatformUpdateGrantPolicy{InstallationID: "code", BootstrapWorkload: identity}
+		caller := PlatformUpdateGrantCaller{Kind: PlatformUpdateGrantCallerInstallationWorkload, Workload: &WorkloadSubject{
+			Subject: identity.Subject(), Namespace: identity.Namespace, ServiceAccount: identity.ServiceAccount, ClusterRef: identity.ClusterRef, ServiceAccountUID: "uid"}}
+		if err := AuthorizePlatformUpdateBootstrapCaller(policy, caller); err == nil {
+			t.Fatalf("%s: bootstrap caller admitted", name)
+		}
+	}
+}
