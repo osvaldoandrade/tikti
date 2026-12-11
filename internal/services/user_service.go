@@ -83,6 +83,28 @@ type SessionRegistry interface {
 	Active(ctx context.Context, userID, sessionID string) (bool, error)
 	TenantVersion(ctx context.Context, userID, tenantID string) (int64, error)
 	RevokeTenant(ctx context.Context, userID, tenantID string) (int64, error)
+	// Extend moves an active session's expiry (refresh, docs/iam/05).
+	Extend(ctx context.Context, userID, sessionID string, expiresAt time.Time) error
+}
+
+// RefreshTokenIssuer starts a refresh-token family for a fresh interactive
+// session (docs/iam/05-refresh-tokens.md).
+type RefreshTokenIssuer interface {
+	IssueFamily(ctx context.Context, userID string, tokenVersion int, amr []string, sessionID string) (token string, expiresIn int, err error)
+}
+
+// WithRefreshTokens attaches refresh tokens to interactive sign-ins.
+func WithRefreshTokens(issuer RefreshTokenIssuer) UserServiceOption {
+	return func(s *userService) { s.refresh = issuer }
+}
+
+// WithTokenLifetimes shortens idTokens and caps exchanged access tokens.
+// Zero keeps the defaults (1 h idToken, exchange limits).
+func WithTokenLifetimes(idTokenTTL, accessTokenMaxTTL time.Duration) UserServiceOption {
+	return func(s *userService) {
+		s.idTokenTTL = idTokenTTL
+		s.accessTokenMaxTTL = accessTokenMaxTTL
+	}
 }
 
 // WithSessionRegistry binds idTokens and access tokens to server sessions.
@@ -101,6 +123,12 @@ type userService struct {
 	mfaGate                           MFAGate
 	sessions                          SessionRegistry
 	requireSessionID                  bool
+	refresh                           RefreshTokenIssuer
+	credentialGuard                   CredentialGuard
+	passwordUpgrader                  PasswordUpgrader
+	passwordPolicy                    PasswordPolicy
+	idTokenTTL                        time.Duration
+	accessTokenMaxTTL                 time.Duration
 	cliTenantEnrollment               nativeauth.CLITenantEnrollment
 	codeAdminCLIRolloutPercent        int
 	codeAdminCLIEnabled               bool
@@ -230,6 +258,16 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 		}
 	}
 
+	if s.credentialGuard != nil {
+		if guardErr := s.credentialGuard.Check(ctx, email, authenticationClientIP(ctx)); guardErr != nil {
+			// Keep the cost profile of a real attempt while locked.
+			_ = s.verifyPassword(temporaryPasswordDummyHash, req.Password)
+			if errors.Is(guardErr, domain.ErrRateLimited) {
+				return nil, domain.ErrRateLimited
+			}
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+	}
 	u, err := s.repo.FindByEmail(ctx, email)
 	eligible := err == nil && u != nil && u.Status == domain.UserStatusActive && passwordCredentialEligible(u)
 	passwordHash := temporaryPasswordDummyHash
@@ -238,7 +276,13 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 	}
 	verified := s.verifyPassword(passwordHash, req.Password)
 	if !eligible || !verified {
+		if s.credentialGuard != nil {
+			s.credentialGuard.Failure(ctx, email, authenticationClientIP(ctx))
+		}
 		return nil, domain.ErrInvalidCreds
+	}
+	if s.credentialGuard != nil {
+		s.credentialGuard.Success(ctx, email)
 	}
 	if u.PasswordChangeRequired && s.directoryAccess == nil {
 		return nil, domain.ErrInvalidCreds
@@ -246,6 +290,7 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 	if u.PasswordChangeRequired {
 		return nil, domain.ErrPasswordChangeRequired
 	}
+	s.upgradePassword(ctx, u, req.Password)
 	if s.mfaGate != nil {
 		challenge, gateErr := s.mfaGate.BeginSignIn(ctx, u)
 		if gateErr != nil {
@@ -259,12 +304,12 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 	if e2 != nil {
 		return nil, e2
 	}
-	return &domain.SignInResp{
+	return s.withRefreshToken(ctx, u, nil, &domain.SignInResp{
 		IdToken:   signed,
 		Email:     u.Email,
 		LocalId:   u.Id,
 		ExpiresIn: expiresIn,
-	}, nil
+	})
 }
 
 // IssueMFASession issues an idToken after a completed second factor. The
@@ -283,6 +328,53 @@ func (s *userService) IssueMFASession(ctx context.Context, userID string, tokenV
 		return nil, domain.ErrPasswordChangeRequired
 	}
 	signed, expiresIn, err := s.issueIDToken(u, amr)
+	if err != nil {
+		return nil, err
+	}
+	return s.withRefreshToken(ctx, u, amr, &domain.SignInResp{IdToken: signed, Email: u.Email, LocalId: u.Id, ExpiresIn: expiresIn})
+}
+
+// withRefreshToken starts a refresh family bound to the idToken's session.
+func (s *userService) withRefreshToken(ctx context.Context, u *domain.User, amr []string, resp *domain.SignInResp) (*domain.SignInResp, error) {
+	if s.refresh == nil || resp == nil {
+		return resp, nil
+	}
+	sid := ""
+	if claims, err := s.parseIDToken(resp.IdToken); err == nil {
+		sid = claimStringValue(claims, "sid")
+	}
+	token, expiresIn, err := s.refresh.IssueFamily(ctx, u.Id, u.TokenVersion, amr, sid)
+	if err != nil {
+		return nil, domain.ErrAuthenticationUnavailable
+	}
+	resp.RefreshToken, resp.RefreshExpiresIn = token, expiresIn
+	return resp, nil
+}
+
+// IssueRefreshedSession re-validates the user and session of a refresh-token
+// family and issues a new idToken on the same session (docs/iam/05).
+func (s *userService) IssueRefreshedSession(ctx context.Context, userID string, tokenVersion int, amr []string, sessionID string) (*domain.SignInResp, error) {
+	byID, ok := s.repo.(repository.UserIDRepository)
+	if !ok {
+		return nil, domain.ErrAuthenticationUnavailable
+	}
+	u, err := byID.FindByID(ctx, userID)
+	if err != nil || u == nil || u.Status != domain.UserStatusActive || u.TokenVersion != tokenVersion || u.AuthSource == domain.AuthSourceSAML {
+		return nil, domain.ErrInvalidToken
+	}
+	if u.PasswordChangeRequired {
+		return nil, domain.ErrPasswordChangeRequired
+	}
+	if s.sessions != nil && sessionID != "" {
+		active, err := s.sessions.Active(ctx, userID, sessionID)
+		if err != nil {
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+		if !active {
+			return nil, domain.ErrInvalidToken
+		}
+	}
+	signed, expiresIn, err := s.issueIDTokenForSession(u, amr, "", time.Time{}, sessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -333,12 +425,12 @@ func (s *userService) SignInWithOobCode(ctx context.Context, req domain.SignInWi
 	if tokenErr != nil {
 		return nil, tokenErr
 	}
-	return &domain.SignInResp{
+	return s.withRefreshToken(ctx, u, nil, &domain.SignInResp{
 		IdToken:   signed,
 		Email:     u.Email,
 		LocalId:   u.Id,
 		ExpiresIn: expiresIn,
-	}, nil
+	})
 }
 
 // Lookup converts an idToken into a LookupResp by pulling the stored user.
@@ -574,6 +666,9 @@ func (s *userService) TokenExchange(ctx context.Context, req domain.TokenExchang
 	}
 	if ttl > sourceTTL {
 		ttl = sourceTTL
+	}
+	if s.accessTokenMaxTTL > 0 && ttl > int(s.accessTokenMaxTTL/time.Second) {
+		ttl = int(s.accessTokenMaxTTL / time.Second)
 	}
 	authenticationMethods, validAMR := canonicalAuthenticationMethods(claims)
 	if !validAMR {
@@ -1494,23 +1589,31 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 	if req.Email != "" {
 		u.Email = req.Email
 	}
+	previousHash := ""
 	if req.Password != "" {
 		if !passwordCredentialEligible(u) {
 			return nil, domain.ErrInvalidArgument
 		}
-		if !validDirectoryPassword(req.Password) {
-			return nil, domain.ErrInvalidArgument
+		if err := checkNewPasswordShape(req.Password); err != nil {
+			return nil, err
+		}
+		if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: u.Id, Email: u.Email, CurrentHash: u.Password}, req.Password); err != nil {
+			return nil, err
 		}
 		hash, hashErr := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 		if hashErr != nil {
 			return nil, domain.ErrInvalidArgument
 		}
+		previousHash = u.Password
 		u.Password = string(hash)
 		u.PasswordChangeRequired = false
 		u.TokenVersion++
 	}
 	if e2 := s.repo.UpdateUser(ctx, u); e2 != nil {
 		return nil, e2
+	}
+	if previousHash != "" && s.passwordPolicy != nil {
+		s.passwordPolicy.Replaced(ctx, u.Id, previousHash)
 	}
 	return &domain.UpdateResp{
 		LocalId: u.Id,
@@ -1691,8 +1794,11 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 func (s *userService) ResetPassword(ctx context.Context, req domain.ResetPwdReq) error {
 	code := strings.TrimSpace(req.OobCode)
 	newPassword := req.NewPassword
-	if code == "" || !validDirectoryPassword(newPassword) {
+	if code == "" {
 		return domain.ErrInvalidArgument
+	}
+	if err := checkNewPasswordShape(newPassword); err != nil {
+		return err
 	}
 
 	u, e := s.consumeAccountOOB(ctx, code, "PASSWORD_RESET")
@@ -1708,15 +1814,22 @@ func (s *userService) ResetPassword(ctx context.Context, req domain.ResetPwdReq)
 	if !passwordCredentialEligible(u) {
 		return domain.ErrNotFound
 	}
+	if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: u.Id, Email: u.Email, CurrentHash: u.Password}, newPassword); err != nil {
+		return err
+	}
 	hash, hashErr := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
 	if hashErr != nil {
 		return domain.ErrInvalidArgument
 	}
+	previousHash := u.Password
 	u.Password = string(hash)
 	u.PasswordChangeRequired = false
 	u.TokenVersion++
 	if e3 := s.repo.UpdateUser(ctx, u); e3 != nil {
 		return e3
+	}
+	if s.passwordPolicy != nil && previousHash != "" {
+		s.passwordPolicy.Replaced(ctx, u.Id, previousHash)
 	}
 	return nil
 }
@@ -1734,6 +1847,12 @@ func (s *userService) issueIDTokenWithPlatformPrivilege(u *domain.User, amr []st
 }
 
 func (s *userService) issueIDTokenWithPlatformPrivilegeUntil(u *domain.User, amr []string, requestedPlatformPrivilege string, absoluteExpiry time.Time) (string, int, error) {
+	return s.issueIDTokenForSession(u, amr, requestedPlatformPrivilege, absoluteExpiry, "")
+}
+
+// issueIDTokenForSession issues an idToken. existingSID re-binds the token to
+// an already registered session (refresh) instead of starting a new one.
+func (s *userService) issueIDTokenForSession(u *domain.User, amr []string, requestedPlatformPrivilege string, absoluteExpiry time.Time, existingSID string) (string, int, error) {
 	if u == nil {
 		return "", 0, domain.ErrInvalidArgument
 	}
@@ -1744,7 +1863,11 @@ func (s *userService) issueIDTokenWithPlatformPrivilegeUntil(u *domain.User, amr
 		return "", 0, domain.ErrPasswordChangeRequired
 	}
 	now := time.Now()
-	expiresAt := now.Add(time.Hour)
+	lifetime := time.Hour
+	if s.idTokenTTL > 0 && s.idTokenTTL < lifetime {
+		lifetime = s.idTokenTTL
+	}
+	expiresAt := now.Add(lifetime)
 	if !absoluteExpiry.IsZero() && absoluteExpiry.Before(expiresAt) {
 		expiresAt = absoluteExpiry
 	}
@@ -1779,7 +1902,13 @@ func (s *userService) issueIDTokenWithPlatformPrivilegeUntil(u *domain.User, amr
 	if s.sessions != nil {
 		// Fail closed: a session that is not registered could not be revoked.
 		ctx, cancel := context.WithTimeout(context.Background(), sessionRegistryTimeout)
-		sid, err := s.sessions.Start(ctx, SessionStart{UserID: u.Id, AMR: amr, ExpiresAt: expiresAt})
+		sid := existingSID
+		var err error
+		if sid == "" {
+			sid, err = s.sessions.Start(ctx, SessionStart{UserID: u.Id, AMR: amr, ExpiresAt: expiresAt})
+		} else {
+			err = s.sessions.Extend(ctx, u.Id, sid, expiresAt)
+		}
 		cancel()
 		if err != nil || sid == "" {
 			return "", 0, domain.ErrAuthenticationUnavailable

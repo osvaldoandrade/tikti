@@ -33,3 +33,31 @@ func TestValidateIAMAPIKeysDefaultsAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestValidateIAMWebAuthnContract(t *testing.T) {
+	base := func(rpID string, origins ...string) *Config {
+		c := &Config{}
+		c.IAM.MFA = MFAConfig{Enabled: true, EncryptionKey: "0123456789abcdef0123456789abcdef", WebAuthn: WebAuthnConfig{Enabled: true, RPID: rpID, Origins: origins}}
+		return c
+	}
+	for name, c := range map[string]*Config{
+		"no rp id":          base("", "https://console.example.com"),
+		"no origins":        base("example.com"),
+		"http origin":       base("example.com", "http://console.example.com"),
+		"origin outside rp": base("example.com", "https://console.evil.com"),
+		"origin with path":  base("example.com", "https://console.example.com/login"),
+		"rp id with scheme": base("https://example.com", "https://example.com"),
+	} {
+		if c.ValidateIAM() == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+	for _, c := range []*Config{base("example.com", "https://console.example.com", "https://example.com"), base("example.com", "http://localhost:5173")} {
+		if err := c.ValidateIAM(); err != nil {
+			t.Fatalf("valid contract rejected: %v", err)
+		}
+		if c.IAM.MFA.WebAuthn.RPDisplayName != "Tikti" {
+			t.Fatal("display name default not applied")
+		}
+	}
+}

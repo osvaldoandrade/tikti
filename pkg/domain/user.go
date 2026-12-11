@@ -104,6 +104,9 @@ type SignInResp struct {
 	Email     string `json:"email"`
 	LocalId   string `json:"localId"`
 	ExpiresIn int    `json:"expiresIn"`
+	// Refresh tokens (docs/iam/05-refresh-tokens.md); omitted when disabled.
+	RefreshToken     string `json:"refreshToken,omitempty"`
+	RefreshExpiresIn int    `json:"refreshExpiresIn,omitempty"`
 }
 
 // LookupReq is a Firebase-compatible request body to resolve an idToken.

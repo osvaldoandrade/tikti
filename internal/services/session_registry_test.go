@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 
@@ -23,6 +24,7 @@ func (r *stubRegistry) Active(_ context.Context, _ string, sid string) (bool, er
 func (r *stubRegistry) TenantVersion(_ context.Context, user, tenant string) (int64, error) {
 	return r.versions[user+"/"+tenant], r.err
 }
+func (r *stubRegistry) Extend(context.Context, string, string, time.Time) error { return r.err }
 func (r *stubRegistry) RevokeTenant(_ context.Context, user, tenant string) (int64, error) {
 	r.versions[user+"/"+tenant]++
 	return r.versions[user+"/"+tenant], r.err

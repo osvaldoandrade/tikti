@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"crypto/rsa"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -359,12 +360,12 @@ func TestUserServiceSpec_ResetPassword_RejectsMalformedPayload(t *testing.T) {
 		t.Fatalf("expected ErrInvalidArgument for blank oobCode, got %v", err)
 	}
 	err = svc.ResetPassword(context.Background(), domain.ResetPwdReq{OobCode: "oob-1", NewPassword: "  "})
-	if err != domain.ErrInvalidArgument {
+	if !errors.Is(err, domain.ErrInvalidArgument) || passwordRejectionReason(err) != "length" {
 		t.Fatalf("expected ErrInvalidArgument for blank newPassword, got %v", err)
 	}
 	for length := 1; length < directoryPasswordMinimum; length++ {
 		err = svc.ResetPassword(context.Background(), domain.ResetPwdReq{OobCode: "oob-1", NewPassword: strings.Repeat("x", length)})
-		if err != domain.ErrInvalidArgument {
+		if !errors.Is(err, domain.ErrInvalidArgument) || passwordRejectionReason(err) != "length" {
 			t.Fatalf("expected ErrInvalidArgument for %d-byte password, got %v", length, err)
 		}
 	}
