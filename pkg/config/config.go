@@ -50,6 +50,7 @@ type Config struct {
 	TenantTargetDiscoveryV2PrincipalTenants []string                   `yaml:"tenantTargetDiscoveryV2PrincipalTenants"`
 	IdentityGroupsV1                        bool                       `yaml:"identityGroupsV1"`
 	TenantRuntimeAuthorityV1                bool                       `yaml:"tenantRuntimeAuthorityV1"`
+	IAM                                     IAMConfig                  `yaml:"iam"`
 }
 
 // HTTPConfig defines the public server boundary.

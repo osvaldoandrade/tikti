@@ -7,7 +7,6 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/saml"
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/internal/storagests"
-	"github.com/osvaldoandrade/tikti/internal/utils"
 	"github.com/osvaldoandrade/tikti/pkg/config"
 
 	"github.com/gin-gonic/gin"
@@ -39,40 +38,40 @@ func SetupMappings(engine *gin.Engine, cfg *config.Config, userService services.
 		engine.POST("/identity/v1/workloads/accounts/delete", accountCtrl.Delete)
 	}
 	workloadAdmin := v1.Group("/workloads")
-	workloadAdmin.Use(utils.RequiredApiKeyHeader(cfg.ApiKey))
+	workloadAdmin.Use(installationAPIKey(cfg))
 	{
 		workloadAdmin.POST("/bindings", workloadCtrl.UpsertBinding)
 		workloadAdmin.POST("/bindings/revoke", workloadCtrl.RevokeBinding)
 	}
 	roleCtrl := controllers.NewRoleController(roleService, cfg)
-	roleAdmin := v1.Group("/admin/tenants/:tenantId/roles", utils.RequiredApiKeyHeader(cfg.ApiKey), currentAdminToken)
+	roleAdmin := v1.Group("/admin/tenants/:tenantId/roles", installationAPIKey(cfg), currentAdminToken)
 	roleAdmin.GET("", roleCtrl.ListAdmin)
 	roleAdmin.GET("/:roleName", roleCtrl.Get)
 	roleAdmin.PUT("/:roleName", roleCtrl.Put)
 	clientCtrl := controllers.NewClientController(clientService, cfg)
 	if clientService != nil {
-		clientAdmin := v1.Group("/admin/tenants/:tenantId/clients", utils.RequiredApiKeyHeader(cfg.ApiKey), currentAdminToken)
+		clientAdmin := v1.Group("/admin/tenants/:tenantId/clients", installationAPIKey(cfg), currentAdminToken)
 		clientAdmin.GET("", clientCtrl.List)
 		clientAdmin.POST("", clientCtrl.Create)
 		clientAdmin.GET("/:clientId", clientCtrl.Get)
 	}
 	if (cfg.TenantScopedTokenClaimsV1 || cfg.TenantTargetDiscoveryV2) && clientService != nil {
 		managedClient := controllers.NewManagedAudienceClientController(clientService, cfg)
-		managedAdmin := v1.Group("/admin/tenants/:tenantId/clients", utils.RequiredApiKeyHeader(cfg.ApiKey), currentAdminToken)
+		managedAdmin := v1.Group("/admin/tenants/:tenantId/clients", installationAPIKey(cfg), currentAdminToken)
 		managedAdmin.PUT("/code-admin-api:ensure", managedClient.Ensure)
 		managedAdmin.PUT("/code-admin-api:ensure/", managedClient.Ensure)
 	}
 	tenantCtrl := controllers.NewTenantController(tenantService, cfg)
-	identityAdmin := v1.Group("/admin/identity", utils.RequiredApiKeyHeader(cfg.ApiKey), currentAdminToken)
+	identityAdmin := v1.Group("/admin/identity", installationAPIKey(cfg), currentAdminToken)
 	identityAdmin.GET("/tenant-inventory", tenantCtrl.List)
 	identityAdmin.GET("/tenants/:tenantId", tenantCtrl.Get)
 	identityAdmin.PUT("/tenants/:tenantId", tenantCtrl.CreateWithID)
 	identityAdmin.DELETE("/tenants/:tenantId", tenantCtrl.Retire)
-	tenantOOB := v1.Group("/tenants/:tenantId/oob", utils.RequiredApiKeyHeader(cfg.ApiKey), currentAdminToken)
+	tenantOOB := v1.Group("/tenants/:tenantId/oob", installationAPIKey(cfg), currentAdminToken)
 	tenantOOB.POST("/send", controllers.RequireTenantOOBOrchestratorAuthority(cfg), controllers.NewOobDispatchController(userService, cfg).Handle)
 
 	protected := v1.Group("/")
-	protected.Use(utils.RequiredApiKeyHeader(cfg.ApiKey))
+	protected.Use(installationAPIKey(cfg))
 	{
 		protected.POST("/accounts/signInWithPassword", signInCtrl.Handle)
 		protected.POST("/accounts/lookup", controllers.NewLookupController(userService, cfg).Handle)
@@ -98,7 +97,7 @@ func SetupMappings(engine *gin.Engine, cfg *config.Config, userService services.
 			samlMetrics,
 		))
 		samlAdmin := v1.Group("/admin/tenants/:tenantId/saml/idp")
-		samlAdmin.Use(utils.RequiredApiKeyHeader(cfg.ApiKey), currentAdminToken)
+		samlAdmin.Use(installationAPIKey(cfg), currentAdminToken)
 		samlAdmin.GET("", controllers.RequireSAMLAdminReadAuthority(cfg), samlAdminController.Get)
 		samlAdmin.PUT("", controllers.RequireSAMLAdminWriteAuthority(cfg), samlAdminController.Put)
 		samlAdmin.DELETE("", controllers.RequireSAMLAdminWriteAuthority(cfg), samlAdminController.Delete)
@@ -115,13 +114,13 @@ func setupAIGatewayIdentityMappings(engine *gin.Engine, cfg *config.Config, serv
 	controller := controllers.NewAIGatewayIdentityController(service, cfg)
 	engine.PUT(
 		"/v1/admin/tenants/:tenantId/ai-gateway/identity",
-		utils.RequiredApiKeyHeader(cfg.ApiKey),
+		installationAPIKey(cfg),
 		controllers.RequireCurrentAdminToken(tokenService, cfg),
 		controller.Ensure,
 	)
 	engine.PUT(
 		"/v1/admin/tenants/:tenantId/ai-gateway/identity/deactivation",
-		utils.RequiredApiKeyHeader(cfg.ApiKey),
+		installationAPIKey(cfg),
 		controllers.RequireCurrentAdminToken(tokenService, cfg),
 		controller.Deactivate,
 	)
@@ -139,7 +138,7 @@ func setupIdentityDirectoryMappings(engine *gin.Engine, cfg *config.Config, serv
 	routes := engine.Group(
 		"/v1/admin/identity",
 		identityDirectoryContractMarker,
-		utils.RequiredApiKeyHeader(cfg.ApiKey),
+		installationAPIKey(cfg),
 		controllers.RequireCurrentAdminToken(tokenService, cfg),
 	)
 	routes.GET("/directory/users", controller.ListUsers)
@@ -206,7 +205,7 @@ func setupObjectStorageBrowserMappings(engine *gin.Engine, cfg *config.Config, c
 		return
 	}
 	base := "/v1/admin/tenants/:tenantId/storage/buckets/:bucketId"
-	routes := engine.Group(base, utils.RequiredApiKeyHeader(cfg.ApiKey))
+	routes := engine.Group(base, installationAPIKey(cfg))
 	routes.GET("/objects", controller.List)
 	routes.POST("/objects/upload-url", controller.UploadURL)
 	routes.POST("/objects/download-url", controller.DownloadURL)

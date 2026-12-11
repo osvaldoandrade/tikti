@@ -10,11 +10,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
-	"github.com/osvaldoandrade/tikti/internal/utils"
 )
 
-func setupCLILogin(engine *gin.Engine, key string, b *nativeauth.CLIBroker, limiter nativeauth.AttemptLimiter) {
-	r := engine.Group("/v1/accounts/cli/login", utils.RequiredApiKeyHeader(key), func(c *gin.Context) {
+func setupCLILogin(engine *gin.Engine, apiKeyGuard gin.HandlerFunc, b *nativeauth.CLIBroker, limiter nativeauth.AttemptLimiter) {
+	r := engine.Group("/v1/accounts/cli/login", apiKeyGuard, func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Next()

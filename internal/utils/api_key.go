@@ -50,6 +50,32 @@ func RequiredApiKeyHeader(expected string) gin.HandlerFunc {
 	}
 }
 
+// RequiredAPIKeyHeaderSet is RequiredApiKeyHeader for a rotating set of
+// accepted keys. accepted is evaluated per request so expiring keys stop
+// working without a restart. Every candidate is compared in constant time.
+func RequiredAPIKeyHeaderSet(accepted func() []string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		provided := strings.TrimSpace(c.GetHeader("X-API-Key"))
+		query, queryErr := url.ParseQuery(c.Request.URL.RawQuery)
+		_, queryKeyPresent := query["key"]
+		matched := false
+		if accepted != nil && provided != "" {
+			for _, candidate := range accepted() {
+				candidate = strings.TrimSpace(candidate)
+				if candidate != "" && constantTimeEqual(provided, candidate) {
+					matched = true
+				}
+			}
+		}
+		if queryErr != nil || queryKeyPresent || !matched {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or missing API key"})
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
 func constantTimeEqual(left, right string) bool {
 	return len(left) == len(right) && subtle.ConstantTimeCompare([]byte(left), []byte(right)) == 1
 }
