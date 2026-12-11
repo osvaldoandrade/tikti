@@ -1,0 +1,158 @@
+openapi: 3.1.0
+info:
+  title: Tikti platform update grant lookup
+  version: 1.0.0
+  description: >-
+    CFP-121, ADR-0031 §1. The live lookup the API calls at admission, before
+    signing each stage, and on every license change. Contract version
+    platform-update-grants.tikti/v1. Phase 1 defines this contract only: the
+    path is NOT registered, even with platformUpdateGrants.enabled. Phase 2
+    mounts it behind the API's machine credential; browser sessions never
+    call it. The caller must treat any non-200 status, timeout or
+    undecodable body as "not granted".
+x-tikti-route-status: unregistered (CFP-121 Phase 2 registers it)
+paths:
+  /v1/internal/platform-update-grants/lookup:
+    post:
+      operationId: lookupPlatformUpdateGrant
+      summary: Is this principal explicitly granted this role on this scope?
+      description: >-
+        Reads only explicit grant records. No tenant role, membership, group
+        or platform-admin privilege implies a grant. Every failure answers
+        granted=false without a grant ID or grantor.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LookupRequest'
+      responses:
+        '200':
+          description: The answer. granted=false covers every refusal and every internal failure.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LookupResponse'
+        '400':
+          description: Not POST, a query string, malformed JSON, an unknown field or trailing data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotGranted'
+        '413':
+          description: Body above 4096 bytes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotGranted'
+        '415':
+          description: Content-Type is not application/json.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotGranted'
+        '503':
+          description: Lookup not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotGranted'
+components:
+  schemas:
+    Role:
+      type: string
+      enum: [MASTER_ADMIN, WORKLOAD_ADMIN, LICENSE_ADMIN]
+    LookupRequest:
+      type: object
+      additionalProperties: false
+      required: [version, principal, role, scope]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        principal:
+          description: Immutable Tikti user subject (sub).
+          type: string
+          pattern: '^[A-Za-z0-9_.:-]{1,128}$'
+          not:
+            enum: ['.', '..']
+        role:
+          $ref: '#/components/schemas/Role'
+        scope:
+          description: >-
+            MASTER_ADMIN: this installation's ID. LICENSE_ADMIN: the configured
+            license installation ID, only on that installation. WORKLOAD_ADMIN:
+            the Cluster UID, a canonical lowercase UUID.
+          type: string
+          minLength: 1
+          maxLength: 128
+    LookupResponse:
+      type: object
+      additionalProperties: false
+      required: [version, granted]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        granted:
+          type: boolean
+        grantId:
+          description: Present only when granted.
+          type: string
+        grantor:
+          description: >-
+            Present only when granted. A Tikti user subject, or
+            "@installation-bootstrap" for a bootstrap grant.
+          type: string
+    NotGranted:
+      type: object
+      additionalProperties: false
+      required: [version, granted]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        granted:
+          type: boolean
+          const: false
+    GrantNotification:
+      description: >-
+        Event tikti.platform-update-grant.created.v1 for a WORKLOAD_ADMIN
+        grant, addressed to the cluster's WORKLOAD_ADMINs. Type only in Phase
+        1; Phase 2 delivers it.
+      type: object
+      additionalProperties: false
+      required: [type, grantId, clusterUid, role, principal, grantor, basis, grantedAt, recipients]
+      properties:
+        type:
+          type: string
+          const: tikti.platform-update-grant.created.v1
+        grantId:
+          type: string
+        clusterUid:
+          type: string
+        role:
+          type: string
+          const: WORKLOAD_ADMIN
+        principal:
+          type: string
+        grantor:
+          type: string
+        basis:
+          type: string
+          enum: [attach, delegated]
+        grantedAt:
+          type: string
+          format: date-time
+        recipients:
+          type: array
+          minItems: 1
+          maxItems: 64
+          uniqueItems: true
+          items:
+            type: string

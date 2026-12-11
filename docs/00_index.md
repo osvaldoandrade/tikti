@@ -23,3 +23,4 @@ Document order:
 15. `15_tenant_runtime_authority.md` — private tenant-runtime/v1 reads, retained lifetime guarantees, SQL compatibility floor and actual HTTP/Redis contract tests.
 16. `16_codeq_binding_exchange.md` — ADR-0022 binding-scoped CodeQ tokens: live API authority per exchange, exact claims, refusal codes, startup validation and cluster-scoped WorkloadBinding records.
 17. `iam/README.md` — IAM roadmap feature specifications (partner API keys, key rotation, MFA, audit, sessions, refresh tokens, credential hardening, SCIM, OIDC, access reviews).
+18. `18_platform_update_grants.md` — CFP-121 platform update grants (ADR-0031 §1): explicit MASTER_ADMIN, WORKLOAD_ADMIN and LICENSE_ADMIN records, their entitlement invariants, the fail-closed `platform-update-grants.tikti/v1` lookup and the grant notification type. Phase 1 registers no route.
