@@ -12,7 +12,18 @@ type IAMConfig struct {
 	APIKeys     APIKeysConfig     `yaml:"apiKeys"`
 	KeyRotation KeyRotationConfig `yaml:"keyRotation"`
 	MFA         MFAConfig         `yaml:"mfa"`
+	Audit       AuditConfig       `yaml:"audit"`
 }
+
+// AuditConfig controls the chained audit trail (docs/iam/03-audit-trail.md).
+type AuditConfig struct {
+	Enabled   bool  `yaml:"enabled"`
+	MaxEvents int64 `yaml:"maxEvents"`
+	LogSink   *bool `yaml:"logSink"`
+}
+
+// LogSinkEnabled reports whether JSON audit lines are also logged (default true).
+func (a AuditConfig) LogSinkEnabled() bool { return a.LogSink == nil || *a.LogSink }
 
 // MFAConfig controls TOTP multi-factor authentication (docs/iam/02-mfa.md).
 type MFAConfig struct {
@@ -102,6 +113,12 @@ func (c *Config) ValidateIAM() error {
 	}
 	if err := c.validateMFA(); err != nil {
 		return err
+	}
+	if c.IAM.Audit.MaxEvents == 0 {
+		c.IAM.Audit.MaxEvents = 100000
+	}
+	if c.IAM.Audit.Enabled && (c.IAM.Audit.MaxEvents < 1000 || c.IAM.Audit.MaxEvents > 10_000_000) {
+		return fmt.Errorf("iam.audit.maxEvents must be between 1000 and 10000000")
 	}
 	keys := &c.IAM.APIKeys
 	keys.applyDefaults()

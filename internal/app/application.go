@@ -17,7 +17,9 @@ import (
 
 	"github.com/osvaldoandrade/tikti/internal/aigateway"
 	"github.com/osvaldoandrade/tikti/internal/codeqbinding"
+	"github.com/osvaldoandrade/tikti/internal/controllers"
 	"github.com/osvaldoandrade/tikti/internal/httpidentity"
+	iamaudit "github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
@@ -303,6 +305,12 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		}
 	}
 	engine := newSafeEngine()
+	auditSink, auditChain := newAuditSink(cfg, redisClient)
+	if auditChain != nil {
+		engine.Use(iamaudit.Middleware(iamaudit.MiddlewareOptions{
+			Sink: auditSink, Actor: controllers.CurrentAdminSubject, ClientIP: ginClientIP(cfg),
+		}))
+	}
 	if cfg.CodeAdminCLIEnabled {
 		broker := &nativeauth.CLIBroker{
 			Enrollment:   cliEnrollment,
@@ -333,6 +341,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err := setupIAMFeatures(engine, cfg, iamDependencies{
 		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
 		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate,
+		audit: auditSink, auditChain: auditChain,
 	}); err != nil {
 		_ = redisClient.Close()
 		return nil, err

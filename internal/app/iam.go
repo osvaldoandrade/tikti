@@ -29,14 +29,45 @@ import (
 // iamDependencies are the shared collaborators IAM features may use. The
 // composition root is the only place that knows concrete types (DIP).
 type iamDependencies struct {
-	redis    redis.UniversalClient
-	userByID repository.UserIDRepository
-	mfaGate  *lazyMFAGate
-	clients  services.ClientService
-	users    services.UserService
-	limiter  repository.AuthenticationAttemptLimiter
-	audit    audit.Sink
-	clientIP func(*gin.Context) string
+	redis      redis.UniversalClient
+	userByID   repository.UserIDRepository
+	mfaGate    *lazyMFAGate
+	clients    services.ClientService
+	users      services.UserService
+	limiter    repository.AuthenticationAttemptLimiter
+	audit      audit.Sink
+	auditChain *audit.RedisChainSink
+	clientIP   func(*gin.Context) string
+}
+
+// newAuditSink returns the process-wide audit sink and, when the chained
+// trail is enabled, the chain used by the read API.
+func newAuditSink(cfg *config.Config, client *redis.Client) (audit.Sink, *audit.RedisChainSink) {
+	if cfg == nil || !cfg.IAM.Audit.Enabled || client == nil {
+		return audit.LogSink{}, nil
+	}
+	chain := audit.NewRedisChainSink(client, cfg.IAM.Audit.MaxEvents)
+	if cfg.IAM.Audit.LogSinkEnabled() {
+		return audit.Tee(chain, audit.LogSink{}), chain
+	}
+	return chain, chain
+}
+
+// ginClientIP resolves the canonical client address behind trusted proxies.
+func ginClientIP(cfg *config.Config) func(*gin.Context) string {
+	resolver, err := httpidentity.NewClientIPResolver(cfg.HTTP.TrustedProxyCIDRs)
+	if err != nil {
+		return func(*gin.Context) string { return "unknown" }
+	}
+	return func(c *gin.Context) string { return resolver.Resolve(c.Request) }
+}
+
+func setupAuditRoutes(engine *gin.Engine, cfg *config.Config, deps iamDependencies) {
+	handler := audit.NewHandler(deps.auditChain)
+	admin := []gin.HandlerFunc{installationAPIKey(cfg), controllers.RequireCurrentAdminToken(deps.users, cfg)}
+	engine.GET("/v1/admin/tenants/:tenantId/audit-events", append(admin, controllers.RequireTenantIdentityAuthority(cfg, false), handler.Tenant)...)
+	engine.GET("/v1/admin/audit-events", append(admin, controllers.RequirePlatformTenantAdmin(cfg), handler.All)...)
+	engine.GET("/v1/admin/audit-events/verify", append(admin, controllers.RequirePlatformTenantAdmin(cfg), handler.Verify)...)
 }
 
 // setupIAMFeatures wires every enabled IAM roadmap feature (docs/iam).
@@ -50,6 +81,12 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 			return err
 		}
 		deps.clientIP = func(c *gin.Context) string { return resolver.Resolve(c.Request) }
+	}
+	if deps.auditChain != nil {
+		if deps.users == nil {
+			return errors.New("iam audit: token authority is required")
+		}
+		setupAuditRoutes(engine, cfg, deps)
 	}
 	if cfg.IAM.APIKeys.Enabled {
 		if err := setupAPIKeys(engine, cfg, deps); err != nil {
