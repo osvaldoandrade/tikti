@@ -17,6 +17,24 @@ type IAMConfig struct {
 	RefreshTokens RefreshTokensConfig `yaml:"refreshTokens"`
 	Credentials   CredentialsConfig   `yaml:"credentials"`
 	SCIM          SCIMConfig          `yaml:"scim"`
+	OIDC          OIDCConfig          `yaml:"oidc"`
+	Introspection FeatureToggle       `yaml:"introspection"`
+}
+
+// FeatureToggle is a feature with no settings besides its flag.
+type FeatureToggle struct {
+	Enabled bool `yaml:"enabled"`
+}
+
+// OIDCConfig controls inbound OIDC federation (docs/iam/08-oidc.md).
+type OIDCConfig struct {
+	Enabled              bool     `yaml:"enabled"`
+	EncryptionKey        string   `yaml:"encryptionKey"`
+	EncryptionKeyFile    string   `yaml:"encryptionKeyFile"`
+	CookieName           string   `yaml:"cookieName"`
+	CookieDomain         string   `yaml:"cookieDomain"`
+	AllowedReturnOrigins []string `yaml:"allowedReturnOrigins"`
+	ClockSkewSeconds     int      `yaml:"clockSkewSeconds"`
 }
 
 // SCIMConfig controls SCIM 2.0 provisioning (docs/iam/07-scim.md).
@@ -192,6 +210,9 @@ func (c *Config) ValidateIAM() error {
 	if err := c.validateCredentials(); err != nil {
 		return err
 	}
+	if err := c.validateOIDC(); err != nil {
+		return err
+	}
 	if c.IAM.SCIM.MaxPageSize == 0 {
 		c.IAM.SCIM.MaxPageSize = 200
 	}
@@ -362,6 +383,37 @@ func (c *Config) validateCredentials() error {
 		return fmt.Errorf("iam.credentials.passwordPolicy.historySize must be between 0 and 24")
 	case p.BreachCheck.Enabled && (p.BreachCheck.TimeoutMs < 100 || p.BreachCheck.TimeoutMs > 10000):
 		return fmt.Errorf("iam.credentials.passwordPolicy.breachCheck.timeoutMs must be between 100 and 10000")
+	}
+	return nil
+}
+
+func (c *Config) validateOIDC() error {
+	o := &c.IAM.OIDC
+	if o.CookieName == "" {
+		o.CookieName = "tikti_idt"
+	}
+	if o.ClockSkewSeconds == 0 {
+		o.ClockSkewSeconds = 120
+	}
+	if !o.Enabled {
+		return nil
+	}
+	if (o.EncryptionKey == "") == (o.EncryptionKeyFile == "") {
+		return fmt.Errorf("iam.oidc requires exactly one of encryptionKey or encryptionKeyFile")
+	}
+	if o.EncryptionKey != "" && len(o.EncryptionKey) < 32 {
+		return fmt.Errorf("iam.oidc.encryptionKey must be at least 32 bytes")
+	}
+	if o.ClockSkewSeconds < 0 || o.ClockSkewSeconds > 600 {
+		return fmt.Errorf("iam.oidc.clockSkewSeconds must be between 0 and 600")
+	}
+	for _, origin := range o.AllowedReturnOrigins {
+		if !validHTTPSOrigin(origin) {
+			return fmt.Errorf("iam.oidc.allowedReturnOrigins entries must be https origins")
+		}
+	}
+	if c.IssuerBaseURL == "" {
+		return fmt.Errorf("iam.oidc requires issuerBaseUrl for the redirect URI")
 	}
 	return nil
 }

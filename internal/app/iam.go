@@ -5,11 +5,14 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
+	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/osvaldoandrade/tikti/internal/aigateway"
 	"github.com/osvaldoandrade/tikti/internal/controllers"
@@ -17,8 +20,10 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/apikey"
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/credential"
+	"github.com/osvaldoandrade/tikti/internal/iam/introspect"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
+	"github.com/osvaldoandrade/tikti/internal/iam/oidc"
 	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
 	"github.com/osvaldoandrade/tikti/internal/iam/scim"
 	"github.com/osvaldoandrade/tikti/internal/iam/session"
@@ -44,7 +49,10 @@ type iamDependencies struct {
 	auditChain *audit.RedisChainSink
 	sessions   *session.Service
 	refresh    *refresh.Service
-	clientIP   func(*gin.Context) string
+	// oidcHTTP overrides the SSRF-safe client (tests only).
+	oidcHTTP     *http.Client
+	oidcInsecure bool
+	clientIP     func(*gin.Context) string
 }
 
 // newRefreshService returns the refresh-token service when enabled. The
@@ -186,9 +194,21 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 			return fmt.Errorf("iam scim: %w", err)
 		}
 	}
+	var partnerKeys *apikey.Service
 	if cfg.IAM.APIKeys.Enabled {
-		if err := setupAPIKeys(engine, cfg, deps); err != nil {
+		var err error
+		if partnerKeys, err = setupAPIKeys(engine, cfg, deps); err != nil {
 			return fmt.Errorf("iam api keys: %w", err)
+		}
+	}
+	if cfg.IAM.OIDC.Enabled {
+		if err := setupOIDC(engine, cfg, deps); err != nil {
+			return fmt.Errorf("iam oidc: %w", err)
+		}
+	}
+	if cfg.IAM.Introspection.Enabled || cfg.IAM.APIKeys.Enabled || cfg.IAM.OIDC.Enabled {
+		if err := setupDiscoveryAndIntrospection(engine, cfg, deps, partnerKeys); err != nil {
+			return fmt.Errorf("iam introspection: %w", err)
 		}
 	}
 	if cfg.IAM.MFA.Enabled {
@@ -287,13 +307,13 @@ func setupMFA(engine *gin.Engine, cfg *config.Config, deps iamDependencies) erro
 	return nil
 }
 
-func setupAPIKeys(engine *gin.Engine, cfg *config.Config, deps iamDependencies) error {
+func setupAPIKeys(engine *gin.Engine, cfg *config.Config, deps iamDependencies) (*apikey.Service, error) {
 	if deps.clients == nil || deps.users == nil || deps.redis == nil {
-		return errors.New("client catalog, token authority and redis are required")
+		return nil, errors.New("client catalog, token authority and redis are required")
 	}
 	key, err := utils.ParseRSAPrivateKey(cfg.JwksPrivateKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	keys := cfg.IAM.APIKeys
 	svc, err := apikey.NewService(
@@ -313,7 +333,7 @@ func setupAPIKeys(engine *gin.Engine, cfg *config.Config, deps iamDependencies) 
 		},
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	handler := apikey.NewHandler(svc, controllers.CurrentAdminSubject, deps.clientIP)
 	admin := engine.Group("/v1/admin/tenants/:tenantId/api-keys",
@@ -328,7 +348,7 @@ func setupAPIKeys(engine *gin.Engine, cfg *config.Config, deps iamDependencies) 
 	admin.POST("/:keyId/rotate", write, handler.Rotate)
 	admin.DELETE("/:keyId", write, handler.Revoke)
 	engine.POST("/v1/oauth2/token", handler.Token)
-	return nil
+	return svc, nil
 }
 
 // clientAudienceCatalog adapts the tenant client registry to the use-case port.
@@ -519,4 +539,112 @@ func setupSCIM(engine *gin.Engine, cfg *config.Config, deps iamDependencies) err
 	engine.POST("/v1/admin/tenants/:tenantId/scim/token", append(admin, handler.IssueToken)...)
 	engine.DELETE("/v1/admin/tenants/:tenantId/scim/token", append(admin, handler.RevokeToken)...)
 	return nil
+}
+
+// federatedProvisioner adapts the SAML principal store for OIDC principals.
+type federatedProvisioner struct{ users repository.UserRepository }
+
+func (p federatedProvisioner) ProvisionFederated(ctx context.Context, tenantID, subject, email, name string) (*domain.User, error) {
+	user, _, err := p.users.UpsertFromSAML(ctx, tenantID, subject, email, name, nil, domain.MergeStrategyExternalSubject)
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+func setupOIDC(engine *gin.Engine, cfg *config.Config, deps iamDependencies) error {
+	issuer, ok := deps.users.(oidc.SessionIssuer)
+	if !ok || deps.userRepo == nil || deps.redis == nil {
+		return errors.New("session issuer, user repository and redis are required")
+	}
+	key := cfg.IAM.OIDC.EncryptionKey
+	if cfg.IAM.OIDC.EncryptionKeyFile != "" {
+		var err error
+		if key, err = keyring.ReadKeyFile(cfg.IAM.OIDC.EncryptionKeyFile); err != nil {
+			return err
+		}
+	}
+	client := deps.oidcHTTP
+	if client == nil {
+		client = oidc.NewSafeHTTPClient(false)
+	}
+	svc, err := oidc.NewService(
+		oidc.NewRedisStore(deps.redis), oidc.NewProviderClient(client, deps.oidcInsecure),
+		federatedProvisioner{users: deps.userRepo}, issuer, deps.audit,
+		oidc.Options{BaseURL: cfg.IssuerBaseURL, EncryptionKey: []byte(key), AllowedReturnOrigins: cfg.IAM.OIDC.AllowedReturnOrigins, ClockSkew: time.Duration(cfg.IAM.OIDC.ClockSkewSeconds) * time.Second},
+	)
+	if err != nil {
+		return err
+	}
+	handler := oidc.NewHandler(svc, oidc.CookieOptions{Name: cfg.IAM.OIDC.CookieName, Domain: cfg.IAM.OIDC.CookieDomain}, controllers.CurrentAdminSubject)
+	engine.GET("/oidc/:tenantId/login", handler.Login)
+	engine.GET("/oidc/:tenantId/callback", handler.Callback)
+	admin := []gin.HandlerFunc{installationAPIKey(cfg), controllers.RequireCurrentAdminToken(deps.users, cfg)}
+	engine.GET("/v1/admin/tenants/:tenantId/oidc/idp", append(admin, controllers.RequireTenantIdentityAuthority(cfg, false), handler.Get)...)
+	engine.PUT("/v1/admin/tenants/:tenantId/oidc/idp", append(admin, controllers.RequireTenantIdentityAuthority(cfg, true), handler.Put)...)
+	engine.DELETE("/v1/admin/tenants/:tenantId/oidc/idp", append(admin, controllers.RequireTenantIdentityAuthority(cfg, true), handler.Delete)...)
+	return nil
+}
+
+// clientSecretAuthenticator verifies tenant client secrets (bcrypt).
+type clientSecretAuthenticator struct{ clients services.ClientService }
+
+func (a clientSecretAuthenticator) Authenticate(ctx context.Context, tenantID, clientID, secret string) error {
+	client, err := a.clients.GetClient(ctx, tenantID, clientID)
+	if err != nil || client == nil || client.Status != domain.ClientStatusActive || client.SecretHash == "" || client.ManagedBy != "" {
+		// Equalize cost with a real comparison.
+		_ = bcrypt.CompareHashAndPassword([]byte("$2a$10$E0ITma.2mszCHfbNPAFTK.XtwO7m/I6pZzFSnlhYM6wbTc612RWze"), []byte(secret))
+		return errors.New("invalid client")
+	}
+	return bcrypt.CompareHashAndPassword([]byte(client.SecretHash), []byte(secret))
+}
+
+func setupDiscoveryAndIntrospection(engine *gin.Engine, cfg *config.Config, deps iamDependencies, partnerKeys *apikey.Service) error {
+	discovery := introspect.Discovery(cfg.IssuerBaseURL, introspect.DiscoveryOptions{
+		TokenEndpoint: cfg.IAM.APIKeys.Enabled, IntrospectionEndpoint: cfg.IAM.Introspection.Enabled,
+	})
+	var svc *introspect.Service
+	if cfg.IAM.Introspection.Enabled {
+		if deps.clients == nil || deps.users == nil {
+			return errors.New("client registry and token authority are required")
+		}
+		verify, err := signatureVerifier(cfg)
+		if err != nil {
+			return err
+		}
+		var partners introspect.PartnerKeyStatus
+		if partnerKeys != nil {
+			partners = partnerKeys
+		}
+		if svc, err = introspect.NewService(cfg.IssuerBaseURL, clientSecretAuthenticator{clients: deps.clients}, deps.users, verify, partners); err != nil {
+			return err
+		}
+	}
+	handler := introspect.NewHandler(svc, discovery)
+	engine.GET("/.well-known/openid-configuration", handler.Discovery)
+	if svc != nil {
+		engine.POST("/v1/oauth2/introspect", handler.Introspect)
+	}
+	return nil
+}
+
+// signatureVerifier verifies RS256 tokens with the keyring when rotation is
+// enabled, otherwise with the single installation key.
+func signatureVerifier(cfg *config.Config) (introspect.SignatureVerifier, error) {
+	ring, err := keyring.ForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if ring != nil {
+		return func(token, issuer, audience string) (jwt.MapClaims, error) {
+			return ring.VerifyRS256(token, issuer, audience)
+		}, nil
+	}
+	key, err := utils.ParseRSAPrivateKey(cfg.JwksPrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	return func(token, issuer, audience string) (jwt.MapClaims, error) {
+		return utils.ValidateRS256(token, &key.PublicKey, issuer, audience)
+	}, nil
 }
