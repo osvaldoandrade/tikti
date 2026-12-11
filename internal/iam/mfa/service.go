@@ -398,7 +398,7 @@ func (s *Service) Reset(ctx context.Context, userID, actor string) error {
 	if err := s.users.RevokeIDTokenSubject(ctx, userID); err != nil {
 		return ErrUnavailable
 	}
-	_ = s.audit.Record(ctx, audit.Event{Time: s.now().UTC(), Action: "mfa.reset", Outcome: audit.OutcomeSuccess, Actor: actor, Target: userID})
+	_ = s.audit.Record(ctx, audit.Event{Time: s.now().UTC(), Action: "mfa.reset", Outcome: audit.OutcomeSuccess, TenantID: s.homeTenant(ctx, userID), Actor: actor, Target: userID})
 	return nil
 }
 
@@ -422,13 +422,23 @@ func normalizeRecoveryCode(code string) string {
 }
 
 func (s *Service) record(ctx context.Context, action, outcome, userID, detail string) {
-	event := audit.Event{Time: s.now().UTC(), Action: action, Outcome: outcome, Actor: userID, Target: userID}
+	event := audit.Event{Time: s.now().UTC(), Action: action, Outcome: outcome, TenantID: s.homeTenant(ctx, userID), Actor: userID, Target: userID}
 	if outcome == audit.OutcomeDenied {
 		event.Reason = detail
 	} else if detail != "" {
 		event.Details = map[string]string{"method": detail}
 	}
 	_ = s.audit.Record(ctx, event)
+}
+
+// homeTenant returns the user's home tenant so MFA events appear in that
+// tenant's audit read (best effort: an unknown user yields a global event).
+func (s *Service) homeTenant(ctx context.Context, userID string) string {
+	user, err := s.users.FindByID(ctx, userID)
+	if err != nil || user == nil || user.CompanyId == nil {
+		return ""
+	}
+	return strings.TrimSpace(*user.CompanyId)
 }
 
 func constantTimeEqual(a, b []byte) bool {

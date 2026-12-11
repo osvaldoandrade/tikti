@@ -13,6 +13,7 @@ import (
 	miniredis "github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 
+	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
@@ -290,5 +291,41 @@ func TestEnrollmentStateMachine(t *testing.T) {
 	f.enroll(t, f.alice)
 	if _, err := f.svc.StartEnrollment(context.Background(), f.alice); !errors.Is(err, ErrAlreadyEnrolled) {
 		t.Fatalf("restart over active enrolment: %v", err)
+	}
+}
+
+type recordingSink struct{ events []audit.Event }
+
+func (r *recordingSink) Record(_ context.Context, event audit.Event) error {
+	r.events = append(r.events, event)
+	return nil
+}
+
+// MFA events must carry the user's home tenant, or a tenant administrator
+// reading /v1/admin/tenants/{tid}/audit-events never sees them.
+func TestAuditEventsCarryHomeTenant(t *testing.T) {
+	f := newMFAFixture(t, false)
+	tenant := "acme"
+	f.alice.CompanyId = &tenant
+	sink := &recordingSink{}
+	f.svc.audit = sink
+	secret, _ := f.enroll(t, f.alice)
+	challenge, _ := f.svc.BeginSignIn(context.Background(), f.alice)
+	if _, err := f.svc.Finalize(context.Background(), challenge.Credential, MethodTOTP, "000000"); err == nil {
+		t.Fatal("wrong code accepted")
+	}
+	if _, err := f.svc.Finalize(context.Background(), challenge.Credential, MethodTOTP, f.code(secret)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.Reset(context.Background(), "alice", "root"); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.events) < 4 {
+		t.Fatalf("expected enroll, denied verify, verify and reset events: %+v", sink.events)
+	}
+	for _, event := range sink.events {
+		if event.TenantID != "acme" {
+			t.Fatalf("%s event lacks the home tenant: %+v", event.Action, event)
+		}
 	}
 }
