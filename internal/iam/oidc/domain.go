@@ -1,49 +1,155 @@
-// Package oidc implements per-tenant inbound OpenID Connect federation
-// (spec: docs/iam/08-oidc.md).
+// Package oidc implements per-tenant inbound federation: OpenID Connect IdPs
+// and social login presets (specs: docs/iam/08-oidc.md, 11-social-login.md).
 package oidc
 
 import (
 	"errors"
+	"regexp"
 	"time"
+
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 // Errors returned by the use cases.
 var (
-	ErrNotConfigured = errors.New("oidc federation is not configured for this tenant")
-	ErrInvalidState  = errors.New("invalid or expired oidc login state")
-	ErrInvalidConfig = errors.New("invalid oidc identity provider configuration")
-	ErrDenied        = errors.New("oidc identity is not allowed for this tenant")
-	ErrUnavailable   = errors.New("oidc identity provider unavailable")
+	ErrNotConfigured    = errors.New("oidc federation is not configured for this tenant")
+	ErrInvalidState     = errors.New("invalid or expired oidc login state")
+	ErrInvalidConfig    = errors.New("invalid oidc identity provider configuration")
+	ErrDenied           = errors.New("oidc identity is not allowed for this tenant")
+	ErrUnavailable      = errors.New("oidc identity provider unavailable")
+	ErrLinkNotAllowed   = errors.New("account linking requires an active password account with a verified e-mail")
+	ErrLinkConflict     = errors.New("this identity is already linked to another account")
+	ErrInvalidLoginCode = errors.New("invalid or expired login code")
+	ErrUnauthenticated  = errors.New("invalid token")
 )
 
-// IdPConfig is the per-tenant identity provider configuration.
+// DefaultProvider is the IAM-08 single-IdP configuration of a tenant.
+const DefaultProvider = "default"
+
+// Signup policies.
+const (
+	SignupOpen     = "open"
+	SignupDomains  = "domains"
+	SignupExisting = "existing"
+)
+
+// Session delivery modes.
+const (
+	ResponseCookie = "cookie"
+	ResponseCode   = "code"
+)
+
+var providerIDPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
+
+// ValidProviderID reports whether id is an acceptable provider identifier.
+func ValidProviderID(id string) bool { return providerIDPattern.MatchString(id) }
+
+// IdPConfig is a tenant identity provider configuration.
 type IdPConfig struct {
-	TenantID       string    `json:"tenantId"`
-	Issuer         string    `json:"issuer"`
-	ClientID       string    `json:"clientId"`
-	SealedSecret   []byte    `json:"sealedSecret"`
-	AllowedDomains []string  `json:"allowedDomains,omitempty"`
-	Scopes         []string  `json:"scopes"`
-	UpdatedAt      time.Time `json:"updatedAt"`
-	UpdatedBy      string    `json:"updatedBy"`
+	TenantID        string    `json:"tenantId"`
+	ProviderID      string    `json:"providerId,omitempty"`
+	Preset          string    `json:"preset,omitempty"`
+	DirectoryTenant string    `json:"directoryTenant,omitempty"`
+	Issuer          string    `json:"issuer"`
+	ClientID        string    `json:"clientId"`
+	SealedSecret    []byte    `json:"sealedSecret"`
+	AllowedDomains  []string  `json:"allowedDomains,omitempty"`
+	Signup          string    `json:"signup,omitempty"`
+	Scopes          []string  `json:"scopes"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+	UpdatedBy       string    `json:"updatedBy"`
+}
+
+// Provider returns the provider id ("default" for IAM-08 records).
+func (c *IdPConfig) Provider() string {
+	if c.ProviderID == "" {
+		return DefaultProvider
+	}
+	return c.ProviderID
+}
+
+// PresetID returns the preset ("oidc" for IAM-08 records).
+func (c *IdPConfig) PresetID() string {
+	if c.Preset == "" {
+		return PresetOIDC
+	}
+	return c.Preset
+}
+
+// SignupPolicy returns the effective policy; IAM-08 records keep their
+// behaviour (domains when set, otherwise open).
+func (c *IdPConfig) SignupPolicy() string {
+	switch {
+	case c.Signup != "":
+		return c.Signup
+	case len(c.AllowedDomains) > 0:
+		return SignupDomains
+	default:
+		return SignupOpen
+	}
 }
 
 // IdPView is the secret-free admin projection.
 type IdPView struct {
-	TenantID       string    `json:"tenantId"`
-	Issuer         string    `json:"issuer"`
-	ClientID       string    `json:"clientId"`
-	AllowedDomains []string  `json:"allowedDomains,omitempty"`
-	Scopes         []string  `json:"scopes"`
-	RedirectURI    string    `json:"redirectUri"`
-	UpdatedAt      time.Time `json:"updatedAt"`
-	UpdatedBy      string    `json:"updatedBy"`
+	TenantID        string    `json:"tenantId"`
+	ProviderID      string    `json:"providerId"`
+	Preset          string    `json:"preset"`
+	DirectoryTenant string    `json:"directoryTenant,omitempty"`
+	Issuer          string    `json:"issuer"`
+	ClientID        string    `json:"clientId"`
+	AllowedDomains  []string  `json:"allowedDomains,omitempty"`
+	Signup          string    `json:"signup"`
+	Scopes          []string  `json:"scopes"`
+	RedirectURI     string    `json:"redirectUri"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+	UpdatedBy       string    `json:"updatedBy"`
 }
 
 // LoginState is the single-use continuation between login and callback.
 type LoginState struct {
+	TenantID     string `json:"tenantId"`
+	ProviderID   string `json:"providerId,omitempty"`
+	Nonce        string `json:"nonce"`
+	Verifier     string `json:"verifier"`
+	ReturnTo     string `json:"returnTo"`
+	Response     string `json:"response,omitempty"`
+	AppChallenge string `json:"appChallenge,omitempty"`
+	LinkUserID   string `json:"linkUserId,omitempty"`
+}
+
+// Identity is a verified external identity, whatever the protocol.
+type Identity struct {
+	Subject       string
+	Email         string
+	EmailVerified bool
+	Name          string
+}
+
+// LinkedIdentity is one identity attached to an account.
+type LinkedIdentity struct {
 	TenantID string `json:"tenantId"`
-	Nonce    string `json:"nonce"`
-	Verifier string `json:"verifier"`
-	ReturnTo string `json:"returnTo"`
+	Provider string `json:"provider"`
+	Subject  string `json:"subject"`
+}
+
+// LoginResult is a completed callback. Exactly one outcome is set: a session
+// (IDToken, optionally delivered through LoginCode), a pending second factor
+// (MFA) or a new link (Linked).
+type LoginResult struct {
+	IDToken      string
+	ExpiresIn    int
+	RefreshToken string
+	ReturnTo     string
+	Response     string
+	LoginCode    string
+	Linked       string
+	MFA          *domain.MFAChallengeError
+}
+
+// SessionTokens is what a login code redeems for.
+type SessionTokens struct {
+	IDToken          string `json:"idToken"`
+	ExpiresIn        int    `json:"expiresIn"`
+	RefreshToken     string `json:"refreshToken,omitempty"`
+	RefreshExpiresIn int    `json:"refreshExpiresIn,omitempty"`
 }

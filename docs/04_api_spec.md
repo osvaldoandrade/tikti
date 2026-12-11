@@ -201,6 +201,19 @@ set `Cache-Control: no-store`, `Pragma: no-cache`, and
 `X-Tikti-OOB-Delivery: external-required`. The code must not be exposed to a
 browser, URL, application log, trace, metric, or audit event.
 
+### Social login (IAM-11)
+
+Mounted with `iam.oidc.enabled`; see `docs/iam/11-social-login.md`.
+
+| Route | Purpose |
+|---|---|
+| `GET /federation/{tid}/{provider}/login?returnTo&response=cookie\|code&code_challenge` | Redirects to the provider |
+| `GET /federation/{tid}/{provider}/callback` | Completes the login: sets the cookie, or redirects with `login_code`, `linked`, or `#mfaPendingCredential` |
+| `POST /v1/accounts/federated/token` `{loginCode, codeVerifier}` | Redeems a 60 s single-use login code |
+| `POST /v1/accounts/identities/link` `{idToken, tenantId, provider, returnTo}` | Starts linking; requires a password account with a verified e-mail |
+| `POST /v1/accounts/identities/list` `{idToken}` · `/unlink` `{idToken, tenantId, provider}` | Manages links |
+| `GET /v1/admin/tenants/{tid}/identity-providers` · `GET\|PUT\|DELETE …/{provider}` | Admin; PUT `{preset, clientId, clientSecret, signup, allowedDomains, directoryTenant, issuer}` |
+
 ### Account recovery (IAM-10)
 
 Mounted only with `iam.accountRecovery.enabled`; see
