@@ -16,6 +16,13 @@ type IAMConfig struct {
 	Sessions      SessionsConfig      `yaml:"sessions"`
 	RefreshTokens RefreshTokensConfig `yaml:"refreshTokens"`
 	Credentials   CredentialsConfig   `yaml:"credentials"`
+	SCIM          SCIMConfig          `yaml:"scim"`
+}
+
+// SCIMConfig controls SCIM 2.0 provisioning (docs/iam/07-scim.md).
+type SCIMConfig struct {
+	Enabled     bool `yaml:"enabled"`
+	MaxPageSize int  `yaml:"maxPageSize"`
 }
 
 // CredentialsConfig controls lockout and password policy (docs/iam/06).
@@ -184,6 +191,12 @@ func (c *Config) ValidateIAM() error {
 	}
 	if err := c.validateCredentials(); err != nil {
 		return err
+	}
+	if c.IAM.SCIM.MaxPageSize == 0 {
+		c.IAM.SCIM.MaxPageSize = 200
+	}
+	if c.IAM.SCIM.Enabled && (c.IAM.SCIM.MaxPageSize < 1 || c.IAM.SCIM.MaxPageSize > 1000) {
+		return fmt.Errorf("iam.scim.maxPageSize must be between 1 and 1000")
 	}
 	if c.IAM.Audit.MaxEvents == 0 {
 		c.IAM.Audit.MaxEvents = 100000

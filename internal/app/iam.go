@@ -20,6 +20,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
+	"github.com/osvaldoandrade/tikti/internal/iam/scim"
 	"github.com/osvaldoandrade/tikti/internal/iam/session"
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
 	"github.com/osvaldoandrade/tikti/internal/repository"
@@ -33,6 +34,7 @@ import (
 // composition root is the only place that knows concrete types (DIP).
 type iamDependencies struct {
 	redis      redis.UniversalClient
+	userRepo   repository.UserRepository
 	userByID   repository.UserIDRepository
 	mfaGate    *lazyMFAGate
 	clients    services.ClientService
@@ -177,6 +179,11 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 	if deps.refresh != nil {
 		if err := setupRefresh(engine, deps); err != nil {
 			return fmt.Errorf("iam refresh tokens: %w", err)
+		}
+	}
+	if cfg.IAM.SCIM.Enabled {
+		if err := setupSCIM(engine, cfg, deps); err != nil {
+			return fmt.Errorf("iam scim: %w", err)
 		}
 	}
 	if cfg.IAM.APIKeys.Enabled {
@@ -449,4 +456,67 @@ func credentialDirectoryOption(features *credentialFeatures) services.IdentityDi
 		return services.WithDirectoryPasswordPolicy(nil)
 	}
 	return services.WithDirectoryPasswordPolicy(features.policy)
+}
+
+// scimDirectory provisions SCIM users as tenant-local SAML principals.
+type scimDirectory struct {
+	users repository.UserRepository
+	byID  repository.UserIDRepository
+}
+
+func (d scimDirectory) Provision(ctx context.Context, tenantID, userName, email string, roles []string) (string, error) {
+	user, _, err := d.users.UpsertFromSAML(ctx, tenantID, userName, email, "", roles, domain.MergeStrategyExternalSubject)
+	if err != nil {
+		return "", err
+	}
+	return user.Id, nil
+}
+
+// SetActive suspends (bumping tokenVersion so every credential dies) or
+// re-activates a principal. Only tenant-local SAML principals of tenantID
+// are ever touched.
+func (d scimDirectory) SetActive(ctx context.Context, tenantID, userID string, active bool) error {
+	for range 8 {
+		user, err := d.byID.FindByID(ctx, userID)
+		if err != nil || user == nil {
+			return domain.ErrNotFound
+		}
+		if user.AuthSource != domain.AuthSourceSAML || user.CompanyId == nil || *user.CompanyId != tenantID {
+			return domain.ErrDirectoryInvariant
+		}
+		target := domain.UserStatusSuspended
+		if active {
+			target = domain.UserStatusActive
+		}
+		if user.Status == target {
+			return nil
+		}
+		user.Status = target
+		if !active {
+			user.TokenVersion++
+		}
+		err = d.users.UpdateUser(ctx, user)
+		if errors.Is(err, domain.ErrVersionConflict) {
+			continue
+		}
+		return err
+	}
+	return domain.ErrVersionConflict
+}
+
+func setupSCIM(engine *gin.Engine, cfg *config.Config, deps iamDependencies) error {
+	byID, ok := deps.userRepo.(repository.UserIDRepository)
+	if deps.userRepo == nil || !ok || deps.redis == nil || deps.users == nil {
+		return errors.New("user repository, redis and token authority are required")
+	}
+	svc, err := scim.NewService(scim.NewRedisStore(deps.redis), scimDirectory{users: deps.userRepo, byID: byID}, deps.audit, cfg.IssuerBaseURL, cfg.IAM.SCIM.MaxPageSize)
+	if err != nil {
+		return err
+	}
+	handler := scim.NewHandler(svc, controllers.CurrentAdminSubject)
+	handler.Register(engine.Group("/scim/v2/:tenantId"))
+	admin := []gin.HandlerFunc{installationAPIKey(cfg), controllers.RequireCurrentAdminToken(deps.users, cfg), controllers.RequireTenantIdentityAuthority(cfg, true)}
+	engine.POST("/v1/admin/tenants/:tenantId/scim/token", append(admin, handler.IssueToken)...)
+	engine.DELETE("/v1/admin/tenants/:tenantId/scim/token", append(admin, handler.RevokeToken)...)
+	return nil
 }

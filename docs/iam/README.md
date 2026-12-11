@@ -19,3 +19,4 @@ follows the same layering:
 | 04 | [Session registry and tenant-scoped revocation](04-sessions.md) | `iam.sessions.enabled` |
 | 05 | [Refresh tokens with rotation and reuse detection](05-refresh-tokens.md) | `iam.refreshTokens.enabled` |
 | 06 | [Credential hardening: lockout and password policy](06-credential-hardening.md) | `iam.credentials.enabled` |
+| 07 | [SCIM 2.0 provisioning and deprovisioning](07-scim.md) | `iam.scim.enabled` |
