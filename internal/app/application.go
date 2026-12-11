@@ -109,6 +109,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
+	mfaGate := &lazyMFAGate{}
 	if cfg.TenantScopedTokenClaimsV1 || cfg.TenantTargetDiscoveryV2 {
 		if err := scopepolicy.ValidateCompiled(); err != nil {
 			return nil, fmt.Errorf("validate tenant scope policy: %w", err)
@@ -205,6 +206,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithCLITenantEnrollment(cliEnrollment),
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
 		keyringOption(tokenKeyring),
+		mfaGateOption(cfg, mfaGate),
 	)
 
 	workloadVerifier, err := newWorkloadTokenVerifier(cfg.WorkloadIdentity)
@@ -330,6 +332,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	setupAIGatewayIdentityMappings(engine, cfg, services.NewAIGatewayIdentityService(tenantRepo, roleService, aiClients, aiAssignments), userService)
 	if err := setupIAMFeatures(engine, cfg, iamDependencies{
 		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
+		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate,
 	}); err != nil {
 		_ = redisClient.Close()
 		return nil, err

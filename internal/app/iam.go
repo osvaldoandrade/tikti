@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/apikey"
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
+	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/services"
@@ -28,6 +30,8 @@ import (
 // composition root is the only place that knows concrete types (DIP).
 type iamDependencies struct {
 	redis    redis.UniversalClient
+	userByID repository.UserIDRepository
+	mfaGate  *lazyMFAGate
 	clients  services.ClientService
 	users    services.UserService
 	limiter  repository.AuthenticationAttemptLimiter
@@ -52,6 +56,99 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 			return fmt.Errorf("iam api keys: %w", err)
 		}
 	}
+	if cfg.IAM.MFA.Enabled {
+		if err := setupMFA(engine, cfg, deps); err != nil {
+			return fmt.Errorf("iam mfa: %w", err)
+		}
+	}
+	return nil
+}
+
+// lazyMFAGate breaks the construction cycle between UserService (which
+// consults the gate) and the MFA service (which issues sessions through
+// UserService). Until bound it fails closed.
+type lazyMFAGate struct{ target services.MFAGate }
+
+func (g *lazyMFAGate) BeginSignIn(ctx context.Context, user *domain.User) (*domain.MFAChallengeError, error) {
+	if g == nil || g.target == nil {
+		return nil, errors.New("mfa gate is not bound")
+	}
+	return g.target.BeginSignIn(ctx, user)
+}
+
+// mfaGateOption returns the UserService option for an enabled MFA feature.
+func mfaGateOption(cfg *config.Config, gate *lazyMFAGate) services.UserServiceOption {
+	if cfg == nil || !cfg.IAM.MFA.Enabled || gate == nil {
+		return services.WithMFAGate(nil)
+	}
+	return services.WithMFAGate(gate)
+}
+
+type mfaUserDirectory struct {
+	byID  repository.UserIDRepository
+	users services.UserService
+}
+
+func (d mfaUserDirectory) FindByID(ctx context.Context, id string) (*domain.User, error) {
+	return d.byID.FindByID(ctx, id)
+}
+
+func (d mfaUserDirectory) RevokeIDTokenSubject(ctx context.Context, id string) error {
+	revoker, ok := d.users.(interface {
+		RevokeIDTokenSubject(context.Context, string) error
+	})
+	if !ok {
+		return errors.New("session revocation is unavailable")
+	}
+	return revoker.RevokeIDTokenSubject(ctx, id)
+}
+
+func setupMFA(engine *gin.Engine, cfg *config.Config, deps iamDependencies) error {
+	issuer, ok := deps.users.(mfa.SessionIssuer)
+	if !ok || deps.userByID == nil || deps.redis == nil || deps.mfaGate == nil {
+		return errors.New("session issuer, user directory, redis and gate are required")
+	}
+	master := cfg.IAM.MFA.EncryptionKey
+	if cfg.IAM.MFA.EncryptionKeyFile != "" {
+		var err error
+		if master, err = keyring.ReadKeyFile(cfg.IAM.MFA.EncryptionKeyFile); err != nil {
+			return err
+		}
+	}
+	sealer, err := mfa.NewSealer([]byte(master), rand.Reader)
+	if err != nil {
+		return err
+	}
+	directory := mfaUserDirectory{byID: deps.userByID, users: deps.users}
+	svc, err := mfa.NewService(
+		mfa.NewRedisStore(deps.redis), mfa.NewRedisChallengeStore(deps.redis), sealer,
+		issuer, directory, deps.limiter, deps.audit,
+		mfa.Policy{Issuer: cfg.IAM.MFA.Issuer, RequiredForAdmins: cfg.IAM.MFA.RequiredForAdmins, ChallengeTTL: time.Duration(cfg.IAM.MFA.ChallengeTTLSeconds) * time.Second},
+	)
+	if err != nil {
+		return err
+	}
+	deps.mfaGate.target = svc
+	resolveUser := func(ctx context.Context, idToken string) (*domain.User, error) {
+		claims, err := deps.users.ValidateIDToken(ctx, idToken, cfg.IssuerBaseURL, cfg.DefaultAudience)
+		if err != nil {
+			return nil, err
+		}
+		subject, _ := claims["sub"].(string)
+		user, err := deps.userByID.FindByID(ctx, subject)
+		if err != nil || user == nil || user.Status != domain.UserStatusActive {
+			return nil, domain.ErrInvalidToken
+		}
+		return user, nil
+	}
+	handler := mfa.NewHandler(svc, resolveUser, controllers.CurrentAdminSubject)
+	handler.Register(engine.Group("/v1/accounts"))
+	engine.POST("/v1/admin/identity/users/:userId/mfa/reset",
+		installationAPIKey(cfg),
+		controllers.RequireCurrentAdminToken(deps.users, cfg),
+		controllers.RequirePlatformTenantAdmin(cfg),
+		handler.Reset,
+	)
 	return nil
 }
 

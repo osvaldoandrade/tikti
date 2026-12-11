@@ -11,6 +11,17 @@ import (
 type IAMConfig struct {
 	APIKeys     APIKeysConfig     `yaml:"apiKeys"`
 	KeyRotation KeyRotationConfig `yaml:"keyRotation"`
+	MFA         MFAConfig         `yaml:"mfa"`
+}
+
+// MFAConfig controls TOTP multi-factor authentication (docs/iam/02-mfa.md).
+type MFAConfig struct {
+	Enabled             bool   `yaml:"enabled"`
+	Issuer              string `yaml:"issuer"`
+	EncryptionKey       string `yaml:"encryptionKey"`
+	EncryptionKeyFile   string `yaml:"encryptionKeyFile"`
+	RequiredForAdmins   bool   `yaml:"requiredForAdmins"`
+	ChallengeTTLSeconds int    `yaml:"challengeTTLSeconds"`
 }
 
 // KeyRotationConfig declares overlapping keys (docs/iam/01-signing-key-rotation.md).
@@ -89,6 +100,9 @@ func (c *Config) ValidateIAM() error {
 	if err := c.validateKeyRotation(); err != nil {
 		return err
 	}
+	if err := c.validateMFA(); err != nil {
+		return err
+	}
 	keys := &c.IAM.APIKeys
 	keys.applyDefaults()
 	if !keys.Enabled {
@@ -160,6 +174,32 @@ func (c *Config) validateKeyRotation() error {
 				hsKids[entry.KID] = struct{}{}
 			}
 		}
+	}
+	return nil
+}
+
+func (c *Config) validateMFA() error {
+	m := &c.IAM.MFA
+	if m.ChallengeTTLSeconds == 0 {
+		m.ChallengeTTLSeconds = 300
+	}
+	if m.Issuer == "" {
+		m.Issuer = "Tikti"
+	}
+	if !m.Enabled {
+		return nil
+	}
+	if (m.EncryptionKey == "") == (m.EncryptionKeyFile == "") {
+		return fmt.Errorf("iam.mfa requires exactly one of encryptionKey or encryptionKeyFile")
+	}
+	if m.EncryptionKey != "" && len(m.EncryptionKey) < 32 {
+		return fmt.Errorf("iam.mfa.encryptionKey must be at least 32 bytes")
+	}
+	if m.ChallengeTTLSeconds < 60 || m.ChallengeTTLSeconds > 600 {
+		return fmt.Errorf("iam.mfa.challengeTTLSeconds must be between 60 and 600")
+	}
+	if len(m.Issuer) > 64 {
+		return fmt.Errorf("iam.mfa.issuer must be at most 64 characters")
 	}
 	return nil
 }

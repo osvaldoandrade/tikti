@@ -95,3 +95,15 @@ func CurrentAdminSubject(c *gin.Context) (string, bool) {
 	subject := claimString(claims, "sub")
 	return subject, subject != ""
 }
+
+// RequirePlatformTenantAdmin admits only provenance-bound platform
+// administrators (code-admin:tenants:admin + ADMIN + platform privilege).
+func RequirePlatformTenantAdmin(cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if _, ok := requirePlatformTenantAdmin(c, cfg); !ok {
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}

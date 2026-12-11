@@ -58,8 +58,21 @@ func WithKeyring(keyring TokenKeyring) UserServiceOption {
 	return func(s *userService) { s.keyring = keyring }
 }
 
+// MFAGate decides, after a verified password, whether a second factor or a
+// forced enrolment must happen before a session is issued (docs/iam/02).
+// It returns nil when the session may be issued immediately.
+type MFAGate interface {
+	BeginSignIn(ctx context.Context, user *domain.User) (*domain.MFAChallengeError, error)
+}
+
+// WithMFAGate enables the multi-factor step of password sign-in.
+func WithMFAGate(gate MFAGate) UserServiceOption {
+	return func(s *userService) { s.mfaGate = gate }
+}
+
 type userService struct {
 	keyring                           TokenKeyring
+	mfaGate                           MFAGate
 	cliTenantEnrollment               nativeauth.CLITenantEnrollment
 	codeAdminCLIRolloutPercent        int
 	codeAdminCLIEnabled               bool
@@ -205,6 +218,15 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 	if u.PasswordChangeRequired {
 		return nil, domain.ErrPasswordChangeRequired
 	}
+	if s.mfaGate != nil {
+		challenge, gateErr := s.mfaGate.BeginSignIn(ctx, u)
+		if gateErr != nil {
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+		if challenge != nil {
+			return nil, challenge
+		}
+	}
 	signed, expiresIn, e2 := s.issueIDToken(u, nil)
 	if e2 != nil {
 		return nil, e2
@@ -215,6 +237,28 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 		LocalId:   u.Id,
 		ExpiresIn: expiresIn,
 	}, nil
+}
+
+// IssueMFASession issues an idToken after a completed second factor. The
+// user is re-read and must still be active, free of a forced password change
+// and at the token version the challenge was bound to.
+func (s *userService) IssueMFASession(ctx context.Context, userID string, tokenVersion int, amr []string) (*domain.SignInResp, error) {
+	byID, ok := s.repo.(repository.UserIDRepository)
+	if !ok {
+		return nil, domain.ErrAuthenticationUnavailable
+	}
+	u, err := byID.FindByID(ctx, userID)
+	if err != nil || u == nil || u.Status != domain.UserStatusActive || u.TokenVersion != tokenVersion || !passwordCredentialEligible(u) {
+		return nil, domain.ErrInvalidCreds
+	}
+	if u.PasswordChangeRequired {
+		return nil, domain.ErrPasswordChangeRequired
+	}
+	signed, expiresIn, err := s.issueIDToken(u, amr)
+	if err != nil {
+		return nil, err
+	}
+	return &domain.SignInResp{IdToken: signed, Email: u.Email, LocalId: u.Id, ExpiresIn: expiresIn}, nil
 }
 
 // SignInWithOobCode authenticates the user using a one-time code delivered via email.
