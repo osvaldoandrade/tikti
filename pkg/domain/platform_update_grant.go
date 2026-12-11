@@ -1,0 +1,443 @@
+package domain
+
+import (
+	"errors"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Platform update grants (CFP-121, ADR-0031 §1). A grant authorizes one
+// principal to update platform components within one scope. Grants are
+// explicit records: no tenant role, membership, group or the platform-admin
+// privilege implies one, and the lookup reads only these records.
+
+// PlatformUpdateRole is one of the three closed ADR-0031 §1 roles.
+type PlatformUpdateRole string
+
+const (
+	// PlatformUpdateRoleMasterAdmin updates one installation's MASTER.
+	PlatformUpdateRoleMasterAdmin PlatformUpdateRole = "MASTER_ADMIN"
+	// PlatformUpdateRoleWorkloadAdmin updates one named workload cluster.
+	PlatformUpdateRoleWorkloadAdmin PlatformUpdateRole = "WORKLOAD_ADMIN"
+	// PlatformUpdateRoleLicenseAdmin administers licenses, on the configured
+	// license installation (Code's) only.
+	PlatformUpdateRoleLicenseAdmin PlatformUpdateRole = "LICENSE_ADMIN"
+)
+
+// PlatformUpdateGrantBasis records which ADR-0031 §1 path created a grant.
+type PlatformUpdateGrantBasis string
+
+const (
+	// PlatformUpdateGrantBasisBootstrap is the installation's first
+	// MASTER_ADMIN or LICENSE_ADMIN, written by the installation bootstrap.
+	PlatformUpdateGrantBasisBootstrap PlatformUpdateGrantBasis = "bootstrap"
+	// PlatformUpdateGrantBasisAttach is the first WORKLOAD_ADMIN of a tenant's
+	// cluster: the principal who attached it, recorded once.
+	PlatformUpdateGrantBasisAttach PlatformUpdateGrantBasis = "attach"
+	// PlatformUpdateGrantBasisDelegated is a grant by a principal that holds
+	// the entitling grant at the time of writing.
+	PlatformUpdateGrantBasisDelegated PlatformUpdateGrantBasis = "delegated"
+)
+
+// PlatformUpdateClusterOwnerKind mirrors the typed Cluster spec.owner of
+// ADR-0031 §2.
+type PlatformUpdateClusterOwnerKind string
+
+const (
+	PlatformUpdateClusterOwnerInstallation PlatformUpdateClusterOwnerKind = "installation"
+	PlatformUpdateClusterOwnerTenant       PlatformUpdateClusterOwnerKind = "tenant"
+)
+
+const (
+	// PlatformUpdateBootstrapGrantor is the grantor of bootstrap grants. The
+	// leading "@" is outside the principal grammar, so no user can be it.
+	PlatformUpdateBootstrapGrantor = "@installation-bootstrap"
+	// PlatformUpdateGrantLookupVersion is the versioned lookup contract.
+	PlatformUpdateGrantLookupVersion = "platform-update-grants.tikti/v1"
+	// PlatformUpdateGrantNotificationType is the grant notification event type.
+	PlatformUpdateGrantNotificationType = "tikti.platform-update-grant.created.v1"
+	// MaxPlatformUpdateGrantsPerScope bounds the holders of one role on one
+	// scope, and so the recipients of one notification.
+	MaxPlatformUpdateGrantsPerScope = 64
+)
+
+var (
+	// ErrPlatformUpdateGrantDenied refuses a grant the grantor is not entitled
+	// to make, or one made with platform-admin or rewritten-tenant authority.
+	ErrPlatformUpdateGrantDenied = errors.New("platform update grant denied")
+	// ErrPlatformUpdateGrantExists preserves an existing grant for the same
+	// principal, role and scope.
+	ErrPlatformUpdateGrantExists = errors.New("platform update grant already exists")
+	// ErrPlatformUpdateGrantInvariant marks a stored grant that disagrees with
+	// its key or the current policy; it is never authority.
+	ErrPlatformUpdateGrantInvariant = errors.New("platform update grant invariant violated")
+	// ErrPlatformUpdateGrantUnavailable hides storage failures; the grant was
+	// not written.
+	ErrPlatformUpdateGrantUnavailable = errors.New("platform update grants unavailable")
+)
+
+var (
+	platformUpdatePrincipalPattern    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+	platformUpdateInstallationPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,126}[a-z0-9])?$`)
+	platformUpdateClusterUIDPattern   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	platformUpdateTenantPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+)
+
+// PlatformUpdateGrantPolicy is installation configuration, never request
+// input. LicenseInstallationID names Code's installation; LICENSE_ADMIN is
+// valid only when this Tikti serves that installation.
+type PlatformUpdateGrantPolicy struct {
+	InstallationID        string
+	LicenseInstallationID string
+}
+
+// Valid reports whether the policy can authorize anything at all.
+func (p PlatformUpdateGrantPolicy) Valid() bool {
+	return ValidPlatformUpdateInstallationID(p.InstallationID) &&
+		(p.LicenseInstallationID == "" || ValidPlatformUpdateInstallationID(p.LicenseInstallationID))
+}
+
+// LicenseAuthority reports whether LICENSE_ADMIN exists on this installation.
+func (p PlatformUpdateGrantPolicy) LicenseAuthority() bool {
+	return p.Valid() && p.LicenseInstallationID != "" && p.LicenseInstallationID == p.InstallationID
+}
+
+// PlatformUpdateClusterOwner is the API's typed view of a Cluster's
+// spec.owner (ADR-0031 §2), passed with every WORKLOAD_ADMIN grant.
+type PlatformUpdateClusterOwner struct {
+	ClusterUID     string                         `json:"clusterUid"`
+	Kind           PlatformUpdateClusterOwnerKind `json:"kind"`
+	InstallationID string                         `json:"installationId"`
+	// TenantID, TenantUID and AttachedBy are set only for a tenant's cluster.
+	// AttachedBy is the immutable principal recorded by the attach path.
+	TenantID   string `json:"tenantId,omitempty"`
+	TenantUID  string `json:"tenantUid,omitempty"`
+	AttachedBy string `json:"attachedBy,omitempty"`
+}
+
+func (o PlatformUpdateClusterOwner) valid() bool {
+	if !platformUpdateClusterUIDPattern.MatchString(o.ClusterUID) || !ValidPlatformUpdateInstallationID(o.InstallationID) {
+		return false
+	}
+	switch o.Kind {
+	case PlatformUpdateClusterOwnerInstallation:
+		return o.TenantID == "" && o.TenantUID == "" && o.AttachedBy == ""
+	case PlatformUpdateClusterOwnerTenant:
+		return platformUpdateTenantPattern.MatchString(o.TenantID) && ValidWorkloadObjectUID(o.TenantUID) &&
+			ValidPlatformUpdatePrincipal(o.AttachedBy)
+	default:
+		return false
+	}
+}
+
+// PlatformUpdateGrantSession is the grantor's verified session, as the API
+// read it from the bearer it accepted. Tikti does not rewrite tenants; the API
+// does for platform-admin, so the API passes that fact explicitly.
+type PlatformUpdateGrantSession struct {
+	// PrincipalTenantID is the token's principal_tid.
+	PrincipalTenantID string `json:"principalTenantId"`
+	// SessionTenantID is the token's tid as the API received it.
+	SessionTenantID string `json:"sessionTenantId"`
+	// TenantRewritten is true when the API substituted the session's tenant
+	// (its platform-admin tenant-target path).
+	TenantRewritten bool `json:"tenantRewritten"`
+	// PlatformPrivilege is the token's tikti_platform_privilege, or empty.
+	PlatformPrivilege string `json:"platformPrivilege,omitempty"`
+}
+
+// rewritten fails closed: an explicit rewrite, a missing tenant on either
+// side, or a session tenant that differs from the principal's tenant all
+// count as a rewritten-tenant session.
+func (s PlatformUpdateGrantSession) rewritten() bool {
+	return s.TenantRewritten || s.PrincipalTenantID == "" || s.SessionTenantID == "" ||
+		s.PrincipalTenantID != s.SessionTenantID
+}
+
+// PlatformUpdateGrantKey identifies at most one grant.
+type PlatformUpdateGrantKey struct {
+	Principal string
+	Role      PlatformUpdateRole
+	Scope     string
+}
+
+// PlatformUpdateGrantRequest asks for one grant. Bootstrap requests carry no
+// session; every other request carries the grantor's verified session.
+type PlatformUpdateGrantRequest struct {
+	Principal string
+	Role      PlatformUpdateRole
+	Scope     string
+	Basis     PlatformUpdateGrantBasis
+	Grantor   string
+	Session   *PlatformUpdateGrantSession
+	// Cluster is required for WORKLOAD_ADMIN and forbidden otherwise.
+	Cluster *PlatformUpdateClusterOwner
+}
+
+// PlatformUpdateGrantRequirement is what the store must prove atomically at
+// write time: the grantor's entitling grant still exists, and/or no grant of
+// the role exists yet on the scope.
+type PlatformUpdateGrantRequirement struct {
+	GrantorGrant      *PlatformUpdateGrantKey
+	ScopeMustBeVacant bool
+}
+
+// PlatformUpdateGrant is the persisted record.
+type PlatformUpdateGrant struct {
+	ID        string                   `json:"id"`
+	Principal string                   `json:"principal"`
+	Role      PlatformUpdateRole       `json:"role"`
+	Scope     string                   `json:"scope"`
+	Basis     PlatformUpdateGrantBasis `json:"basis"`
+	Grantor   string                   `json:"grantor"`
+	GrantedAt time.Time                `json:"grantedAt"`
+	// Cluster is the owner snapshot at grant time, for WORKLOAD_ADMIN only.
+	Cluster *PlatformUpdateClusterOwner `json:"cluster,omitempty"`
+}
+
+// Key returns the identity of the grant.
+func (g PlatformUpdateGrant) Key() PlatformUpdateGrantKey {
+	return PlatformUpdateGrantKey{Principal: g.Principal, Role: g.Role, Scope: g.Scope}
+}
+
+// ValidPlatformUpdatePrincipal accepts an immutable Tikti user subject.
+func ValidPlatformUpdatePrincipal(value string) bool {
+	return value != "." && value != ".." && platformUpdatePrincipalPattern.MatchString(value)
+}
+
+// ValidPlatformUpdateInstallationID accepts a lowercase installation ID.
+func ValidPlatformUpdateInstallationID(value string) bool {
+	return platformUpdateInstallationPattern.MatchString(value)
+}
+
+// ValidPlatformUpdateRole accepts only the three closed roles.
+func ValidPlatformUpdateRole(role PlatformUpdateRole) bool {
+	switch role {
+	case PlatformUpdateRoleMasterAdmin, PlatformUpdateRoleWorkloadAdmin, PlatformUpdateRoleLicenseAdmin:
+		return true
+	}
+	return false
+}
+
+// ValidPlatformUpdateScope checks the scope shape and its binding to the
+// installation policy: MASTER_ADMIN on this installation, LICENSE_ADMIN on
+// the configured license installation when it is this one, WORKLOAD_ADMIN on
+// a canonical Kubernetes UID.
+func ValidPlatformUpdateScope(policy PlatformUpdateGrantPolicy, role PlatformUpdateRole, scope string) bool {
+	if !policy.Valid() {
+		return false
+	}
+	switch role {
+	case PlatformUpdateRoleMasterAdmin:
+		return scope == policy.InstallationID
+	case PlatformUpdateRoleLicenseAdmin:
+		return policy.LicenseAuthority() && scope == policy.LicenseInstallationID
+	case PlatformUpdateRoleWorkloadAdmin:
+		return platformUpdateClusterUIDPattern.MatchString(scope)
+	}
+	return false
+}
+
+// AuthorizePlatformUpdateGrant applies the ADR-0031 §1 table. It returns
+// what the store must still prove atomically; any refusal is
+// ErrInvalidArgument (malformed) or ErrPlatformUpdateGrantDenied.
+func AuthorizePlatformUpdateGrant(policy PlatformUpdateGrantPolicy, req PlatformUpdateGrantRequest) (PlatformUpdateGrantRequirement, error) {
+	none := PlatformUpdateGrantRequirement{}
+	if !policy.Valid() {
+		return none, ErrPlatformUpdateGrantDenied
+	}
+	if !ValidPlatformUpdatePrincipal(req.Principal) || !ValidPlatformUpdateRole(req.Role) {
+		return none, ErrInvalidArgument
+	}
+	if !ValidPlatformUpdateScope(policy, req.Role, req.Scope) {
+		return none, ErrPlatformUpdateGrantDenied
+	}
+	if (req.Role == PlatformUpdateRoleWorkloadAdmin) != (req.Cluster != nil) {
+		return none, ErrInvalidArgument
+	}
+
+	if req.Basis == PlatformUpdateGrantBasisBootstrap {
+		// Bootstrap is the installation's own job: no bearer session, the
+		// reserved grantor, installation roles only, and only once per scope.
+		if req.Session != nil || req.Grantor != PlatformUpdateBootstrapGrantor || req.Role == PlatformUpdateRoleWorkloadAdmin {
+			return none, ErrPlatformUpdateGrantDenied
+		}
+		return PlatformUpdateGrantRequirement{ScopeMustBeVacant: true}, nil
+	}
+
+	// Every non-bootstrap grant is made by a user in a direct session.
+	if !ValidPlatformUpdatePrincipal(req.Grantor) || req.Session == nil {
+		return none, ErrPlatformUpdateGrantDenied
+	}
+	if req.Session.rewritten() {
+		return none, ErrPlatformUpdateGrantDenied
+	}
+	// Authority derived from platform-admin never grants. A session that
+	// carries any platform privilege is ambiguous about which authority it
+	// exercises, so it is refused for every role.
+	if req.Session.PlatformPrivilege != "" {
+		return none, ErrPlatformUpdateGrantDenied
+	}
+
+	switch req.Role {
+	case PlatformUpdateRoleMasterAdmin, PlatformUpdateRoleLicenseAdmin:
+		if req.Basis != PlatformUpdateGrantBasisDelegated {
+			return none, ErrPlatformUpdateGrantDenied
+		}
+		// Only a holder of the same role on the same scope grants it.
+		return PlatformUpdateGrantRequirement{GrantorGrant: &PlatformUpdateGrantKey{
+			Principal: req.Grantor, Role: req.Role, Scope: req.Scope,
+		}}, nil
+	case PlatformUpdateRoleWorkloadAdmin:
+		return authorizeWorkloadAdminGrant(policy, req)
+	}
+	return none, ErrInvalidArgument
+}
+
+func authorizeWorkloadAdminGrant(policy PlatformUpdateGrantPolicy, req PlatformUpdateGrantRequest) (PlatformUpdateGrantRequirement, error) {
+	none := PlatformUpdateGrantRequirement{}
+	cluster := *req.Cluster
+	if !cluster.valid() || cluster.ClusterUID != req.Scope {
+		return none, ErrInvalidArgument
+	}
+	if cluster.InstallationID != policy.InstallationID {
+		return none, ErrPlatformUpdateGrantDenied
+	}
+	switch cluster.Kind {
+	case PlatformUpdateClusterOwnerInstallation:
+		// The installation's own clusters: a MASTER_ADMIN grants.
+		if req.Basis != PlatformUpdateGrantBasisDelegated {
+			return none, ErrPlatformUpdateGrantDenied
+		}
+		return PlatformUpdateGrantRequirement{GrantorGrant: &PlatformUpdateGrantKey{
+			Principal: req.Grantor, Role: PlatformUpdateRoleMasterAdmin, Scope: policy.InstallationID,
+		}}, nil
+	case PlatformUpdateClusterOwnerTenant:
+		// A tenant's cluster is administered from that tenant only. Neither
+		// MASTER_ADMIN nor platform-admin reaches it.
+		if req.Session.SessionTenantID != cluster.TenantID {
+			return none, ErrPlatformUpdateGrantDenied
+		}
+		switch req.Basis {
+		case PlatformUpdateGrantBasisAttach:
+			// The first WORKLOAD_ADMIN is the attaching principal itself,
+			// recorded once.
+			if req.Grantor != cluster.AttachedBy || req.Principal != cluster.AttachedBy {
+				return none, ErrPlatformUpdateGrantDenied
+			}
+			return PlatformUpdateGrantRequirement{ScopeMustBeVacant: true}, nil
+		case PlatformUpdateGrantBasisDelegated:
+			return PlatformUpdateGrantRequirement{GrantorGrant: &PlatformUpdateGrantKey{
+				Principal: req.Grantor, Role: PlatformUpdateRoleWorkloadAdmin, Scope: req.Scope,
+			}}, nil
+		}
+	}
+	return none, ErrPlatformUpdateGrantDenied
+}
+
+// ValidatePlatformUpdateGrantRecord re-checks a stored grant against its key
+// and the current policy. The lookup treats any failure as "not granted".
+func ValidatePlatformUpdateGrantRecord(policy PlatformUpdateGrantPolicy, key PlatformUpdateGrantKey, grant *PlatformUpdateGrant) error {
+	if grant == nil || grant.Key() != key || strings.TrimSpace(grant.ID) == "" || len(grant.ID) > 128 ||
+		grant.GrantedAt.IsZero() || !ValidPlatformUpdatePrincipal(grant.Principal) ||
+		!ValidPlatformUpdateRole(grant.Role) || !ValidPlatformUpdateScope(policy, grant.Role, grant.Scope) {
+		return ErrPlatformUpdateGrantInvariant
+	}
+	switch grant.Basis {
+	case PlatformUpdateGrantBasisBootstrap:
+		if grant.Role == PlatformUpdateRoleWorkloadAdmin || grant.Grantor != PlatformUpdateBootstrapGrantor || grant.Cluster != nil {
+			return ErrPlatformUpdateGrantInvariant
+		}
+	case PlatformUpdateGrantBasisAttach, PlatformUpdateGrantBasisDelegated:
+		if !ValidPlatformUpdatePrincipal(grant.Grantor) {
+			return ErrPlatformUpdateGrantInvariant
+		}
+	default:
+		return ErrPlatformUpdateGrantInvariant
+	}
+	if grant.Role != PlatformUpdateRoleWorkloadAdmin {
+		if grant.Cluster != nil || grant.Basis == PlatformUpdateGrantBasisAttach {
+			return ErrPlatformUpdateGrantInvariant
+		}
+		return nil
+	}
+	cluster := grant.Cluster
+	if cluster == nil || !cluster.valid() || cluster.ClusterUID != grant.Scope || cluster.InstallationID != policy.InstallationID {
+		return ErrPlatformUpdateGrantInvariant
+	}
+	if grant.Basis == PlatformUpdateGrantBasisAttach &&
+		(cluster.Kind != PlatformUpdateClusterOwnerTenant || grant.Principal != cluster.AttachedBy || grant.Grantor != cluster.AttachedBy) {
+		return ErrPlatformUpdateGrantInvariant
+	}
+	return nil
+}
+
+// PlatformUpdateGrantLookupRequest is the v1 lookup input.
+type PlatformUpdateGrantLookupRequest struct {
+	Version   string             `json:"version"`
+	Principal string             `json:"principal"`
+	Role      PlatformUpdateRole `json:"role"`
+	Scope     string             `json:"scope"`
+}
+
+// PlatformUpdateGrantLookupResponse is the v1 lookup output. GrantID and
+// Grantor are set only when Granted is true.
+type PlatformUpdateGrantLookupResponse struct {
+	Version string `json:"version"`
+	Granted bool   `json:"granted"`
+	GrantID string `json:"grantId,omitempty"`
+	Grantor string `json:"grantor,omitempty"`
+}
+
+// NotGrantedPlatformUpdateLookup is the only failure answer.
+func NotGrantedPlatformUpdateLookup() PlatformUpdateGrantLookupResponse {
+	return PlatformUpdateGrantLookupResponse{Version: PlatformUpdateGrantLookupVersion, Granted: false}
+}
+
+// PlatformUpdateGrantNotification tells a cluster's current WORKLOAD_ADMINs
+// that a WORKLOAD_ADMIN grant was made on it. Phase 1 defines the type only;
+// delivery is Phase 2.
+type PlatformUpdateGrantNotification struct {
+	Type       string                   `json:"type"`
+	GrantID    string                   `json:"grantId"`
+	ClusterUID string                   `json:"clusterUid"`
+	Role       PlatformUpdateRole       `json:"role"`
+	Principal  string                   `json:"principal"`
+	Grantor    string                   `json:"grantor"`
+	Basis      PlatformUpdateGrantBasis `json:"basis"`
+	GrantedAt  time.Time                `json:"grantedAt"`
+	// Recipients are the cluster's WORKLOAD_ADMINs when the grant was
+	// written, including the new grantee, sorted and de-duplicated.
+	Recipients []string `json:"recipients"`
+}
+
+// NewPlatformUpdateGrantNotification builds the event for a WORKLOAD_ADMIN
+// grant. It refuses other roles and an unbounded or invalid recipient set.
+func NewPlatformUpdateGrantNotification(grant PlatformUpdateGrant, currentAdmins []string) (PlatformUpdateGrantNotification, error) {
+	if grant.Role != PlatformUpdateRoleWorkloadAdmin || grant.ID == "" || grant.GrantedAt.IsZero() ||
+		!platformUpdateClusterUIDPattern.MatchString(grant.Scope) {
+		return PlatformUpdateGrantNotification{}, ErrInvalidArgument
+	}
+	seen := make(map[string]struct{}, len(currentAdmins)+1)
+	recipients := make([]string, 0, len(currentAdmins)+1)
+	for _, principal := range append(append([]string(nil), currentAdmins...), grant.Principal) {
+		if !ValidPlatformUpdatePrincipal(principal) {
+			return PlatformUpdateGrantNotification{}, ErrInvalidArgument
+		}
+		if _, duplicate := seen[principal]; duplicate {
+			continue
+		}
+		seen[principal] = struct{}{}
+		recipients = append(recipients, principal)
+	}
+	if len(recipients) > MaxPlatformUpdateGrantsPerScope {
+		return PlatformUpdateGrantNotification{}, ErrInvalidArgument
+	}
+	slices.Sort(recipients)
+	return PlatformUpdateGrantNotification{
+		Type: PlatformUpdateGrantNotificationType, GrantID: grant.ID, ClusterUID: grant.Scope,
+		Role: grant.Role, Principal: grant.Principal, Grantor: grant.Grantor, Basis: grant.Basis,
+		GrantedAt: grant.GrantedAt.UTC(), Recipients: recipients,
+	}, nil
+}

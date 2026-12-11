@@ -1,0 +1,247 @@
+package services
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	miniredis "github.com/alicebob/miniredis/v2"
+	"github.com/go-redis/redis/v8"
+
+	"github.com/osvaldoandrade/tikti/internal/repository"
+	"github.com/osvaldoandrade/tikti/pkg/domain"
+)
+
+const (
+	pugInstallation  = "code"
+	pugTenantCluster = "6f1c2d3e-4a5b-4c6d-8e7f-0123456789ab"
+	pugOwnCluster    = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+	pugTenant        = "bereia"
+	pugTenantUID     = "b7e1a2c3-0000-4000-8000-000000000001"
+	pugOperatorHome  = "codecompany"
+)
+
+type pugFixture struct {
+	service *platformUpdateGrantService
+	client  *redis.Client
+	server  *miniredis.Miniredis
+}
+
+func newPUGFixture(t *testing.T) pugFixture {
+	t.Helper()
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	next := 0
+	service := newPlatformUpdateGrantService(
+		domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation},
+		repository.NewPlatformUpdateGrantRepo(client),
+		func() time.Time { return time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC) },
+		func() string { next++; return "pug_" + string(rune('a'+next)) },
+	)
+	return pugFixture{service: service, client: client, server: server}
+}
+
+func pugSession(tenant string) *domain.PlatformUpdateGrantSession {
+	return &domain.PlatformUpdateGrantSession{PrincipalTenantID: tenant, SessionTenantID: tenant}
+}
+
+func pugTenantOwner() *domain.PlatformUpdateClusterOwner {
+	return &domain.PlatformUpdateClusterOwner{ClusterUID: pugTenantCluster, Kind: domain.PlatformUpdateClusterOwnerTenant,
+		InstallationID: pugInstallation, TenantID: pugTenant, TenantUID: pugTenantUID, AttachedBy: "attacher"}
+}
+
+func pugOwnOwner() *domain.PlatformUpdateClusterOwner {
+	return &domain.PlatformUpdateClusterOwner{ClusterUID: pugOwnCluster, Kind: domain.PlatformUpdateClusterOwnerInstallation, InstallationID: pugInstallation}
+}
+
+func (f pugFixture) mustGrant(t *testing.T, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, *domain.PlatformUpdateGrantNotification) {
+	t.Helper()
+	grant, notification, err := f.service.Grant(context.Background(), req)
+	if err != nil || grant == nil {
+		t.Fatalf("Grant(%+v) = %+v, %v", req, grant, err)
+	}
+	return grant, notification
+}
+
+func (f pugFixture) lookup(principal string, role domain.PlatformUpdateRole, scope string) domain.PlatformUpdateGrantLookupResponse {
+	return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{
+		Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope,
+	})
+}
+
+func TestPlatformUpdateGrantsEntitlementFlow(t *testing.T) {
+	f := newPUGFixture(t)
+	ctx := context.Background()
+
+	// Bootstrap: the installation's first MASTER_ADMIN and LICENSE_ADMIN.
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor})
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "intruder", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("second bootstrap error = %v", err)
+	}
+
+	// Delegated MASTER_ADMIN by a holder; refused for a non-holder.
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "operator-2", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugOperatorHome)})
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "operator-3", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "stranger", Session: pugSession(pugOperatorHome)}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("non-holder error = %v", err)
+	}
+
+	// No implication: MASTER_ADMIN grants neither LICENSE_ADMIN nor a tenant's WORKLOAD_ADMIN.
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "operator-2", Role: domain.PlatformUpdateRoleLicenseAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugOperatorHome)}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("MASTER_ADMIN granted LICENSE_ADMIN: %v", err)
+	}
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "operator-2", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugTenant), Cluster: pugTenantOwner()}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("MASTER_ADMIN granted on a tenant's cluster: %v", err)
+	}
+	if got := f.lookup("operator", domain.PlatformUpdateRoleWorkloadAdmin, pugOwnCluster); got.Granted {
+		t.Fatal("MASTER_ADMIN implied WORKLOAD_ADMIN on the installation's cluster")
+	}
+	if got := f.lookup("operator", domain.PlatformUpdateRoleLicenseAdmin, pugInstallation); got.Granted {
+		t.Fatal("MASTER_ADMIN implied LICENSE_ADMIN")
+	}
+
+	// The installation's own cluster: granted by a MASTER_ADMIN.
+	own, notification := f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugOwnCluster,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugOperatorHome), Cluster: pugOwnOwner()})
+	if notification == nil || !slices.Equal(notification.Recipients, []string{"operator"}) || notification.GrantID != own.ID {
+		t.Fatalf("own-cluster notification = %+v", notification)
+	}
+
+	// A tenant's cluster: first the attaching principal, once; then delegation.
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
+	replay := pugTenantOwner()
+	replay.AttachedBy = "other-attacher"
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "other-attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "other-attacher", Session: pugSession(pugTenant), Cluster: replay}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("second attach grant error = %v", err)
+	}
+	delegated, notification := f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "tenant-ops", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
+	if notification == nil || notification.Type != domain.PlatformUpdateGrantNotificationType ||
+		!slices.Equal(notification.Recipients, []string{"attacher", "tenant-ops"}) || notification.Grantor != "attacher" {
+		t.Fatalf("tenant-cluster notification = %+v", notification)
+	}
+
+	// A recreated tenant (new UID) invalidates the grantor's authority.
+	recreated := pugTenantOwner()
+	recreated.TenantUID = "b7e1a2c3-0000-4000-8000-000000000002"
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "late", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: recreated}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("tenant UID mismatch error = %v", err)
+	}
+
+	// A platform-admin session can neither grant nor reach a tenant's cluster.
+	platform := &domain.PlatformUpdateGrantSession{PrincipalTenantID: domain.MasterTenantID, SessionTenantID: pugTenant, TenantRewritten: true, PlatformPrivilege: domain.PlatformPrivilegeAdmin}
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "platform-user", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "attacher", Session: platform, Cluster: pugTenantOwner()}); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("platform-admin grant error = %v", err)
+	}
+	if got := f.lookup("platform-user", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster); got.Granted {
+		t.Fatal("platform-admin holds WORKLOAD_ADMIN on a tenant's cluster")
+	}
+
+	// Duplicates are preserved, never overwritten.
+	if _, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: "tenant-ops", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()}); !errors.Is(err, domain.ErrPlatformUpdateGrantExists) {
+		t.Fatalf("duplicate error = %v", err)
+	}
+
+	got := f.lookup("tenant-ops", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster)
+	if !got.Granted || got.GrantID != delegated.ID || got.Grantor != "attacher" || got.Version != domain.PlatformUpdateGrantLookupVersion {
+		t.Fatalf("lookup = %+v", got)
+	}
+}
+
+func TestPlatformUpdateGrantLookupFailsClosed(t *testing.T) {
+	f := newPUGFixture(t)
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor})
+	if got := f.lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation); !got.Granted {
+		t.Fatalf("baseline lookup = %+v", got)
+	}
+	for _, test := range []struct {
+		name string
+		req  domain.PlatformUpdateGrantLookupRequest
+	}{
+		{"missing version", domain.PlatformUpdateGrantLookupRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
+		{"future version", domain.PlatformUpdateGrantLookupRequest{Version: "platform-update-grants.tikti/v2", Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
+		{"unknown role", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "operator", Role: "platform-admin", Scope: pugInstallation}},
+		{"another installation", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: "conveste"}},
+		{"another principal", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "operator-2", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
+		{"invalid principal", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := f.service.Lookup(context.Background(), test.req); got.Granted || got.GrantID != "" || got.Grantor != "" ||
+				got.Version != domain.PlatformUpdateGrantLookupVersion {
+				t.Fatalf("Lookup() = %+v", got)
+			}
+		})
+	}
+
+	// A record that no longer validates under policy is not authority.
+	moved := newPlatformUpdateGrantService(domain.PlatformUpdateGrantPolicy{InstallationID: "conveste"}, f.service.repo, f.service.now, f.service.newID)
+	if got := moved.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}); got.Granted {
+		t.Fatalf("policy-moved lookup = %+v", got)
+	}
+
+	// A corrupted record is not authority.
+	if err := f.client.HSet(context.Background(), "platformUpdateGrants:v1", "MASTER_ADMIN/code/operator",
+		`{"id":"x","principal":"operator","role":"MASTER_ADMIN","scope":"code","basis":"platform-admin","grantor":"x","grantedAt":"2026-12-11T12:00:00Z"}`).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation); got.Granted {
+		t.Fatalf("corrupted lookup = %+v", got)
+	}
+
+	// A cancelled caller and an unavailable store are refusals.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := f.service.Lookup(cancelled, domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}); got.Granted {
+		t.Fatalf("cancelled lookup = %+v", got)
+	}
+	f.server.Close()
+	if got := f.lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation); got.Granted {
+		t.Fatalf("unavailable lookup = %+v", got)
+	}
+	if _, _, err := f.service.Grant(context.Background(), domain.PlatformUpdateGrantRequest{Principal: "operator-2", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugOperatorHome)}); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+		t.Fatalf("unavailable grant error = %v", err)
+	}
+
+	var missing *platformUpdateGrantService
+	if got := missing.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{}); got.Granted {
+		t.Fatal("nil service granted")
+	}
+	//nolint:staticcheck // A nil context must be a refusal, not a panic.
+	if got := f.service.Lookup(nil, domain.PlatformUpdateGrantLookupRequest{}); got.Granted {
+		t.Fatal("nil context granted")
+	}
+}
+
+type panickingPlatformUpdateGrantRepo struct {
+	repository.PlatformUpdateGrantRepository
+}
+
+func (panickingPlatformUpdateGrantRepo) Get(context.Context, domain.PlatformUpdateGrantKey) (*repository.StoredPlatformUpdateGrant, error) {
+	panic("store bug")
+}
+
+func TestPlatformUpdateGrantLookupRecoversToNotGranted(t *testing.T) {
+	service := newPlatformUpdateGrantService(domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation}, panickingPlatformUpdateGrantRepo{}, time.Now, func() string { return "pug_x" })
+	got := service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation})
+	if got.Granted || got.Version != domain.PlatformUpdateGrantLookupVersion {
+		t.Fatalf("Lookup() after panic = %+v", got)
+	}
+}

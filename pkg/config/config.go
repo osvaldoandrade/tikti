@@ -51,6 +51,7 @@ type Config struct {
 	IdentityGroupsV1                        bool                       `yaml:"identityGroupsV1"`
 	TenantRuntimeAuthorityV1                bool                       `yaml:"tenantRuntimeAuthorityV1"`
 	IAM                                     IAMConfig                  `yaml:"iam"`
+	PlatformUpdateGrants                    PlatformUpdateGrantsConfig `yaml:"platformUpdateGrants"`
 }
 
 // HTTPConfig defines the public server boundary.
@@ -804,6 +805,9 @@ func LoadConfig(filePath string) (*Config, error) {
 		return nil, err
 	}
 	if err := c.ValidateCodeQBindings(); err != nil {
+		return nil, err
+	}
+	if err := c.ValidatePlatformUpdateGrants(); err != nil {
 		return nil, err
 	}
 	if (strings.TrimSpace(c.WorkloadIdentity.Issuer) == "") != (strings.TrimSpace(c.WorkloadIdentity.JWKSURL) == "") {
