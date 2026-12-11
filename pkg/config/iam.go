@@ -13,6 +13,14 @@ type IAMConfig struct {
 	KeyRotation KeyRotationConfig `yaml:"keyRotation"`
 	MFA         MFAConfig         `yaml:"mfa"`
 	Audit       AuditConfig       `yaml:"audit"`
+	Sessions    SessionsConfig    `yaml:"sessions"`
+}
+
+// SessionsConfig controls the session registry (docs/iam/04-sessions.md).
+type SessionsConfig struct {
+	Enabled            bool `yaml:"enabled"`
+	RequireSessionID   bool `yaml:"requireSessionId"`
+	MaxSessionsPerUser int  `yaml:"maxSessionsPerUser"`
 }
 
 // AuditConfig controls the chained audit trail (docs/iam/03-audit-trail.md).
@@ -113,6 +121,12 @@ func (c *Config) ValidateIAM() error {
 	}
 	if err := c.validateMFA(); err != nil {
 		return err
+	}
+	if c.IAM.Sessions.MaxSessionsPerUser == 0 {
+		c.IAM.Sessions.MaxSessionsPerUser = 50
+	}
+	if c.IAM.Sessions.Enabled && (c.IAM.Sessions.MaxSessionsPerUser < 1 || c.IAM.Sessions.MaxSessionsPerUser > 1000) {
+		return fmt.Errorf("iam.sessions.maxSessionsPerUser must be between 1 and 1000")
 	}
 	if c.IAM.Audit.MaxEvents == 0 {
 		c.IAM.Audit.MaxEvents = 100000

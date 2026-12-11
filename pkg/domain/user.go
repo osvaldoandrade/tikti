@@ -177,6 +177,10 @@ type RevokeResp struct {
 	Email        string `json:"email"`
 	TokenVersion int    `json:"tokenVersion"`
 	RevokedAt    string `json:"revokedAt"`
+	// Tenant-scoped revocation (docs/iam/04-sessions.md).
+	Scope         string `json:"scope,omitempty"`
+	TenantId      string `json:"tenantId,omitempty"`
+	TenantVersion int64  `json:"tenantVersion,omitempty"`
 }
 
 // SendOobReq requests an out-of-band code for password resets or email sign-in flows.

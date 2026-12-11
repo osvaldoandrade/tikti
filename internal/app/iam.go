@@ -18,6 +18,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
+	"github.com/osvaldoandrade/tikti/internal/iam/session"
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/services"
@@ -37,7 +38,46 @@ type iamDependencies struct {
 	limiter    repository.AuthenticationAttemptLimiter
 	audit      audit.Sink
 	auditChain *audit.RedisChainSink
+	sessions   *session.Service
 	clientIP   func(*gin.Context) string
+}
+
+// newSessionService returns the session registry when enabled.
+func newSessionService(cfg *config.Config, client redis.UniversalClient, sink audit.Sink) (*session.Service, error) {
+	if cfg == nil || !cfg.IAM.Sessions.Enabled {
+		return nil, nil
+	}
+	return session.NewService(session.NewRedisStore(client), sink, cfg.IAM.Sessions.MaxSessionsPerUser)
+}
+
+// sessionRegistryOption avoids a typed-nil registry in the service.
+func sessionRegistryOption(cfg *config.Config, svc *session.Service) services.UserServiceOption {
+	if svc == nil {
+		return services.WithSessionRegistry(nil, false)
+	}
+	return services.WithSessionRegistry(svc, cfg.IAM.Sessions.RequireSessionID)
+}
+
+func setupSessions(engine *gin.Engine, cfg *config.Config, deps iamDependencies) error {
+	if deps.users == nil {
+		return errors.New("token authority is required")
+	}
+	principal := func(ctx context.Context, idToken string) (session.Principal, error) {
+		claims, err := deps.users.ValidateIDToken(ctx, idToken, cfg.IssuerBaseURL, cfg.DefaultAudience)
+		if err != nil {
+			return session.Principal{}, err
+		}
+		subject, _ := claims["sub"].(string)
+		sid, _ := claims["sid"].(string)
+		return session.Principal{UserID: subject, SessionID: sid}, nil
+	}
+	handler := session.NewHandler(deps.sessions, principal, controllers.CurrentAdminSubject)
+	handler.RegisterSelfService(engine.Group("/v1/accounts"))
+	admin := []gin.HandlerFunc{installationAPIKey(cfg), controllers.RequireCurrentAdminToken(deps.users, cfg)}
+	engine.GET("/v1/admin/identity/users/:userId/sessions", append(admin, controllers.RequirePlatformTenantAdmin(cfg), handler.AdminList)...)
+	engine.DELETE("/v1/admin/identity/users/:userId/sessions/:sessionId", append(admin, controllers.RequirePlatformTenantAdmin(cfg), handler.AdminRevoke)...)
+	engine.POST("/v1/admin/tenants/:tenantId/users/:userId/sessions/revoke", append(admin, controllers.RequireTenantIdentityAuthority(cfg, true), handler.TenantRevoke)...)
+	return nil
 }
 
 // newAuditSink returns the process-wide audit sink and, when the chained
@@ -87,6 +127,11 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 			return errors.New("iam audit: token authority is required")
 		}
 		setupAuditRoutes(engine, cfg, deps)
+	}
+	if deps.sessions != nil {
+		if err := setupSessions(engine, cfg, deps); err != nil {
+			return fmt.Errorf("iam sessions: %w", err)
+		}
 	}
 	if cfg.IAM.APIKeys.Enabled {
 		if err := setupAPIKeys(engine, cfg, deps); err != nil {

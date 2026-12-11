@@ -21,6 +21,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/httpidentity"
 	iamaudit "github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
+	"github.com/osvaldoandrade/tikti/internal/iam/session"
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
 	"github.com/osvaldoandrade/tikti/internal/providers"
@@ -123,6 +124,12 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	}
 
 	userRepo := repository.NewRedisRepo(redisClient)
+	auditSink, auditChain := newAuditSink(cfg, redisClient)
+	sessionService, err := newSessionService(cfg, redisClient, auditSink)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
 	tenantRepo := repository.NewTenantRepo(redisClient)
 	retiredDefault, err := tenantRepo.RetireLegacyDefault(context.Background())
 	if err != nil {
@@ -209,6 +216,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
 		keyringOption(tokenKeyring),
 		mfaGateOption(cfg, mfaGate),
+		sessionRegistryOption(cfg, sessionService),
 	)
 
 	workloadVerifier, err := newWorkloadTokenVerifier(cfg.WorkloadIdentity)
@@ -305,7 +313,9 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		}
 	}
 	engine := newSafeEngine()
-	auditSink, auditChain := newAuditSink(cfg, redisClient)
+	if sessionService != nil {
+		engine.Use(session.MembershipRevocationHook(sessionService))
+	}
 	if auditChain != nil {
 		engine.Use(iamaudit.Middleware(iamaudit.MiddlewareOptions{
 			Sink: auditSink, Actor: controllers.CurrentAdminSubject, ClientIP: ginClientIP(cfg),
@@ -341,7 +351,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err := setupIAMFeatures(engine, cfg, iamDependencies{
 		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
 		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate,
-		audit: auditSink, auditChain: auditChain,
+		audit: auditSink, auditChain: auditChain, sessions: sessionService,
 	}); err != nil {
 		_ = redisClient.Close()
 		return nil, err

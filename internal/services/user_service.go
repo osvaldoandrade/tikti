@@ -70,9 +70,37 @@ func WithMFAGate(gate MFAGate) UserServiceOption {
 	return func(s *userService) { s.mfaGate = gate }
 }
 
+// SessionStart describes a session created at idToken issuance.
+type SessionStart struct {
+	UserID    string
+	AMR       []string
+	ExpiresAt time.Time
+}
+
+// SessionRegistry is the server-side session authority (docs/iam/04).
+type SessionRegistry interface {
+	Start(ctx context.Context, start SessionStart) (string, error)
+	Active(ctx context.Context, userID, sessionID string) (bool, error)
+	TenantVersion(ctx context.Context, userID, tenantID string) (int64, error)
+	RevokeTenant(ctx context.Context, userID, tenantID string) (int64, error)
+}
+
+// WithSessionRegistry binds idTokens and access tokens to server sessions.
+// requireSessionID refuses tokens minted before the registry was enabled.
+func WithSessionRegistry(registry SessionRegistry, requireSessionID bool) UserServiceOption {
+	return func(s *userService) {
+		s.sessions = registry
+		s.requireSessionID = registry != nil && requireSessionID
+	}
+}
+
+const sessionRegistryTimeout = 2 * time.Second
+
 type userService struct {
 	keyring                           TokenKeyring
 	mfaGate                           MFAGate
+	sessions                          SessionRegistry
+	requireSessionID                  bool
 	cliTenantEnrollment               nativeauth.CLITenantEnrollment
 	codeAdminCLIRolloutPercent        int
 	codeAdminCLIEnabled               bool
@@ -614,6 +642,18 @@ func (s *userService) TokenExchange(ctx context.Context, req domain.TokenExchang
 	if len(authenticationMethods) > 0 {
 		claimsOut["amr"] = authenticationMethods
 	}
+	if s.sessions != nil {
+		if sid := claimStringValue(claims, "sid"); sid != "" {
+			claimsOut["sid"] = sid
+		}
+		if tenantID != "" {
+			tenantVersion, versionErr := s.sessions.TenantVersion(ctx, u.Id, tenantID)
+			if versionErr != nil {
+				return nil, domain.ErrAuthenticationUnavailable
+			}
+			claimsOut["tver"] = tenantVersion
+		}
+	}
 
 	token := jwt.NewWithClaims(jwt.SigningMethodRS256, claimsOut)
 	if s.jwksKeyID != "" {
@@ -695,7 +735,57 @@ func (s *userService) validateCurrentIDToken(ctx context.Context, tokenString st
 	if !ok || version != user.TokenVersion {
 		return nil, nil, domain.ErrInvalidToken
 	}
+	if err := s.validateSession(ctx, user.Id, claims); err != nil {
+		return nil, nil, err
+	}
 	return claims, user, nil
+}
+
+// validateSession enforces the server-side session (sid) and, for
+// tenant-bound access tokens, the tenant session version (tver).
+func (s *userService) validateSession(ctx context.Context, userID string, claims jwt.MapClaims) error {
+	if s.sessions == nil {
+		return nil
+	}
+	sid := claimStringValue(claims, "sid")
+	if sid == "" && s.requireSessionID {
+		return domain.ErrInvalidToken
+	}
+	if sid != "" {
+		active, err := s.sessions.Active(ctx, userID, sid)
+		if err != nil {
+			return domain.ErrAuthenticationUnavailable
+		}
+		if !active {
+			return domain.ErrInvalidToken
+		}
+	}
+	return nil
+}
+
+func (s *userService) validateTenantSession(ctx context.Context, userID string, claims jwt.MapClaims) error {
+	tenantID := claimStringValue(claims, "tid")
+	if s.sessions == nil || tenantID == "" {
+		return nil
+	}
+	current, err := s.sessions.TenantVersion(ctx, userID, tenantID)
+	if err != nil {
+		return domain.ErrAuthenticationUnavailable
+	}
+	var signed int64
+	switch value := claims["tver"].(type) {
+	case nil:
+	case float64:
+		signed = int64(value)
+	case json.Number:
+		signed, _ = value.Int64()
+	default:
+		return domain.ErrInvalidToken
+	}
+	if signed != current {
+		return domain.ErrInvalidToken
+	}
+	return nil
 }
 
 // resolveCurrentTokenUser binds a signed human token to its immutable subject.
@@ -778,6 +868,12 @@ func (s *userService) ValidateAccessToken(ctx context.Context, tokenString strin
 	}
 	if u.TokenVersion != version {
 		return nil, domain.ErrInvalidToken
+	}
+	if err := s.validateSession(ctx, u.Id, claims); err != nil {
+		return nil, err
+	}
+	if err := s.validateTenantSession(ctx, u.Id, claims); err != nil {
+		return nil, err
 	}
 	if err := s.validateCurrentAccessTokenTarget(ctx, claims); err != nil {
 		return nil, domain.ErrInvalidToken
@@ -1151,6 +1247,21 @@ func (s *userService) RevokeTokens(ctx context.Context, email string, tenantID s
 	// TokenVersion is stored on the global user record. Until a separately
 	// versioned tenant-session model exists, accepting tenantId/scope=tenant
 	// would silently perform a global revocation and misrepresent the result.
+	if scope == "tenant" && tenantID != "" && s.sessions != nil {
+		u, err := s.repo.FindByEmail(ctx, email)
+		if err != nil || u == nil {
+			return nil, domain.ErrNotFound
+		}
+		tenantVersion, err := s.sessions.RevokeTenant(ctx, u.Id, tenantID)
+		if err != nil {
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+		return &domain.RevokeResp{
+			LocalId: u.Id, Email: u.Email, TokenVersion: u.TokenVersion,
+			TenantId: tenantID, TenantVersion: tenantVersion, Scope: "tenant",
+			RevokedAt: time.Now().UTC().Format(time.RFC3339),
+		}, nil
+	}
 	if scope != "global" || tenantID != "" {
 		return nil, domain.ErrInvalidArgument
 	}
@@ -1664,6 +1775,16 @@ func (s *userService) issueIDTokenWithPlatformPrivilegeUntil(u *domain.User, amr
 	}
 	if platformPrivilege != "" {
 		claims[domain.PlatformPrivilegeClaim] = platformPrivilege
+	}
+	if s.sessions != nil {
+		// Fail closed: a session that is not registered could not be revoked.
+		ctx, cancel := context.WithTimeout(context.Background(), sessionRegistryTimeout)
+		sid, err := s.sessions.Start(ctx, SessionStart{UserID: u.Id, AMR: amr, ExpiresAt: expiresAt})
+		cancel()
+		if err != nil || sid == "" {
+			return "", 0, domain.ErrAuthenticationUnavailable
+		}
+		claims["sid"] = sid
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	if s.keyring != nil && s.keyring.ActiveHMACKID() != "" {

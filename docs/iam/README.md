@@ -16,3 +16,4 @@ follows the same layering:
 | 01 | [Signing key rotation (RS256 keyring, HS256, installation API keys)](01-signing-key-rotation.md) | `iam.keyRotation.enabled` |
 | 02 | [Multi-factor authentication (TOTP + recovery codes)](02-mfa.md) | `iam.mfa.enabled` |
 | 03 | [Unified, tamper-evident audit trail](03-audit-trail.md) | `iam.audit.enabled` |
+| 04 | [Session registry and tenant-scoped revocation](04-sessions.md) | `iam.sessions.enabled` |
