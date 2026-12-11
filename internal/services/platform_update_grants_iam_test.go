@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,7 +97,8 @@ func TestPlatformUpdateGrantWritesReachTheHashChainedTrail(t *testing.T) {
 	f := newPUGFixture(t)
 	ctx := context.Background()
 	chain := audit.NewRedisChainSink(f.client, 1000)
-	f.service.audit = audit.Tee(chain, audit.Discard)
+	mirror := &pugAudit{}
+	WithPlatformUpdateGrantAudit(chain, mirror, nil)(f.service)
 	f.mustBootstrap(t, pugBootstrap())
 	f.mustGrant(t, pugDelegated("operator-2"))
 	page, err := chain.QueryAll(ctx, "", 10)
@@ -108,13 +111,27 @@ func TestPlatformUpdateGrantWritesReachTheHashChainedTrail(t *testing.T) {
 	if result, err := chain.Verify(ctx); err != nil || !result.Valid || result.Checked != 4 {
 		t.Fatalf("Verify() = %+v, %v", result, err)
 	}
+	// The mirror (the JSON log line) receives the same events after the chain.
+	if len(mirror.events) != 4 || mirror.events[0].Action != PlatformUpdateGrantAuditIntent {
+		t.Fatalf("mirror events = %+v", mirror.events)
+	}
+	// A failing mirror never refuses a write; the chain decides.
+	mirror.fail = true
+	f.mustGrant(t, pugDelegated("operator-4"))
+	mirror.fail = false
 
 	// A corrupt chain head makes the append fail, so the grant is refused.
 	if err := f.client.Set(ctx, "iam:audit:v1:head", "corrupt", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
+	mirror.events = nil
 	if _, _, err := f.service.Grant(ctx, pugDelegated("operator-3")); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
 		t.Fatalf("grant over a corrupt chain error = %v", err)
+	}
+	for _, event := range mirror.events {
+		if event.Action == PlatformUpdateGrantAuditIntent {
+			t.Fatalf("an intent the chain refused reached the mirror: %+v", event)
+		}
 	}
 	if got := f.lookup("operator-3", domain.PlatformUpdateRoleMasterAdmin, pugInstallation); got.Granted {
 		t.Fatal("a grant was written although its chained record failed")
@@ -529,5 +546,140 @@ func TestPlatformUpdateBootstrapOnlyByTheInstallationWorkload(t *testing.T) {
 	second.Principal = "operator-2"
 	if _, err := f.service.Bootstrap(ctx, pugInstallationCaller(), second); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
 		t.Fatalf("second bootstrap error = %v", err)
+	}
+}
+
+// Grant writes are recorded only in the hash-chained trail: a sink that
+// cannot verify a chain (audit.Discard, the log line, a Tee) is not one.
+func TestPlatformUpdateGrantAuditRequiresTheHashChainedTrail(t *testing.T) {
+	f := newPUGFixture(t)
+	for name, sink := range map[string]audit.Sink{
+		"Discard": audit.Discard, "LogSink": audit.LogSink{}, "Tee": audit.Tee(audit.NewRedisChainSink(f.client, 10)),
+		"SinkFunc": audit.SinkFunc(func(context.Context, audit.Event) error { return nil }),
+	} {
+		if _, ok := sink.(PlatformUpdateGrantAuditTrail); ok {
+			t.Fatalf("%s is accepted as the hash-chained trail", name)
+		}
+	}
+	var _ PlatformUpdateGrantAuditTrail = (*audit.RedisChainSink)(nil)
+
+	ctx := context.Background()
+	var typedNil *audit.RedisChainSink
+	for name, option := range map[string]PlatformUpdateGrantOption{
+		"no trail":       WithPlatformUpdateGrantAudit(nil),
+		"typed nil":      WithPlatformUpdateGrantAudit(typedNil),
+		"mirrors only":   WithPlatformUpdateGrantAudit(nil, audit.LogSink{}, f.audit),
+		"option omitted": nil,
+	} {
+		service := newPlatformUpdateGrantService(f.service.policy, f.service.repo, f.service.now, f.service.newID, option,
+			WithPlatformUpdateFreshAuthentication(f.service.fresh, f.auth, f.auth), WithPlatformUpdateWorkloadAccounts(f.auth))
+		if _, err := service.Bootstrap(ctx, pugInstallationCaller(), pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+			t.Fatalf("%s: Bootstrap error = %v", name, err)
+		}
+		if _, _, err := service.Grant(ctx, pugDelegated("operator-2")); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+			t.Fatalf("%s: Grant error = %v", name, err)
+		}
+	}
+	if stored, err := f.service.repo.Get(ctx, domain.PlatformUpdateGrantKey{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}); err != nil || stored != nil {
+		t.Fatalf("an unaudited grant was written: %+v, %v", stored, err)
+	}
+}
+
+// Concurrent writes on one scope: the store's atomic script, not the
+// service's pre-checks, decides. Exactly one bootstrap and one attach win a
+// vacant scope; concurrent delegations each land once.
+func TestPlatformUpdateGrantConcurrentCreatesOnOneScope(t *testing.T) {
+	const writers = 16
+	ctx := context.Background()
+	f := newPUGFixture(t)
+	run := func(write func(i int) error) (wins int, errs []error) {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < writers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				err := write(i)
+				mu.Lock()
+				defer mu.Unlock()
+				if err == nil {
+					wins++
+				} else {
+					errs = append(errs, err)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		return wins, errs
+	}
+
+	// Bootstrap of MASTER_ADMIN by many installation-workload calls.
+	wins, errs := run(func(i int) error {
+		req := pugBootstrap()
+		req.Principal = fmt.Sprintf("operator-%d", i)
+		_, err := f.service.Bootstrap(ctx, pugInstallationCaller(), req)
+		return err
+	})
+	if wins != 1 {
+		t.Fatalf("concurrent bootstraps won %d times: %v", wins, errs)
+	}
+	for _, err := range errs {
+		if !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+			t.Fatalf("losing bootstrap error = %v", err)
+		}
+	}
+	holders, err := f.client.SMembers(ctx, "platformUpdateGrants:v1:scope:MASTER_ADMIN/"+pugInstallation).Result()
+	if err != nil || len(holders) != 1 {
+		t.Fatalf("MASTER_ADMIN holders = %v, %v", holders, err)
+	}
+
+	// The first WORKLOAD_ADMIN of a tenant's cluster, attached concurrently
+	// by different principals of the tenant.
+	for i := 0; i < writers; i++ {
+		pugTenantMembers[fmt.Sprintf("attacher-%d", i)] = true
+	}
+	t.Cleanup(func() {
+		for i := 0; i < writers; i++ {
+			delete(pugTenantMembers, fmt.Sprintf("attacher-%d", i))
+		}
+	})
+	wins, errs = run(func(i int) error {
+		owner := pugTenantOwner()
+		owner.AttachedBy = fmt.Sprintf("attacher-%d", i)
+		_, _, err := f.service.Grant(ctx, domain.PlatformUpdateGrantRequest{Principal: owner.AttachedBy, Role: domain.PlatformUpdateRoleWorkloadAdmin,
+			Scope: pugTenantCluster, Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: owner.AttachedBy, Session: pugSession(pugTenant), Cluster: owner})
+		return err
+	})
+	if wins != 1 {
+		t.Fatalf("concurrent attaches won %d times: %v", wins, errs)
+	}
+	attached, err := f.client.SMembers(ctx, "platformUpdateGrants:v1:scope:WORKLOAD_ADMIN/"+pugTenantCluster).Result()
+	if err != nil || len(attached) != 1 {
+		t.Fatalf("WORKLOAD_ADMIN holders = %v, %v", attached, err)
+	}
+
+	// Concurrent delegations by the bootstrapped MASTER_ADMIN to distinct
+	// principals, and the same principal twice: each grant exists once.
+	grantor := holders[0]
+	wins, errs = run(func(i int) error {
+		req := pugDelegated(fmt.Sprintf("delegate-%d", i/2))
+		req.Grantor = grantor
+		_, _, err := f.service.Grant(ctx, req)
+		return err
+	})
+	if wins != writers/2 {
+		t.Fatalf("concurrent delegations won %d times, want %d: %v", wins, writers/2, errs)
+	}
+	for _, err := range errs {
+		if !errors.Is(err, domain.ErrPlatformUpdateGrantExists) {
+			t.Fatalf("duplicate delegation error = %v", err)
+		}
+	}
+	holders, err = f.client.SMembers(ctx, "platformUpdateGrants:v1:scope:MASTER_ADMIN/"+pugInstallation).Result()
+	if err != nil || len(holders) != 1+writers/2 {
+		t.Fatalf("MASTER_ADMIN holders after delegation = %v, %v", holders, err)
 	}
 }

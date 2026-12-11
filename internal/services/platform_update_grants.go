@@ -130,10 +130,29 @@ func WithPlatformUpdateWorkloadAccounts(reader PlatformUpdateWorkloadAccountRead
 	return func(s *platformUpdateGrantService) { s.workloadAccounts = reader }
 }
 
-// WithPlatformUpdateGrantAudit sets the audit sink, normally the process-wide
-// hash-chained trail (docs/iam/03). Without one, every grant write is refused.
-func WithPlatformUpdateGrantAudit(sink audit.Sink) PlatformUpdateGrantOption {
-	return func(s *platformUpdateGrantService) { s.audit = sink }
+// PlatformUpdateGrantAuditTrail is the IAM hash-chained, verifiable trail
+// (docs/iam/03), *audit.RedisChainSink in production. audit.Discard,
+// audit.LogSink and audit.Tee are plain sinks: they cannot verify a chain, so
+// they are not a trail and cannot be passed here.
+type PlatformUpdateGrantAuditTrail interface {
+	audit.Sink
+	Verify(ctx context.Context) (audit.VerifyResult, error)
+}
+
+// WithPlatformUpdateGrantAudit sets the hash-chained trail every grant write
+// is recorded in first, and optional mirrors (the JSON log line) that are
+// written after it, best effort. Without a trail every grant write is
+// refused.
+func WithPlatformUpdateGrantAudit(trail PlatformUpdateGrantAuditTrail, mirrors ...audit.Sink) PlatformUpdateGrantOption {
+	return func(s *platformUpdateGrantService) {
+		s.audit = trail
+		s.mirrors = nil
+		for _, mirror := range mirrors {
+			if mirror != nil {
+				s.mirrors = append(s.mirrors, mirror)
+			}
+		}
+	}
 }
 
 // WithPlatformUpdateFreshAuthentication sets the recent-authentication proof
@@ -146,7 +165,8 @@ func WithPlatformUpdateFreshAuthentication(policy domain.PlatformUpdateFreshAuth
 type platformUpdateGrantService struct {
 	policy   domain.PlatformUpdateGrantPolicy
 	repo     repository.PlatformUpdateGrantRepository
-	audit    audit.Sink
+	audit    PlatformUpdateGrantAuditTrail
+	mirrors  []audit.Sink
 	fresh    domain.PlatformUpdateFreshAuthenticationPolicy
 	sessions SessionAuthenticationReader
 	users    PlatformUpdatePrincipalReader
@@ -172,7 +192,7 @@ func newPlatformUpdateGrantService(policy domain.PlatformUpdateGrantPolicy, repo
 }
 
 func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, *domain.PlatformUpdateGrantNotification, error) {
-	if s == nil || s.repo == nil || s.audit == nil {
+	if s == nil || s.repo == nil || !s.trailReady() {
 		return nil, nil, domain.ErrPlatformUpdateGrantUnavailable
 	}
 	if req.Basis == domain.PlatformUpdateGrantBasisBootstrap {
@@ -185,7 +205,7 @@ func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.Platf
 }
 
 func (s *platformUpdateGrantService) Bootstrap(ctx context.Context, caller domain.PlatformUpdateGrantCaller, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, error) {
-	if s == nil || s.repo == nil || s.audit == nil {
+	if s == nil || s.repo == nil || !s.trailReady() {
 		return nil, domain.ErrPlatformUpdateGrantUnavailable
 	}
 	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
@@ -265,7 +285,7 @@ func (s *platformUpdateGrantService) write(ctx context.Context, req domain.Platf
 	// Write-ahead audit, fail closed: no grant exists without a chained
 	// record that precedes it. A failed append (chain contention, Redis
 	// unavailable) refuses the write.
-	if err := s.audit.Record(ctx, s.auditEvent(PlatformUpdateGrantAuditIntent, audit.OutcomeSuccess, req, true, grant.ID, "")); err != nil {
+	if err := s.record(ctx, s.auditEvent(PlatformUpdateGrantAuditIntent, audit.OutcomeSuccess, req, true, grant.ID, "")); err != nil {
 		return nil, nil, domain.ErrPlatformUpdateGrantUnavailable
 	}
 	holders, err := s.repo.Create(ctx, grant, requirement, grantor)
@@ -439,18 +459,41 @@ func (s *platformUpdateGrantService) auditEvent(action, outcome string, req doma
 	return event
 }
 
+// trailReady refuses a missing trail, including a typed nil chain.
+func (s *platformUpdateGrantService) trailReady() bool {
+	if s.audit == nil {
+		return false
+	}
+	if chain, ok := s.audit.(*audit.RedisChainSink); ok && chain == nil {
+		return false
+	}
+	return true
+}
+
+// record appends to the trail and, only once that succeeded, to the mirrors.
+// The trail's error is the result; a mirror never refuses a write.
+func (s *platformUpdateGrantService) record(ctx context.Context, event audit.Event) error {
+	if err := s.audit.Record(ctx, event); err != nil {
+		return err
+	}
+	for _, mirror := range s.mirrors {
+		_ = mirror.Record(ctx, event)
+	}
+	return nil
+}
+
 // recordRefusal appends a refusal that happened before the write-ahead
 // record. It is best effort: a refusal writes nothing to protect.
 func (s *platformUpdateGrantService) recordRefusal(ctx context.Context, req domain.PlatformUpdateGrantRequest, authorized bool, cause error) {
 	outcome, reason := platformUpdateGrantAuditOutcome(cause)
-	_ = s.audit.Record(ctx, s.auditEvent(PlatformUpdateGrantAuditCreate, outcome, req, authorized, "", reason))
+	_ = s.record(ctx, s.auditEvent(PlatformUpdateGrantAuditCreate, outcome, req, authorized, "", reason))
 }
 
 // recordOutcome appends the outcome of a write that the intent record
 // already precedes. It is best effort: the intent is the fail-closed record.
 func (s *platformUpdateGrantService) recordOutcome(ctx context.Context, req domain.PlatformUpdateGrantRequest, grantID string, cause error) {
 	outcome, reason := platformUpdateGrantAuditOutcome(cause)
-	_ = s.audit.Record(ctx, s.auditEvent(PlatformUpdateGrantAuditCreate, outcome, req, true, grantID, reason))
+	_ = s.record(ctx, s.auditEvent(PlatformUpdateGrantAuditCreate, outcome, req, true, grantID, reason))
 }
 
 func platformUpdateGrantAuditOutcome(cause error) (string, string) {

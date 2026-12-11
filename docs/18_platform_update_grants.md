@@ -124,9 +124,15 @@ Grants are never overwritten. Revocation is not in Phase 1.
 
 ## Audit
 
-Every grant write is recorded in the IAM hash-chained trail (docs/iam/03)
-through its `audit.Sink` port, normally the process-wide sink (the chain, plus
-the JSON log line when `iam.audit.logSink` is on).
+Every grant write is recorded in the IAM hash-chained trail (docs/iam/03).
+The service takes the trail itself (`PlatformUpdateGrantAuditTrail`: a sink
+that can verify its chain, `*audit.RedisChainSink` in production), plus
+optional mirrors such as the JSON log line when `iam.audit.logSink` is on.
+`audit.Discard`, `audit.LogSink` and `audit.Tee` are not a trail and cannot be
+passed as one; a service without a trail, or with a nil chain, refuses every
+write. Mirrors are written only after the chain accepted the event, best
+effort; they never refuse a write. `enabled: true` already requires
+`iam.audit.enabled`, the only configuration that builds the chain.
 
 | Action | Outcome | When |
 |---|---|---|
@@ -140,8 +146,8 @@ the JSON log line when `iam.audit.logSink` is on).
   after an intent, the store, not the trail, says whether the write happened.
 - **Why fail closed, though the HTTP middleware does not.** The trail's
   middleware favours availability for ordinary administrative traffic, but
-  `Sink.Record` is synchronous and returns the chain's error (`Tee` joins it
-  even when the log line succeeded), so a feature can refuse. Platform update
+  the chain's `Record` is synchronous and returns its error, so a feature can
+  refuse. Platform update
   grants are rare, privileged writes; refusing one while the trail is down
   costs a retry, while an unaudited grant would be standing authority over
   production updates. A service built without a sink refuses every write.
@@ -295,12 +301,13 @@ these grants, so they are not a reviewable entitlement in Phase 1:
 
 ## Phase 2
 
-- Register the grant and lookup routes (the lookup behind the API's machine
+- Register the grant and lookup routes: the lookup behind the API's machine
   credential; the bootstrap grant behind projected-token verification only,
-  passing the verified identity as an `installation-workload` caller), and wire the service in the composition root with the
-  process-wide audit sink, the session registry, the user repository and
-  `NewPlatformUpdateWorkloadAccountReader` over the configured workload-account
-  brokers and the identity directory.
+  passing the verified identity as an `installation-workload` caller.
+- Wire the service in the composition root with the chain from
+  `newAuditSink` as the trail (the log line as a mirror), the session
+  registry, the user repository and `NewPlatformUpdateWorkloadAccountReader`
+  over the configured workload-account brokers and the identity directory.
 - The API client: forward `tikti_platform_privilege`, `scope`, `sid` and `ver`
   verbatim; send the cluster's current `spec.owner` on every WORKLOAD_ADMIN
   lookup; send `authentication` on apply, rollback and license changes; map

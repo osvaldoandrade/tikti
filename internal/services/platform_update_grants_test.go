@@ -3,7 +3,10 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,18 +39,28 @@ const pugSID = "AAAAAAAAAAAAAAAAAAAAAA"
 
 var pugNow = time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 
-// pugAudit records trail events; fail makes every append fail.
+// pugAudit records trail events; fail makes every append fail. It stands in
+// for the hash-chained trail, so it also answers Verify.
 type pugAudit struct {
+	mu     sync.Mutex
 	events []audit.Event
 	fail   bool
 }
 
 func (a *pugAudit) Record(_ context.Context, event audit.Event) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if a.fail {
 		return errors.New("audit chain unavailable")
 	}
 	a.events = append(a.events, event)
 	return nil
+}
+
+func (a *pugAudit) Verify(context.Context) (audit.VerifyResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return audit.VerifyResult{Valid: true, Checked: len(a.events)}, nil
 }
 
 func (a *pugAudit) actions() []string {
@@ -131,14 +144,14 @@ func newPUGFixture(t *testing.T) pugFixture {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
-	next := 0
+	var next atomic.Int64
 	sink := &pugAudit{}
 	auth := &pugAuth{authenticatedAt: pugNow.Add(-5 * time.Minute), amr: []string{"mfa", "otp", "pwd"}, tokenVersion: 2, status: domain.UserStatusActive}
 	service := newPlatformUpdateGrantService(
 		domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation, BootstrapWorkload: pugBootstrapWorkload},
 		repository.NewPlatformUpdateGrantRepo(client),
 		func() time.Time { return pugNow },
-		func() string { next++; return "pug_" + string(rune('a'+next)) },
+		func() string { return fmt.Sprintf("pug_%d", next.Add(1)) },
 		WithPlatformUpdateGrantAudit(sink),
 		WithPlatformUpdateFreshAuthentication(domain.PlatformUpdateFreshAuthenticationPolicy{MaxAge: 15 * time.Minute, RequireMFA: true}, auth, auth),
 		WithPlatformUpdateWorkloadAccounts(auth),

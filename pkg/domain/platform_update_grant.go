@@ -259,12 +259,13 @@ func PlatformUpdateUserTenant(user *User) string {
 	return tenant
 }
 
-// platformAuthority fails closed: Tikti marks platform-admin authority with
-// the tikti_platform_privilege claim (any value) together with the
-// code-admin:tenants:admin scope, and the IAM program (JIT elevation on the
-// MASTER tenant, the ADMIN-role bootstrap fix) did not add another marker.
-// Either half alone is refused, so a token that carries the platform scope
-// without the claim, or the claim with any value, never grants.
+// platformAuthority reports whether the session carries either platform-admin
+// marker. Tikti issues platform-admin authority as the
+// tikti_platform_privilege claim together with the code-admin:tenants:admin
+// scope, and the IAM program (JIT elevation on the MASTER tenant, the
+// ADMIN-role bootstrap fix) added no other marker. The check does not require
+// both: either marker alone counts, so the claim with any value (even without
+// the scope) and the scope without the claim are each refused.
 func (s PlatformUpdateGrantSession) platformAuthority() bool {
 	if s.PlatformPrivilege != "" {
 		return true
