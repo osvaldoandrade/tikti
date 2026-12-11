@@ -140,6 +140,9 @@ func material(entry config.PreviousSecretConfig) (string, error) {
 	return readBounded(file)
 }
 
+// ReadKeyFile reads a bounded, non-empty secret file (≤ 1 MiB), trimmed.
+func ReadKeyFile(path string) (string, error) { return readBounded(path) }
+
 func readBounded(path string) (string, error) {
 	// #nosec G304 -- paths come from the trusted deployment configuration.
 	file, err := os.Open(path)

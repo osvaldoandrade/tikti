@@ -17,8 +17,11 @@ import (
 
 	"github.com/osvaldoandrade/tikti/internal/aigateway"
 	"github.com/osvaldoandrade/tikti/internal/codeqbinding"
+	"github.com/osvaldoandrade/tikti/internal/controllers"
 	"github.com/osvaldoandrade/tikti/internal/httpidentity"
+	iamaudit "github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
+	"github.com/osvaldoandrade/tikti/internal/iam/session"
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
 	"github.com/osvaldoandrade/tikti/internal/providers"
@@ -109,6 +112,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
+	mfaGate := &lazyMFAGate{}
 	if cfg.TenantScopedTokenClaimsV1 || cfg.TenantTargetDiscoveryV2 {
 		if err := scopepolicy.ValidateCompiled(); err != nil {
 			return nil, fmt.Errorf("validate tenant scope policy: %w", err)
@@ -120,6 +124,22 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	}
 
 	userRepo := repository.NewRedisRepo(redisClient)
+	auditSink, auditChain := newAuditSink(cfg, redisClient)
+	sessionService, err := newSessionService(cfg, redisClient, auditSink)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
+	refreshService, err := newRefreshService(cfg, redisClient, sessionService, auditSink)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
+	credentials, err := newCredentialFeatures(cfg, redisClient, auditSink)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
 	tenantRepo := repository.NewTenantRepo(redisClient)
 	retiredDefault, err := tenantRepo.RetireLegacyDefault(context.Background())
 	if err != nil {
@@ -158,6 +178,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		directoryRepo, userRepo, exactTenants, exactRoles, cfg.IdentityGroupsV1,
 		services.WithIdentityDirectoryRateLimits(cfg.HTTP.RateLimits),
 		services.WithDirectoryNativeClients(nativeClients),
+		credentialDirectoryOption(credentials),
 	)
 
 	retainedTenants, retainedOK := tenantRepo.(repository.RetainedTenantRepository)
@@ -173,16 +194,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 			return nil, err
 		}
 	}
-	userService := services.NewUserService(
-		userRepo,
-		membershipRepo,
-		roleService,
-		clientService,
-		cfg.JwtSecret,
-		cfg.IssuerBaseURL,
-		cfg.DefaultAudience,
-		cfg.JwksPrivateKey,
-		cfg.JwksKeyID,
+	userServiceOptions := []services.UserServiceOption{
 		services.WithTenantScopedTokenClaimsV1(
 			cfg.TenantScopedTokenClaimsV1,
 			cfg.TenantScopedTokenClaimsV1Tenants,
@@ -204,7 +216,24 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithCodeAdminCLI(cfg.CodeAdminCLIEnabled, cliRolloutPercent),
 		services.WithCLITenantEnrollment(cliEnrollment),
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
+		// IAM roadmap features (docs/iam); each is a no-op when disabled.
 		keyringOption(tokenKeyring),
+		mfaGateOption(cfg, mfaGate),
+		sessionRegistryOption(cfg, sessionService),
+	}
+	userServiceOptions = append(userServiceOptions, refreshOptions(cfg, refreshService)...)
+	userServiceOptions = append(userServiceOptions, credentialUserOptions(credentials)...)
+	userService := services.NewUserService(
+		userRepo,
+		membershipRepo,
+		roleService,
+		clientService,
+		cfg.JwtSecret,
+		cfg.IssuerBaseURL,
+		cfg.DefaultAudience,
+		cfg.JwksPrivateKey,
+		cfg.JwksKeyID,
+		userServiceOptions...,
 	)
 
 	workloadVerifier, err := newWorkloadTokenVerifier(cfg.WorkloadIdentity)
@@ -301,6 +330,14 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		}
 	}
 	engine := newSafeEngine()
+	if sessionService != nil {
+		engine.Use(session.MembershipRevocationHook(sessionService))
+	}
+	if auditChain != nil {
+		engine.Use(iamaudit.Middleware(iamaudit.MiddlewareOptions{
+			Sink: auditSink, Actor: controllers.CurrentAdminSubject, ClientIP: ginClientIP(cfg),
+		}))
+	}
 	if cfg.CodeAdminCLIEnabled {
 		broker := &nativeauth.CLIBroker{
 			Enrollment:   cliEnrollment,
@@ -330,6 +367,9 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	setupAIGatewayIdentityMappings(engine, cfg, services.NewAIGatewayIdentityService(tenantRepo, roleService, aiClients, aiAssignments), userService)
 	if err := setupIAMFeatures(engine, cfg, iamDependencies{
 		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
+		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate, userRepo: userRepo,
+		directory: directoryService, background: context.Background(),
+		audit: auditSink, auditChain: auditChain, sessions: sessionService, refresh: refreshService,
 	}); err != nil {
 		_ = redisClient.Close()
 		return nil, err

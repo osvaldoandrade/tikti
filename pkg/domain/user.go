@@ -104,6 +104,9 @@ type SignInResp struct {
 	Email     string `json:"email"`
 	LocalId   string `json:"localId"`
 	ExpiresIn int    `json:"expiresIn"`
+	// Refresh tokens (docs/iam/05-refresh-tokens.md); omitted when disabled.
+	RefreshToken     string `json:"refreshToken,omitempty"`
+	RefreshExpiresIn int    `json:"refreshExpiresIn,omitempty"`
 }
 
 // LookupReq is a Firebase-compatible request body to resolve an idToken.
@@ -177,6 +180,10 @@ type RevokeResp struct {
 	Email        string `json:"email"`
 	TokenVersion int    `json:"tokenVersion"`
 	RevokedAt    string `json:"revokedAt"`
+	// Tenant-scoped revocation (docs/iam/04-sessions.md).
+	Scope         string `json:"scope,omitempty"`
+	TenantId      string `json:"tenantId,omitempty"`
+	TenantVersion int64  `json:"tenantVersion,omitempty"`
 }
 
 // SendOobReq requests an out-of-band code for password resets or email sign-in flows.
