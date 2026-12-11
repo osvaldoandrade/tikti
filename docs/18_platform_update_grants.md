@@ -56,9 +56,30 @@ the composition-root wiring and the delivery of notifications (see
   | `platformPrivilege` | the token's `tikti_platform_privilege`, verbatim, or empty |
   | `scopes` | the token's `scope`, split on spaces, verbatim |
   | `authentication` | the token's `sid` and `ver` (see [Recent authentication](#recent-authentication)) |
+  | `tenantVersion` | the token's `tver`, or absent (read as 0, as in docs/iam/04) |
 
   The session counts as rewritten, and the grant is refused, when
   `tenantRewritten` is true, either tenant is empty, or they differ.
+- **The grantor's tenant.** `principalTenantId` must be the grantor's current
+  home tenant (`companyId`), and `tenantVersion` its current `tver` for
+  `sessionTenantId`. A tenant-scoped revocation since the token was issued
+  requires a new sign-in (step-up).
+- **The grantee** (ADR-0031 §1), read from its current user record, for every
+  basis including bootstrap:
+  - it exists and is `ACTIVE`;
+  - it is a human principal: a user record whose subject is not a machine
+    subject (`system:serviceaccount:…`, `apikey:…`), whose `authSource` is
+    password or SAML, and which is not a workload account (it does not hold a
+    configured workload-account broker's registration role in the broker's
+    tenant);
+  - it has no persisted platform-admin authority: its role is
+    `COMPANY_ADMIN` or `COMPANY_EMPLOYEE`, never `ADMIN` or an unknown value;
+  - for a tenant's cluster, its `companyId` is the cluster owner's tenant ID.
+
+  A missing record is a refusal; a user-store or role-read failure, or a
+  service built without the workload-account check, is unavailable. These
+  refusals are checked before recent authentication, so step-up is never
+  offered for a grant that would be refused.
 - **Bootstrap** carries no session and only the reserved grantor
   `@installation-bootstrap`, which is outside the principal grammar.
 - **Tenant identity.** A WORKLOAD_ADMIN grant records the cluster owner
@@ -99,7 +120,7 @@ the JSON log line when `iam.audit.logSink` is on).
 
 | Action | Outcome | When |
 |---|---|---|
-| `platform_update_grant.intent` | `success` | after authorization, recent authentication and the grantor check pass, **before** the store write |
+| `platform_update_grant.intent` | `success` | after authorization, the grantor and grantee checks, recent authentication and the grantor's grant check pass, **before** the store write |
 | `platform_update_grant.create` | `success`, `denied` or `error` | after the write, and for every refusal |
 
 - **Fail closed.** If the intent cannot be appended (chain contention after
@@ -262,7 +283,9 @@ these grants, so they are not a reviewable entitlement in Phase 1:
 
 - Register the grant and lookup routes (the lookup behind the API's machine
   credential), and wire the service in the composition root with the
-  process-wide audit sink, the session registry and the user repository.
+  process-wide audit sink, the session registry, the user repository and
+  `NewPlatformUpdateWorkloadAccountReader` over the configured workload-account
+  brokers and the identity directory.
 - The API client: forward `tikti_platform_privilege`, `scope`, `sid` and `ver`
   verbatim; send the cluster's current `spec.owner` on every WORKLOAD_ADMIN
   lookup; send `authentication` on apply, rollback and license changes; map

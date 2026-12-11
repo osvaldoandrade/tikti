@@ -70,6 +70,31 @@ type pugAuth struct {
 	missingSession  bool
 	// missingUsers have no user record.
 	missingUsers map[string]bool
+	// users overrides the default record of a principal.
+	users map[string]*domain.User
+	// tenantVersions is the current tver per "user/tenant" (default 0).
+	tenantVersions   map[string]int64
+	tenantVersionErr error
+	// workloadAccounts were registered by a workload.
+	workloadAccounts   map[string]bool
+	workloadAccountErr error
+}
+
+// pugTenantMembers belong to pugTenant; every other principal to pugOperatorHome.
+var pugTenantMembers = map[string]bool{"attacher": true, "other-attacher": true, "tenant-ops": true, "late": true, "platform-user": true}
+
+func (a *pugAuth) TenantVersion(_ context.Context, userID, tenantID string) (int64, error) {
+	if a.tenantVersionErr != nil {
+		return 0, a.tenantVersionErr
+	}
+	return a.tenantVersions[userID+"/"+tenantID], nil
+}
+
+func (a *pugAuth) WorkloadAccount(_ context.Context, user *domain.User) (bool, error) {
+	if a.workloadAccountErr != nil {
+		return false, a.workloadAccountErr
+	}
+	return a.workloadAccounts[user.Id], nil
 }
 
 func (a *pugAuth) SessionAuthentication(_ context.Context, userID, sessionID string) (*SessionAuthentication, error) {
@@ -89,7 +114,16 @@ func (a *pugAuth) FindByID(_ context.Context, id string) (*domain.User, error) {
 	if a.missingUsers[id] {
 		return nil, domain.ErrNotFound
 	}
-	return &domain.User{Id: id, Status: a.status, TokenVersion: a.tokenVersion}, nil
+	if user, ok := a.users[id]; ok {
+		copied := *user
+		return &copied, nil
+	}
+	tenant := pugOperatorHome
+	if pugTenantMembers[id] {
+		tenant = pugTenant
+	}
+	return &domain.User{Id: id, Status: a.status, TokenVersion: a.tokenVersion, Role: domain.RoleCompanyEmployee,
+		AuthSource: domain.AuthSourcePassword, CompanyId: &tenant}, nil
 }
 
 func newPUGFixture(t *testing.T) pugFixture {
@@ -107,6 +141,7 @@ func newPUGFixture(t *testing.T) pugFixture {
 		func() string { next++; return "pug_" + string(rune('a'+next)) },
 		WithPlatformUpdateGrantAudit(sink),
 		WithPlatformUpdateFreshAuthentication(domain.PlatformUpdateFreshAuthenticationPolicy{MaxAge: 15 * time.Minute, RequireMFA: true}, auth, auth),
+		WithPlatformUpdateWorkloadAccounts(auth),
 	)
 	return pugFixture{service: service, client: client, server: server, audit: sink, auth: auth}
 }

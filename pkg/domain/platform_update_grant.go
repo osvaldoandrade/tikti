@@ -151,6 +151,52 @@ type PlatformUpdateGrantSession struct {
 	// Authentication is the token's sid and ver, for the recent
 	// authentication proof every non-bootstrap grant requires.
 	Authentication *PlatformUpdateAuthentication `json:"authentication,omitempty"`
+	// TenantVersion is the token's tver claim for SessionTenantID. As
+	// everywhere in Tikti (docs/iam/04), a missing tver reads as 0; it must
+	// equal the grantor's current tenant version for that tenant.
+	TenantVersion *int64 `json:"tenantVersion,omitempty"`
+}
+
+// PlatformUpdateGranteeEligible applies ADR-0031 §1 "The grantee" to the
+// grantee's current user record: an existing, active human principal with no
+// persisted platform-admin authority and, for a tenant's cluster, a member of
+// that tenant. Whether the account is one a workload registered is decided
+// by the caller, which can read tenant roles. Unknown values fail closed.
+func PlatformUpdateGranteeEligible(user *User, principal string, cluster *PlatformUpdateClusterOwner) bool {
+	if user == nil || !ValidPlatformUpdatePrincipal(principal) || user.Id != principal || user.Status != UserStatusActive {
+		return false
+	}
+	// Machine subjects are colon-namespaced (system:serviceaccount:…,
+	// apikey:…); user records carry generated IDs.
+	if strings.Contains(principal, ":") {
+		return false
+	}
+	switch user.AuthSource {
+	case "", AuthSourcePassword, AuthSourceSAML:
+	default:
+		return false
+	}
+	// RoleAdmin is the persisted role platform-admin authority is issued
+	// from; an empty or unknown role is ambiguous.
+	if user.Role != RoleCompanyAdmin && user.Role != RoleCompanyEmployee {
+		return false
+	}
+	if cluster != nil && cluster.Kind == PlatformUpdateClusterOwnerTenant {
+		return PlatformUpdateUserTenant(user) == cluster.TenantID
+	}
+	return true
+}
+
+// PlatformUpdateUserTenant is the user's home tenant (CompanyId), or empty.
+func PlatformUpdateUserTenant(user *User) string {
+	if user == nil || user.CompanyId == nil {
+		return ""
+	}
+	tenant := strings.TrimSpace(*user.CompanyId)
+	if tenant == RetiredDefaultTenantID {
+		return ""
+	}
+	return tenant
 }
 
 // platformAuthority fails closed: Tikti marks platform-admin authority with

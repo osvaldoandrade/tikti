@@ -12,6 +12,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/jit"
 	"github.com/osvaldoandrade/tikti/internal/repository"
+	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
@@ -290,5 +291,149 @@ func TestPlatformUpdateGrantsIgnoreJITElevatedPlatformAuthority(t *testing.T) {
 	stored, err := repository.NewPlatformUpdateGrantRepo(f.client).Get(ctx, domain.PlatformUpdateGrantKey{Principal: "elevated", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation})
 	if err != nil || stored != nil {
 		t.Fatalf("JIT elevation produced a grant record: %+v, %v", stored, err)
+	}
+}
+
+// ADR-0031 §1 "The grantee": an existing, active human principal with no
+// platform-admin authority, in the cluster's tenant for a tenant's cluster;
+// and the grantor's session is bound to its home tenant and current tver.
+func TestPlatformUpdateGrantChecksTheGranteeAndTheGrantor(t *testing.T) {
+	ctx := context.Background()
+	user := func(id string, mutate func(*domain.User)) *domain.User {
+		tenant := pugOperatorHome
+		u := &domain.User{Id: id, Status: domain.UserStatusActive, TokenVersion: 2, Role: domain.RoleCompanyEmployee, AuthSource: domain.AuthSourcePassword, CompanyId: &tenant}
+		mutate(u)
+		return u
+	}
+	master := func(principal string) domain.PlatformUpdateGrantRequest { return pugDelegated(principal) }
+	tenantCluster := func(principal string) domain.PlatformUpdateGrantRequest {
+		return domain.PlatformUpdateGrantRequest{Principal: principal, Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+			Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()}
+	}
+	otherTenant := "acme"
+	for _, test := range []struct {
+		name    string
+		req     func(string) domain.PlatformUpdateGrantRequest
+		grantee string
+		mutate  func(*pugFixture)
+		want    error
+	}{
+		{"missing grantee", master, "ghost", func(f *pugFixture) { f.auth.missingUsers = map[string]bool{"ghost": true} }, domain.ErrPlatformUpdateGrantDenied},
+		{"suspended grantee", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"target": user("target", func(u *domain.User) { u.Status = domain.UserStatusSuspended })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"inactive grantee", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"target": user("target", func(u *domain.User) { u.Status = domain.UserStatusInactive })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"Kubernetes workload subject", master, "system:serviceaccount:code-foundry:api", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"system:serviceaccount:code-foundry:api": user("system:serviceaccount:code-foundry:api", func(*domain.User) {})}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"API key subject", master, "apikey:k1", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"apikey:k1": user("apikey:k1", func(*domain.User) {})}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"record of another subject", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"target": user("someone-else", func(*domain.User) {})}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"unknown auth source", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"target": user("target", func(u *domain.User) { u.AuthSource = "oidc" })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"persisted platform-admin role", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"target": user("target", func(u *domain.User) { u.Role = domain.RoleAdmin })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"no role", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"target": user("target", func(u *domain.User) { u.Role = "" })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"workload account", master, "target", func(f *pugFixture) { f.auth.workloadAccounts = map[string]bool{"target": true} }, domain.ErrPlatformUpdateGrantDenied},
+		{"workload account check down", master, "target", func(f *pugFixture) { f.auth.workloadAccountErr = errors.New("down") }, domain.ErrPlatformUpdateGrantUnavailable},
+		{"no workload account check", master, "target", func(f *pugFixture) { f.service.workloadAccounts = nil }, domain.ErrPlatformUpdateGrantUnavailable},
+		{"grantee outside the cluster's tenant", tenantCluster, "target", func(*pugFixture) {}, domain.ErrPlatformUpdateGrantDenied},
+		{"grantee without a tenant", tenantCluster, "tenant-ops", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"tenant-ops": user("tenant-ops", func(u *domain.User) { u.CompanyId = nil })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"platform-admin grantee in the cluster's tenant", tenantCluster, "tenant-ops", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"tenant-ops": user("tenant-ops", func(u *domain.User) { u.Role = domain.RoleAdmin; u.CompanyId = ptrString(pugTenant) })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"grantor outside its session's principal tenant", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"operator": user("operator", func(u *domain.User) { u.CompanyId = &otherTenant })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"grantor without a tenant", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"operator": user("operator", func(u *domain.User) { u.CompanyId = nil })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"grantor deleted", master, "target", func(f *pugFixture) { f.auth.missingUsers = map[string]bool{"operator": true} }, domain.ErrPlatformUpdateGrantDenied},
+		{"tenant sessions revoked since the token", master, "target", func(f *pugFixture) {
+			f.auth.tenantVersions = map[string]int64{"operator/" + pugOperatorHome: 1}
+		}, domain.ErrPlatformUpdateStepUpRequired},
+		{"tenant version unavailable", master, "target", func(f *pugFixture) { f.auth.tenantVersionErr = errors.New("down") }, domain.ErrPlatformUpdateGrantUnavailable},
+		{"registry without tenant versions", master, "target", func(f *pugFixture) {
+			f.service.sessions = struct{ SessionAuthenticationReader }{f.auth}
+		}, domain.ErrPlatformUpdateGrantUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPUGFixture(t)
+			f.mustGrant(t, pugBootstrap())
+			f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+				Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
+			f.audit.events = nil
+			test.mutate(&f)
+			req := test.req(test.grantee)
+			if _, _, err := f.service.Grant(ctx, req); !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if stored, err := f.service.repo.Get(ctx, domain.PlatformUpdateGrantKey{Principal: req.Principal, Role: req.Role, Scope: req.Scope}); err != nil || stored != nil {
+				t.Fatalf("refused grant was written: %+v, %v", stored, err)
+			}
+			if len(f.audit.events) != 1 || f.audit.events[0].Action != PlatformUpdateGrantAuditCreate || f.audit.events[0].Outcome == audit.OutcomeSuccess {
+				t.Fatalf("trail = %+v", f.audit.events)
+			}
+		})
+	}
+
+	// The same rules admit an eligible grantee, and a current tver.
+	f := newPUGFixture(t)
+	f.mustGrant(t, pugBootstrap())
+	f.auth.tenantVersions = map[string]int64{"operator/" + pugOperatorHome: 3}
+	req := pugDelegated("target")
+	version := int64(3)
+	req.Session.TenantVersion = &version
+	f.mustGrant(t, req)
+
+	// Bootstrap grantees follow the same rules.
+	f = newPUGFixture(t)
+	f.auth.users = map[string]*domain.User{"operator": user("operator", func(u *domain.User) { u.Role = domain.RoleAdmin })}
+	if _, _, err := f.service.Grant(ctx, pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("platform-admin bootstrap grantee error = %v", err)
+	}
+}
+
+func ptrString(value string) *string { return &value }
+
+type pugTenantRoles struct {
+	roles map[string][]string
+	err   error
+}
+
+func (r pugTenantRoles) GetEffectiveTenantRoles(_ context.Context, userID, tenantID string) ([]string, []domain.AccessProvenance, error) {
+	return r.roles[tenantID+"/"+userID], nil, r.err
+}
+
+func TestPlatformUpdateWorkloadAccountReader(t *testing.T) {
+	ctx := context.Background()
+	brokers := []config.WorkloadAccountBFFClientConfig{{TenantID: "bereia", Role: "BEREIA_ACCOUNT"}}
+	account := &domain.User{Id: "u-1"}
+	if got, err := NewPlatformUpdateWorkloadAccountReader(nil, nil).WorkloadAccount(ctx, account); got || err != nil {
+		t.Fatalf("no brokers = %v, %v", got, err)
+	}
+	if _, err := NewPlatformUpdateWorkloadAccountReader(brokers, nil).WorkloadAccount(ctx, account); err == nil {
+		t.Fatal("brokers without a role reader must fail closed")
+	}
+	roles := pugTenantRoles{roles: map[string][]string{"bereia/u-1": {"VIEWER", "BEREIA_ACCOUNT"}, "bereia/u-2": {"VIEWER"}}}
+	if got, err := NewPlatformUpdateWorkloadAccountReader(brokers, roles).WorkloadAccount(ctx, account); !got || err != nil {
+		t.Fatalf("broker role holder = %v, %v", got, err)
+	}
+	if got, err := NewPlatformUpdateWorkloadAccountReader(brokers, roles).WorkloadAccount(ctx, &domain.User{Id: "u-2"}); got || err != nil {
+		t.Fatalf("human = %v, %v", got, err)
+	}
+	if _, err := NewPlatformUpdateWorkloadAccountReader(brokers, pugTenantRoles{err: errors.New("down")}).WorkloadAccount(ctx, account); err == nil {
+		t.Fatal("role reader failure must fail closed")
 	}
 }

@@ -210,8 +210,11 @@ components:
         grantor's session as the API verified it. Tikti refuses the grant
         when the tenant was rewritten, when either tenant is empty or they
         differ, when platformPrivilege is non-empty, when scopes contains
-        code-admin:tenants:admin, or when authentication does not prove
-        recent authentication. Bootstrap grants carry no session.
+        code-admin:tenants:admin, when principalTenantId is not the
+        grantor's current home tenant, when tenantVersion is not the
+        grantor's current tver for sessionTenantId, or when authentication
+        does not prove recent authentication. Bootstrap grants carry no
+        session.
       type: object
       additionalProperties: false
       required: [principalTenantId, sessionTenantId, tenantRewritten, authentication]
@@ -235,6 +238,14 @@ components:
             type: string
         authentication:
           $ref: '#/components/schemas/Authentication'
+        tenantVersion:
+          description: >-
+            The token's tver claim for sessionTenantId, verbatim; absent when
+            the token has none, which reads as 0 (docs/iam/04). It must equal
+            the grantor's current tenant version for that tenant; otherwise
+            the principal signs in again.
+          type: integer
+          minimum: 0
     GrantNotification:
       description: >-
         Event tikti.platform-update-grant.created.v1 for a WORKLOAD_ADMIN

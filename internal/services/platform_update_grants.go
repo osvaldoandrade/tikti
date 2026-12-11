@@ -10,6 +10,7 @@ import (
 
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/repository"
+	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
@@ -62,8 +63,67 @@ type PlatformUpdatePrincipalReader interface {
 	FindByID(ctx context.Context, id string) (*domain.User, error)
 }
 
+// PlatformUpdateTenantVersionReader reads the tenant session version (tver)
+// of docs/iam/04. The session registry implements it.
+type PlatformUpdateTenantVersionReader interface {
+	TenantVersion(ctx context.Context, userID, tenantID string) (int64, error)
+}
+
+// PlatformUpdateWorkloadAccountReader tells an account that a workload
+// registered (the workload account BFF) from a human principal.
+type PlatformUpdateWorkloadAccountReader interface {
+	WorkloadAccount(ctx context.Context, user *domain.User) (bool, error)
+}
+
+// PlatformUpdateTenantRoleReader reads a user's effective roles in a tenant.
+// The identity directory repository implements it.
+type PlatformUpdateTenantRoleReader interface {
+	GetEffectiveTenantRoles(ctx context.Context, userID, tenantID string) ([]string, []domain.AccessProvenance, error)
+}
+
+// NewPlatformUpdateWorkloadAccountReader classifies by the configured workload
+// account brokers: a user that holds a broker's registration role in the
+// broker's tenant is that workload's account. Without brokers no workload
+// account exists; with brokers and no role reader, every check fails closed.
+func NewPlatformUpdateWorkloadAccountReader(brokers []config.WorkloadAccountBFFClientConfig, roles PlatformUpdateTenantRoleReader) PlatformUpdateWorkloadAccountReader {
+	return &platformUpdateWorkloadAccounts{brokers: slices.Clone(brokers), roles: roles}
+}
+
+type platformUpdateWorkloadAccounts struct {
+	brokers []config.WorkloadAccountBFFClientConfig
+	roles   PlatformUpdateTenantRoleReader
+}
+
+func (w *platformUpdateWorkloadAccounts) WorkloadAccount(ctx context.Context, user *domain.User) (bool, error) {
+	if user == nil {
+		return false, domain.ErrInvalidArgument
+	}
+	if len(w.brokers) == 0 {
+		return false, nil
+	}
+	if w.roles == nil {
+		return false, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	for _, broker := range w.brokers {
+		roles, _, err := w.roles.GetEffectiveTenantRoles(ctx, user.Id, broker.TenantID)
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(roles, broker.Role) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // PlatformUpdateGrantOption configures the service.
 type PlatformUpdateGrantOption func(*platformUpdateGrantService)
+
+// WithPlatformUpdateWorkloadAccounts sets the workload-account check of the
+// grantee. Without it, every grant is refused.
+func WithPlatformUpdateWorkloadAccounts(reader PlatformUpdateWorkloadAccountReader) PlatformUpdateGrantOption {
+	return func(s *platformUpdateGrantService) { s.workloadAccounts = reader }
+}
 
 // WithPlatformUpdateGrantAudit sets the audit sink, normally the process-wide
 // hash-chained trail (docs/iam/03). Without one, every grant write is refused.
@@ -85,8 +145,10 @@ type platformUpdateGrantService struct {
 	fresh    domain.PlatformUpdateFreshAuthenticationPolicy
 	sessions SessionAuthenticationReader
 	users    PlatformUpdatePrincipalReader
-	now      func() time.Time
-	newID    func() string
+	// workloadAccounts refuses grantees that a workload registered.
+	workloadAccounts PlatformUpdateWorkloadAccountReader
+	now              func() time.Time
+	newID            func() string
 }
 
 // NewPlatformUpdateGrantService binds the service to installation policy.
@@ -113,9 +175,25 @@ func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.Platf
 		s.recordRefusal(ctx, req, false, err)
 		return nil, nil, err
 	}
+	// Refusals come before the recent-authentication proof, so step-up is
+	// never offered for a grant that would be refused anyway.
 	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
 		// AuthorizePlatformUpdateGrant guarantees a session here.
+		if err := s.checkGrantor(ctx, req); err != nil {
+			s.recordRefusal(ctx, req, true, err)
+			return nil, nil, err
+		}
+	}
+	if err := s.checkGrantee(ctx, req); err != nil {
+		s.recordRefusal(ctx, req, true, err)
+		return nil, nil, err
+	}
+	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
 		if _, err := s.freshAuthentication(ctx, req.Grantor, req.Session.Authentication); err != nil {
+			s.recordRefusal(ctx, req, true, err)
+			return nil, nil, err
+		}
+		if err := s.checkTenantVersion(ctx, req); err != nil {
 			s.recordRefusal(ctx, req, true, err)
 			return nil, nil, err
 		}
@@ -181,6 +259,81 @@ func (s *platformUpdateGrantService) Grant(ctx context.Context, req domain.Platf
 		return grant, nil, domain.ErrPlatformUpdateGrantInvariant
 	}
 	return grant, &notification, nil
+}
+
+// loadPrincipal reads a principal's current user record: a missing record is
+// a refusal, a store failure is unavailable.
+func (s *platformUpdateGrantService) loadPrincipal(ctx context.Context, principal string) (*domain.User, error) {
+	if s.users == nil {
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	user, err := s.users.FindByID(ctx, principal)
+	switch {
+	case errors.Is(err, domain.ErrNotFound), err == nil && (user == nil || user.Id != principal):
+		return nil, domain.ErrPlatformUpdateGrantDenied
+	case err != nil:
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	return user, nil
+}
+
+// checkGrantor binds the grantor's session to its home tenant: the token's
+// principal_tid must be the grantor's current CompanyId.
+func (s *platformUpdateGrantService) checkGrantor(ctx context.Context, req domain.PlatformUpdateGrantRequest) error {
+	user, err := s.loadPrincipal(ctx, req.Grantor)
+	if err != nil {
+		return err
+	}
+	if tenant := domain.PlatformUpdateUserTenant(user); tenant == "" || tenant != req.Session.PrincipalTenantID {
+		return domain.ErrPlatformUpdateGrantDenied
+	}
+	return nil
+}
+
+// checkGrantee applies ADR-0031 §1 "The grantee" to the current user record,
+// and refuses an account a workload registered.
+func (s *platformUpdateGrantService) checkGrantee(ctx context.Context, req domain.PlatformUpdateGrantRequest) error {
+	user, err := s.loadPrincipal(ctx, req.Principal)
+	if err != nil {
+		return err
+	}
+	if !domain.PlatformUpdateGranteeEligible(user, req.Principal, req.Cluster) {
+		return domain.ErrPlatformUpdateGrantDenied
+	}
+	if s.workloadAccounts == nil {
+		return domain.ErrPlatformUpdateGrantUnavailable
+	}
+	workload, err := s.workloadAccounts.WorkloadAccount(ctx, user)
+	switch {
+	case err != nil:
+		return domain.ErrPlatformUpdateGrantUnavailable
+	case workload:
+		return domain.ErrPlatformUpdateGrantDenied
+	}
+	return nil
+}
+
+// checkTenantVersion compares the session's tver with the grantor's current
+// tenant version for the session tenant, as the token validation does
+// (docs/iam/04): a tenant-scoped revocation since the token was issued
+// requires a new sign-in.
+func (s *platformUpdateGrantService) checkTenantVersion(ctx context.Context, req domain.PlatformUpdateGrantRequest) error {
+	reader, ok := s.sessions.(PlatformUpdateTenantVersionReader)
+	if !ok {
+		return domain.ErrPlatformUpdateGrantUnavailable
+	}
+	current, err := reader.TenantVersion(ctx, req.Grantor, req.Session.SessionTenantID)
+	if err != nil {
+		return domain.ErrPlatformUpdateGrantUnavailable
+	}
+	var presented int64
+	if req.Session.TenantVersion != nil {
+		presented = *req.Session.TenantVersion
+	}
+	if presented != current {
+		return domain.ErrPlatformUpdateStepUpRequired
+	}
+	return nil
 }
 
 // freshAuthentication proves recent authentication of principal from the
