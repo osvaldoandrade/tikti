@@ -22,3 +22,4 @@ follows the same layering:
 | 07 | [SCIM 2.0 provisioning and deprovisioning](07-scim.md) | `iam.scim.enabled` |
 | 08 | [OIDC federation, discovery and introspection](08-oidc.md) | `iam.oidc.enabled`, `iam.introspection.enabled` |
 | 09 | [Just-in-time privileged access and access reviews](09-access-reviews-jit.md) | `iam.jit.enabled`, `iam.accessReviews.enabled` |
+| 10 | [Account recovery: password reset and e-mail verification](10-account-recovery.md) | `iam.accountRecovery.enabled`, `iam.notifications.codeq.enabled` |

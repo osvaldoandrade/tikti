@@ -113,10 +113,18 @@ curl -sS -X POST "https://api.storifly.ai/v1/accounts/token/exchange" \
 
 The integration treats token exchange as an authorization boundary. Failure modes are: invalid idToken returns 401; missing tenant membership returns 403; scope requested outside role permissions returns 403; unknown `aud` returns 400; disallowed event types returns 403. These errors are deterministic and are logged with `tenantId` and `sub`.
 
-## OOB email delivery (out of scope)
+## OOB email delivery
 
-OOB email delivery is orchestrated outside of codeQ. Tikti currently generates
-and persists the code but has no email or queue dispatcher. A trusted server-side
+With `iam.notifications.codeq.enabled` and `iam.accountRecovery.enabled`
+(docs/iam/10-account-recovery.md), Tikti publishes identity notification
+events (password reset, password changed, e-mail verification) as codeQ tasks:
+`POST /v1/codeq/tasks` with a producer token Tikti mints for itself (`aud`
+`codeq-producer`, `tid` = the configured queue tenant, no `codeq:publish` or
+binding claim) and `idempotencyKey` = the event id. A notification worker
+claims the configured command and sends the e-mail. The one-time code appears
+only in the fragment of the event `actionUrl`.
+
+Without those flags the previous contract applies: a trusted server-side
 workflow calls `POST /v1/tenants/{tenantId}/oob/send`, supplies the API key in
 `X-API-Key` and a strict RS256 Bearer carrying `code-admin:identity:write` with
 signed `tid` equal to the route tenant (or provenance-bound platform-admin

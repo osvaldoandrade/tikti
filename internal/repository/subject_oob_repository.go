@@ -37,8 +37,16 @@ if not email or not subject or not version or not expiry or expiry < tonumber(AR
 return {subject, email, version}
 `
 
+// OOBRequestVerifyEmail binds a code to e-mail verification
+// (docs/iam/10-account-recovery.md).
+const OOBRequestVerifyEmail = "VERIFY_EMAIL"
+
+func validOOBRequest(request string) bool {
+	return request == "EMAIL_SIGNIN" || request == "PASSWORD_RESET" || request == OOBRequestVerifyEmail
+}
+
 func (r *redisRepo) SaveSubjectOobCode(ctx context.Context, code string, subject OOBSubject, request string) error {
-	if strings.TrimSpace(code) == "" || !validOOBSubject(subject) || request != "EMAIL_SIGNIN" && request != "PASSWORD_RESET" {
+	if strings.TrimSpace(code) == "" || !validOOBSubject(subject) || !validOOBRequest(request) {
 		return domain.ErrInvalidArgument
 	}
 	key := oobKey(code)
@@ -51,7 +59,7 @@ func (r *redisRepo) SaveSubjectOobCode(ctx context.Context, code string, subject
 }
 
 func (r *redisRepo) ConsumeSubjectOobCode(ctx context.Context, code, request string) (OOBSubject, error) {
-	if strings.TrimSpace(code) == "" || request != "EMAIL_SIGNIN" && request != "PASSWORD_RESET" {
+	if strings.TrimSpace(code) == "" || !validOOBRequest(request) {
 		return OOBSubject{}, domain.ErrInvalidOob
 	}
 	values, err := r.client.Eval(ctx, consumeSubjectOobScript, []string{oobKey(code)}, request, time.Now().Unix()).StringSlice()
