@@ -27,6 +27,10 @@ func (e *PolicyError) Error() string {
 	return fmt.Sprintf("%s: password rejected by policy (%s)", domain.ErrInvalidArgument, e.Reason)
 }
 
+// PolicyReason exposes the stable rejection reason to delivery adapters,
+// which render it as the `reason` field of the 400 body.
+func (e *PolicyError) PolicyReason() string { return e.Reason }
+
 // Unwrap lets errors.Is(err, domain.ErrInvalidArgument) succeed.
 func (e *PolicyError) Unwrap() error { return domain.ErrInvalidArgument }
 

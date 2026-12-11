@@ -596,7 +596,7 @@ func writeIdentityDirectoryError(c *gin.Context, err error) {
 	identityDirectoryResponseHeaders(c)
 	switch {
 	case errors.Is(err, domain.ErrInvalidArgument):
-		c.JSON(http.StatusBadRequest, gin.H{"error": domain.ErrInvalidArgument.Error()})
+		c.JSON(http.StatusBadRequest, invalidArgumentBody(err))
 	case errors.Is(err, domain.ErrInvalidTenant):
 		c.JSON(http.StatusForbidden, gin.H{"error": "tenant identity authority does not permit this assignment"})
 	case errors.Is(err, domain.ErrDirectoryDeletionDenied):

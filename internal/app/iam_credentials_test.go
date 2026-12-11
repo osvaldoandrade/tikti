@@ -1,15 +1,21 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	miniredis "github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/osvaldoandrade/tikti/internal/controllers"
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/services"
@@ -67,5 +73,24 @@ func TestCredentialHardeningOnRealUserService(t *testing.T) {
 	}
 	if history, _ := client.LLen(t.Context(), "iam:cred:v1:history:u-alice").Result(); history != 1 {
 		t.Fatalf("previous verifier not recorded: %d", history)
+	}
+
+	// Delivery: the 400 body carries the stable policy reason.
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/v1/accounts/update", controllers.NewUpdateController(userService, cfg).Handle)
+	fresh, err := signIn("a fresh long pass phrase")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(domain.UpdateReq{IdToken: fresh.IdToken, Password: "Welcome2026!"})
+	req := httptest.NewRequest(http.MethodPost, "/v1/accounts/update", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var answer map[string]string
+	_ = json.Unmarshal(rec.Body.Bytes(), &answer)
+	if rec.Code != http.StatusBadRequest || answer["reason"] != "blocklisted" || answer["error"] != domain.ErrInvalidArgument.Error() {
+		t.Fatalf("policy rejection must carry its reason: %d %s", rec.Code, rec.Body)
 	}
 }
