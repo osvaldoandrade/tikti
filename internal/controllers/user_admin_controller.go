@@ -78,15 +78,21 @@ func (u *userAdminController) Revoke(c *gin.Context) {
 	}
 	tenantID := strings.TrimSpace(req.TenantId)
 	scope := strings.ToLower(strings.TrimSpace(req.Scope))
-	if tenantID != "" || scope != "" && scope != "global" {
+	// Tenant-scoped revocation exists only with the session registry
+	// (docs/iam/04-sessions.md); otherwise it would silently be global.
+	tenantScoped := scope == "tenant" && canonicalTenantIDPath(tenantID) && u.cfg != nil && u.cfg.IAM.Sessions.Enabled
+	if !tenantScoped && (tenantID != "" || scope != "" && scope != "global") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": globalRevocationOnlyMessage})
 		return
 	}
 	if scope == "" {
 		scope = "global"
 	}
+	if !tenantScoped {
+		tenantID = ""
+	}
 	ch := runCommandAsync(func(ctx context.Context) (interface{}, error) {
-		return u.svc.RevokeTokens(ctx, req.Email, "", scope)
+		return u.svc.RevokeTokens(ctx, req.Email, tenantID, scope)
 	})
 	result := <-ch
 	if err, ok := result.(error); ok {

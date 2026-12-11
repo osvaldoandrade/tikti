@@ -91,7 +91,7 @@ func (ctrl *oobResetController) Handle(c *gin.Context) {
 	if err, ok := result.(error); ok {
 		switch {
 		case errors.Is(err, domain.ErrInvalidArgument):
-			c.JSON(http.StatusBadRequest, gin.H{"error": domain.ErrInvalidArgument.Error()})
+			c.JSON(http.StatusBadRequest, invalidArgumentBody(err))
 		case errors.Is(err, domain.ErrNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": domain.ErrNotFound.Error()})
 		case errors.Is(err, domain.ErrInvalidOob), errors.Is(err, domain.ErrInvalidCreds):
