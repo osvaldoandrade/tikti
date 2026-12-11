@@ -23,3 +23,4 @@ follows the same layering:
 | 08 | [OIDC federation, discovery and introspection](08-oidc.md) | `iam.oidc.enabled`, `iam.introspection.enabled` |
 | 09 | [Just-in-time privileged access and access reviews](09-access-reviews-jit.md) | `iam.jit.enabled`, `iam.accessReviews.enabled` |
 | 10 | [Account recovery: password reset and e-mail verification](10-account-recovery.md) | `iam.accountRecovery.enabled`, `iam.notifications.codeq.enabled` |
+| 11 | [Social login: providers, presets, signup policy, account linking](11-social-login.md) | `iam.oidc.enabled` |
