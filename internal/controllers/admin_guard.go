@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/internal/utils"
 	"github.com/osvaldoandrade/tikti/pkg/config"
@@ -150,6 +151,13 @@ func privilegedBearerClaims(c *gin.Context, cfg *config.Config) (jwt.MapClaims, 
 }
 
 func strictAdminClaims(token string, cfg *config.Config) (jwt.MapClaims, error) {
+	ring, err := keyring.ForConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if ring != nil {
+		return ring.VerifyRS256(token, cfg.IssuerBaseURL, cfg.DefaultAudience)
+	}
 	key, err := utils.ParseRSAPrivateKey(cfg.JwksPrivateKey)
 	if err != nil {
 		return nil, err

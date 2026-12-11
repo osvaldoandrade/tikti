@@ -11,16 +11,32 @@ import (
 
 // ValidateRS256 validates an RS256 JWT using a provided RSA public key.
 func ValidateRS256(tokenString string, pub *rsa.PublicKey, issuer string, audience string) (jwt.MapClaims, error) {
-	tokenString = strings.TrimSpace(tokenString)
-	if tokenString == "" {
-		return nil, errors.New("invalid token")
-	}
 	if pub == nil {
 		return nil, errors.New("missing public key")
+	}
+	return ValidateRS256WithKeySelector(tokenString, func(string) (*rsa.PublicKey, bool) { return pub, true }, issuer, audience)
+}
+
+// RSAKeySelector resolves the verification key for a token header kid. An
+// empty kid denotes a legacy token without the header.
+type RSAKeySelector func(kid string) (*rsa.PublicKey, bool)
+
+// ValidateRS256WithKeySelector validates an RS256 JWT whose key is selected
+// by the header kid, applying the same expiry, issuer and audience rules as
+// ValidateRS256.
+func ValidateRS256WithKeySelector(tokenString string, selectKey RSAKeySelector, issuer string, audience string) (jwt.MapClaims, error) {
+	tokenString = strings.TrimSpace(tokenString)
+	if tokenString == "" || selectKey == nil {
+		return nil, errors.New("invalid token")
 	}
 	parsed, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
 		if t.Method.Alg() != jwt.SigningMethodRS256.Alg() {
 			return nil, errors.New("invalid alg")
+		}
+		kid, _ := t.Header["kid"].(string)
+		pub, ok := selectKey(kid)
+		if !ok || pub == nil {
+			return nil, errors.New("unknown key")
 		}
 		return pub, nil
 	})

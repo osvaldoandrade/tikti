@@ -15,6 +15,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/httpidentity"
 	"github.com/osvaldoandrade/tikti/internal/iam/apikey"
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
+	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/services"
@@ -84,7 +85,7 @@ func setupAPIKeys(engine *gin.Engine, cfg *config.Config, deps iamDependencies) 
 	}
 	handler := apikey.NewHandler(svc, controllers.CurrentAdminSubject, deps.clientIP)
 	admin := engine.Group("/v1/admin/tenants/:tenantId/api-keys",
-		utils.RequiredApiKeyHeader(cfg.ApiKey),
+		installationAPIKey(cfg),
 		controllers.RequireCurrentAdminToken(deps.users, cfg),
 	)
 	read := controllers.RequireTenantIdentityAuthority(cfg, false)
@@ -153,4 +154,18 @@ func reservedPartnerScope(scope string) bool {
 		}
 	}
 	return false
+}
+
+// installationAPIKey guards routes with the installation API key. With key
+// rotation enabled every live previous key is accepted until its notAfter.
+func installationAPIKey(cfg *config.Config) gin.HandlerFunc {
+	ring, err := keyring.ForConfig(cfg)
+	if err != nil {
+		// NewApplication validates the keyring first; fail closed regardless.
+		return utils.RequiredAPIKeyHeaderSet(func() []string { return nil })
+	}
+	if ring == nil {
+		return utils.RequiredApiKeyHeader(cfg.ApiKey)
+	}
+	return utils.RequiredAPIKeyHeaderSet(ring.AcceptedAPIKeys)
 }

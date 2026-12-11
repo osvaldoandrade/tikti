@@ -80,6 +80,7 @@ func main() {
 	root.AddCommand(roleCmd(&profileName, &outputJSON))
 	root.AddCommand(clientCmd(&profileName, &outputJSON))
 	root.AddCommand(partnerKeyCmd(&profileName, &outputJSON))
+	root.AddCommand(keysCmd())
 	root.AddCommand(revokeCmd(&profileName, &outputJSON))
 	root.AddCommand(jwksCmd(&profileName, &outputJSON))
 	root.AddCommand(samlCmd(&profileName, &outputJSON))

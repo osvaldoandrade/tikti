@@ -18,6 +18,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/aigateway"
 	"github.com/osvaldoandrade/tikti/internal/codeqbinding"
 	"github.com/osvaldoandrade/tikti/internal/httpidentity"
+	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
 	"github.com/osvaldoandrade/tikti/internal/providers"
@@ -102,6 +103,10 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		return nil, err
 	}
 	if err := cfg.ValidateIAM(); err != nil {
+		return nil, err
+	}
+	tokenKeyring, err := keyring.ForConfig(cfg)
+	if err != nil {
 		return nil, err
 	}
 	if cfg.TenantScopedTokenClaimsV1 || cfg.TenantTargetDiscoveryV2 {
@@ -199,7 +204,9 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithCodeAdminCLI(cfg.CodeAdminCLIEnabled, cliRolloutPercent),
 		services.WithCLITenantEnrollment(cliEnrollment),
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
+		keyringOption(tokenKeyring),
 	)
+
 	workloadVerifier, err := newWorkloadTokenVerifier(cfg.WorkloadIdentity)
 	if err != nil {
 		return nil, err
@@ -302,7 +309,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 			IntegrityKey: []byte(cfg.JwtSecret),
 			Audit:        nativeauth.RedisAuditor{Client: redisClient},
 		}
-		setupCLILogin(engine, cfg.ApiKey, broker, directoryRepo)
+		setupCLILogin(engine, installationAPIKey(cfg), broker, directoryRepo)
 	}
 	setupTenantRuntimeMappings(engine, cfg, retainedTenants)
 	setupCodeQTopicAuthority(engine, workloadService)
@@ -551,6 +558,14 @@ func validateWorkloadIdentityRuntimeConfig(cfg *config.Config) error {
 		return fmt.Errorf("workload identity signing key must be at least 2048 bits")
 	}
 	return nil
+}
+
+// keyringOption avoids storing a typed-nil keyring in the service interface.
+func keyringOption(ring *keyring.Keyring) services.UserServiceOption {
+	if ring == nil {
+		return services.WithKeyring(nil)
+	}
+	return services.WithKeyring(ring)
 }
 
 func isUnresolvedPlaceholder(value string) bool {

@@ -1,13 +1,61 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // IAMConfig groups the IAM roadmap features (docs/iam). Every feature is
 // default-off and validated independently so enabling one never changes the
 // behavior of another.
 type IAMConfig struct {
-	APIKeys APIKeysConfig `yaml:"apiKeys"`
+	APIKeys     APIKeysConfig     `yaml:"apiKeys"`
+	KeyRotation KeyRotationConfig `yaml:"keyRotation"`
 }
+
+// KeyRotationConfig declares overlapping keys (docs/iam/01-signing-key-rotation.md).
+// The active keys remain jwksPrivateKey/jwksKeyId, jwtSecret and apiKey.
+type KeyRotationConfig struct {
+	Enabled                    bool                    `yaml:"enabled"`
+	JWTSecretKeyID             string                  `yaml:"jwtSecretKeyId"`
+	AdditionalVerificationKeys []VerificationKeyConfig `yaml:"additionalVerificationKeys"`
+	PreviousJWTSecrets         []PreviousSecretConfig  `yaml:"previousJwtSecrets"`
+	PreviousAPIKeys            []PreviousSecretConfig  `yaml:"previousApiKeys"`
+}
+
+// VerificationKeyConfig is an RS256 key that is published and accepted but
+// never used to sign. Exactly one PEM source must be set.
+type VerificationKeyConfig struct {
+	KID            string    `yaml:"kid"`
+	PublicKeyPEM   string    `yaml:"publicKeyPem"`
+	PrivateKeyPEM  string    `yaml:"privateKeyPem"`
+	PrivateKeyFile string    `yaml:"privateKeyFile"`
+	PublicKeyFile  string    `yaml:"publicKeyFile"`
+	NotAfter       time.Time `yaml:"notAfter"`
+}
+
+// PreviousSecretConfig is an HS256 secret or installation API key that is
+// still accepted until NotAfter. Exactly one of Value/ValueFile (Secret/
+// SecretFile for HS256) must be set.
+type PreviousSecretConfig struct {
+	KID        string    `yaml:"kid"`
+	Secret     string    `yaml:"secret"`
+	SecretFile string    `yaml:"secretFile"`
+	Value      string    `yaml:"value"`
+	ValueFile  string    `yaml:"valueFile"`
+	NotAfter   time.Time `yaml:"notAfter"`
+}
+
+// Material returns the configured inline value or file name.
+func (p PreviousSecretConfig) Material() (inline, file string) {
+	if p.Secret != "" || p.SecretFile != "" {
+		return p.Secret, p.SecretFile
+	}
+	return p.Value, p.ValueFile
+}
+
+// maxRotationEntries bounds every overlap list.
+const maxRotationEntries = 4
 
 // APIKeysConfig controls partner API keys (docs/iam/00-partner-api-keys.md).
 type APIKeysConfig struct {
@@ -38,6 +86,9 @@ func (c *APIKeysConfig) applyDefaults() {
 
 // ValidateIAM applies IAM defaults and rejects out-of-bounds settings.
 func (c *Config) ValidateIAM() error {
+	if err := c.validateKeyRotation(); err != nil {
+		return err
+	}
 	keys := &c.IAM.APIKeys
 	keys.applyDefaults()
 	if !keys.Enabled {
@@ -54,6 +105,61 @@ func (c *Config) ValidateIAM() error {
 		return fmt.Errorf("iam.apiKeys.rateLimit is outside the reviewed bounds")
 	case c.JwksPrivateKey == "" || c.IssuerBaseURL == "":
 		return fmt.Errorf("iam.apiKeys requires the RS256 signing key and issuer")
+	}
+	return nil
+}
+
+func (c *Config) validateKeyRotation() error {
+	rotation := c.IAM.KeyRotation
+	if !rotation.Enabled {
+		return nil
+	}
+	if len(rotation.AdditionalVerificationKeys) > maxRotationEntries || len(rotation.PreviousJWTSecrets) > maxRotationEntries || len(rotation.PreviousAPIKeys) > maxRotationEntries {
+		return fmt.Errorf("iam.keyRotation accepts at most %d entries per list", maxRotationEntries)
+	}
+	now := time.Now()
+	kids := map[string]struct{}{c.JwksKeyID: {}}
+	for _, key := range rotation.AdditionalVerificationKeys {
+		if key.KID == "" {
+			return fmt.Errorf("iam.keyRotation.additionalVerificationKeys entries require a kid")
+		}
+		if _, duplicate := kids[key.KID]; duplicate {
+			return fmt.Errorf("iam.keyRotation kid %q is duplicated", key.KID)
+		}
+		kids[key.KID] = struct{}{}
+		sources := 0
+		for _, source := range []string{key.PublicKeyPEM, key.PrivateKeyPEM, key.PrivateKeyFile, key.PublicKeyFile} {
+			if source != "" {
+				sources++
+			}
+		}
+		if sources != 1 {
+			return fmt.Errorf("iam.keyRotation key %q requires exactly one PEM source", key.KID)
+		}
+		if !key.NotAfter.IsZero() && !key.NotAfter.After(now) {
+			return fmt.Errorf("iam.keyRotation key %q notAfter is in the past", key.KID)
+		}
+	}
+	hsKids := map[string]struct{}{}
+	if rotation.JWTSecretKeyID != "" {
+		hsKids[rotation.JWTSecretKeyID] = struct{}{}
+	}
+	for name, list := range map[string][]PreviousSecretConfig{"previousJwtSecrets": rotation.PreviousJWTSecrets, "previousApiKeys": rotation.PreviousAPIKeys} {
+		for _, entry := range list {
+			inline, file := entry.Material()
+			if (inline == "") == (file == "") {
+				return fmt.Errorf("iam.keyRotation.%s entries require exactly one value source", name)
+			}
+			if entry.NotAfter.IsZero() || !entry.NotAfter.After(now) {
+				return fmt.Errorf("iam.keyRotation.%s entries require a future notAfter", name)
+			}
+			if name == "previousJwtSecrets" && entry.KID != "" {
+				if _, duplicate := hsKids[entry.KID]; duplicate {
+					return fmt.Errorf("iam.keyRotation HS256 kid %q is duplicated", entry.KID)
+				}
+				hsKids[entry.KID] = struct{}{}
+			}
+		}
 	}
 	return nil
 }

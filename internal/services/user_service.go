@@ -44,7 +44,22 @@ type UserService interface {
 }
 
 // userService is the concrete UserService backed by the repository and JWT utilities.
+// TokenKeyring is the rotation-aware verification port (docs/iam/01). When
+// it is nil the service keeps the legacy single-key behavior.
+type TokenKeyring interface {
+	VerifyRS256(token, issuer, audience string) (jwt.MapClaims, error)
+	ParseHS256(token string) (jwt.MapClaims, error)
+	JWKS() *utils.JWKS
+	ActiveHMACKID() string
+}
+
+// WithKeyring enables kid-selected verification and multi-key JWKS.
+func WithKeyring(keyring TokenKeyring) UserServiceOption {
+	return func(s *userService) { s.keyring = keyring }
+}
+
 type userService struct {
+	keyring                           TokenKeyring
 	cliTenantEnrollment               nativeauth.CLITenantEnrollment
 	codeAdminCLIRolloutPercent        int
 	codeAdminCLIEnabled               bool
@@ -586,7 +601,7 @@ func (s *userService) ValidateIDToken(ctx context.Context, tokenString string, i
 }
 
 func (s *userService) validateCurrentIDToken(ctx context.Context, tokenString string, issuer string, audience string) (jwt.MapClaims, *domain.User, error) {
-	claims, err := utils.ParseToken(tokenString, s.jwtSecret)
+	claims, err := s.parseIDToken(tokenString)
 	if err != nil {
 		return nil, nil, domain.ErrInvalidToken
 	}
@@ -677,15 +692,7 @@ func (s *userService) resolveCurrentTokenUser(ctx context.Context, subject, emai
 // current token version; short-lived workload tokens use their verified
 // Kubernetes ServiceAccount subject and binding-time authorization instead.
 func (s *userService) ValidateAccessToken(ctx context.Context, tokenString string, issuer string, audience string) (jwt.MapClaims, error) {
-	key, err := s.getRSAPrivateKey()
-	if err != nil {
-		return nil, err
-	}
-	priv, ok := key.(*rsa.PrivateKey)
-	if !ok {
-		return nil, errors.New("invalid rsa key")
-	}
-	claims, err := utils.ValidateRS256(tokenString, &priv.PublicKey, issuer, audience)
+	claims, err := s.verifyRS256(tokenString, issuer, audience)
 	if err != nil {
 		return nil, err
 	}
@@ -1034,17 +1041,22 @@ func tokenHasAudience(claims jwt.MapClaims, audience string) bool {
 
 // JWKS returns the current JSON Web Key Set for RS256 verification.
 func (s *userService) JWKS(ctx context.Context) (map[string]any, error) {
-	key, err := s.getRSAPrivateKey()
-	if err != nil {
-		return nil, err
-	}
-	priv, ok := key.(*rsa.PrivateKey)
-	if !ok {
-		return nil, errors.New("invalid rsa key")
-	}
-	jwks, err := utils.BuildJWKS(priv, s.jwksKeyID)
-	if err != nil {
-		return nil, err
+	var jwks *utils.JWKS
+	if s.keyring != nil {
+		jwks = s.keyring.JWKS()
+	} else {
+		key, err := s.getRSAPrivateKey()
+		if err != nil {
+			return nil, err
+		}
+		priv, ok := key.(*rsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("invalid rsa key")
+		}
+		jwks, err = utils.BuildJWKS(priv, s.jwksKeyID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := map[string]any{}
 	if b, err := jwks.Marshal(); err == nil {
@@ -1121,6 +1133,28 @@ func (s *userService) RevokeIDTokenSubject(ctx context.Context, subject string) 
 	}
 	_, _, err := byID.IncrementTokenVersionByID(ctx, subject)
 	return err
+}
+
+func (s *userService) verifyRS256(tokenString, issuer, audience string) (jwt.MapClaims, error) {
+	if s.keyring != nil {
+		return s.keyring.VerifyRS256(tokenString, issuer, audience)
+	}
+	key, err := s.getRSAPrivateKey()
+	if err != nil {
+		return nil, err
+	}
+	priv, ok := key.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("invalid rsa key")
+	}
+	return utils.ValidateRS256(tokenString, &priv.PublicKey, issuer, audience)
+}
+
+func (s *userService) parseIDToken(tokenString string) (jwt.MapClaims, error) {
+	if s.keyring != nil {
+		return s.keyring.ParseHS256(tokenString)
+	}
+	return utils.ParseToken(tokenString, s.jwtSecret)
 }
 
 func (s *userService) getRSAPrivateKey() (interface{}, error) {
@@ -1588,6 +1622,9 @@ func (s *userService) issueIDTokenWithPlatformPrivilegeUntil(u *domain.User, amr
 		claims[domain.PlatformPrivilegeClaim] = platformPrivilege
 	}
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	if s.keyring != nil && s.keyring.ActiveHMACKID() != "" {
+		tok.Header["kid"] = s.keyring.ActiveHMACKID()
+	}
 	signed, err := tok.SignedString([]byte(s.jwtSecret))
 	if err != nil {
 		return "", 0, err

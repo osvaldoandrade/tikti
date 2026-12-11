@@ -13,3 +13,4 @@ follows the same layering:
 | # | Spec | Flag |
 |---|---|---|
 | 00 | [Partner API keys / client_credentials](00-partner-api-keys.md) | `iam.apiKeys.enabled` |
+| 01 | [Signing key rotation (RS256 keyring, HS256, installation API keys)](01-signing-key-rotation.md) | `iam.keyRotation.enabled` |
