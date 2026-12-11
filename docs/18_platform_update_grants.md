@@ -6,9 +6,12 @@ each stage, and on every license change. The normative decision is platform
 ADR-0031 §1. This chapter documents what Tikti implements in Phase 1.
 
 **Phase 1 status.** The domain, the store, the service, the configuration and
-the lookup wire contract exist. No route is registered, even with
-`platformUpdateGrants.enabled: true`; `internal/app` has a test for this.
-Phase 2 adds the routes, the API client and the delivery of notifications.
+the lookup wire contract exist. Grant writes are audited in the hash-chained
+trail (docs/iam/03) and require recent authentication (docs/iam/02, 04). No
+route is registered, even with `platformUpdateGrants.enabled: true`;
+`internal/app` has a test for this. Phase 2 adds the routes, the API client,
+the composition-root wiring and the delivery of notifications (see
+[Phase 2](#phase-2)).
 
 ## Roles and scopes
 
@@ -25,10 +28,22 @@ Phase 2 adds the routes, the API client and the delivery of notifications.
   records. No tenant role, membership, group or `platform-admin` implies a
   grant, and no role implies another: MASTER_ADMIN implies neither
   LICENSE_ADMIN nor WORKLOAD_ADMIN.
-- **Not through `platform-admin`.** A grant request whose session carries any
-  `tikti_platform_privilege` is refused, for every role. A tenant's cluster is
-  administered only from a session in that tenant, by its WORKLOAD_ADMINs;
-  MASTER_ADMIN does not reach it.
+- **Not through `platform-admin`.** Tikti marks platform-admin authority
+  with two token values: the `tikti_platform_privilege` claim and the
+  `code-admin:tenants:admin` scope (with role `ADMIN`). A grant request whose
+  session carries either marker, the claim with any value, is refused for
+  every role, even when the grantor holds the entitling grant. A tenant's
+  cluster is administered only from a session in that tenant, by its
+  WORKLOAD_ADMINs; MASTER_ADMIN does not reach it.
+- **Not through JIT elevation or tenant roles.** JIT elevation (docs/iam/09)
+  adds a tenant role to a direct access assignment and writes only
+  `iam:jit:v1:*` and identity-directory keys. A tenant role may even be named
+  `MASTER_ADMIN`; it confers nothing. An elevation that yields platform-admin
+  authority (a password ADMIN elevated on the MASTER tenant) reaches the token
+  only as the two markers above, so it cannot grant. It cannot satisfy a
+  lookup either: the lookup reads only grant records. The ADMIN-role bootstrap
+  fix (`0f9f484`) changes which scopes the ADMIN role stores, not these
+  markers. Consumers must never read token `roles` for these roles.
 - **No rewritten-tenant session.** Tikti does not rewrite tenants; the API
   does, on its platform-admin tenant-target path. The API passes the session
   it accepted:
@@ -38,7 +53,9 @@ Phase 2 adds the routes, the API client and the delivery of notifications.
   | `principalTenantId` | the token's `principal_tid` |
   | `sessionTenantId` | the token's `tid` |
   | `tenantRewritten` | true when the API substituted the tenant |
-  | `platformPrivilege` | the token's `tikti_platform_privilege`, or empty |
+  | `platformPrivilege` | the token's `tikti_platform_privilege`, verbatim, or empty |
+  | `scopes` | the token's `scope`, split on spaces, verbatim |
+  | `authentication` | the token's `sid` and `ver` (see [Recent authentication](#recent-authentication)) |
 
   The session counts as rewritten, and the grant is refused, when
   `tenantRewritten` is true, either tenant is empty, or they differ.
@@ -74,15 +91,96 @@ atomically, and only when all of these hold:
 
 Grants are never overwritten. Revocation is not in Phase 1.
 
+## Audit
+
+Every grant write is recorded in the IAM hash-chained trail (docs/iam/03)
+through its `audit.Sink` port, normally the process-wide sink (the chain, plus
+the JSON log line when `iam.audit.logSink` is on).
+
+| Action | Outcome | When |
+|---|---|---|
+| `platform_update_grant.intent` | `success` | after authorization, recent authentication and the grantor check pass, **before** the store write |
+| `platform_update_grant.create` | `success`, `denied` or `error` | after the write, and for every refusal |
+
+- **Fail closed.** If the intent cannot be appended (chain contention after
+  16 tries, a corrupt head, Redis unavailable), the grant is not written and
+  the service answers unavailable. No grant can exist without a chained record
+  that precedes it. The `create` outcome is best effort: when it is missing
+  after an intent, the store, not the trail, says whether the write happened.
+- **Why fail closed, though the HTTP middleware does not.** The trail's
+  middleware favours availability for ordinary administrative traffic, but
+  `Sink.Record` is synchronous and returns the chain's error (`Tee` joins it
+  even when the log line succeeded), so a feature can refuse. Platform update
+  grants are rare, privileged writes; refusing one while the trail is down
+  costs a retry, while an unaudited grant would be standing authority over
+  production updates. A service built without a sink refuses every write.
+- **Content.** `actor` is the grantor (or `@installation-bootstrap`),
+  `target` the grantee, `details` the `grant` ID, `role`, `scope` and `basis`,
+  `reason` the refusal class (`denied`, `step_up_required`, `exists`,
+  `invalid_argument`, `invariant`, `unavailable`). A request value that did not
+  validate is written as `invalid`. The session ID and token values are never
+  written.
+- **Streams.** A WORKLOAD_ADMIN grant on a tenant's cluster is also copied to
+  that tenant's stream, so its identity administrators read it with
+  `GET /v1/admin/tenants/{tid}/audit-events`. Installation-scoped grants are in
+  the global chain only, read by platform operators.
+
+## Recent authentication
+
+ADR-0031 §1 requires recent authentication for apply, rollback and license
+changes. CFP-121 also requires it for every grant write except bootstrap.
+
+**What proves it.** Server-side state only:
+
+| Condition | Source |
+|---|---|
+| the session exists, is live and belongs to the principal | session registry (`sid`) |
+| `now - authenticatedAt <= maxAge` (default 15 min, 60 s..1 h; 30 s skew) | the session's `CreatedAt` |
+| `amr` contains `mfa`, unless `allowSingleFactor` | the session's `amr` |
+| the bearer's `ver` equals the user's current token version | user record |
+| the user is `ACTIVE` | user record |
+
+- **Why not `iat` or `auth_time`.** Tokens carry no `auth_time`, and a refresh
+  (docs/iam/05) re-signs the idToken with a new `iat` under the same session.
+  The registry's `CreatedAt` is set at interactive sign-in and never moved by a
+  refresh, so it is the authentication instant.
+- **Why `ver`.** A global revocation, an MFA reset or a suspension bumps the
+  user's token version but leaves session records in place; comparing `ver`
+  closes that gap.
+- **Step-up.** There is no in-session step-up ceremony: the principal signs in
+  again with password and a second factor (TOTP, recovery code or WebAuthn),
+  which starts a new session with a fresh `CreatedAt` and `amr`
+  `["mfa",...]`, and the caller retries with the new bearer.
+- **Federated sessions.** SAML (`amr ["saml"]`) and OIDC
+  (`["fed","oidc"]`) sessions never satisfy the MFA requirement in Phase 1.
+
+**Grant writes.** The grantor's session carries `authentication`. A failure
+the principal can cure by signing in again is `ErrPlatformUpdateStepUpRequired`;
+an inactive user is denied; a registry or user-store failure, or a service
+built without the proof, is unavailable.
+
+**Apply, rollback and license changes** use the lookup with `authentication`
+(below). The API sends it when it accepts an apply or a rollback and on every
+license change. Stage re-checks of an accepted operation omit it, so a long
+apply is not cut off by the window.
+
 **Rollback.** Revert the commit. The keys are unused by every other path;
 deleting them removes only these grants.
 
 ## Lookup contract `platform-update-grants.tikti/v1`
 
 The wire format is `docs/openapi/platform-update-grants.yaml`.
-- **Input:** `version`, `principal`, `role`, `scope`.
+- **Input:** `version`, `principal`, `role`, `scope`, and optionally
+  `authentication` (`sessionId`, `tokenVersion`: the bearer's `sid` and `ver`).
 - **Output:** `version` and `granted`, plus `grantId` and `grantor` when it is
-  granted.
+  granted, and `authenticatedAt` when the request carried authentication.
+- With `authentication`, `granted` also requires
+  [recent authentication](#recent-authentication). If the grant is valid and
+  only that proof fails, the answer is `granted: false` with
+  `stepUpRequired: true`. `stepUpRequired` is never set without a valid grant,
+  nor when the proof failed for another reason (inactive user, unavailable
+  registry, proof not configured). The field is additive and the route is
+  unregistered, so the version stays `v1`.
 
 The lookup fails closed. Every one of these answers `granted: false`, with no
 ID or grantor:
@@ -92,7 +190,9 @@ ID or grantor:
 - a store error;
 - a 2-second timeout;
 - a cancelled caller;
-- a panic.
+- a panic;
+- with `authentication`: any failure of the proof (with `stepUpRequired` only
+  as described above).
 
 The caller must also treat any non-200 answer, or a body it cannot decode, as
 "not granted".
@@ -115,7 +215,42 @@ platformUpdateGrants:
   enabled: false                 # reserved for the Phase 2 routes
   installationId: code           # the only MASTER_ADMIN scope
   licenseInstallationId: code    # Code's installation; LICENSE_ADMIN exists only where it equals installationId
+  freshAuthentication:
+    maxAgeSeconds: 900           # 60..3600
+    allowSingleFactor: false     # true drops the MFA requirement
 ```
 
-Identifiers are validated at startup even while the feature is disabled.
-`enabled: true` requires `installationId`.
+Identifiers and the window are validated at startup even while the feature is
+disabled. `enabled: true` requires `installationId`, `iam.audit.enabled`,
+`iam.sessions.enabled` and, unless `allowSingleFactor` is true,
+`iam.mfa.enabled`.
+
+## Access reviews
+
+The access-review mechanism (docs/iam/09) is not generic enough to carry
+these grants, so they are not a reviewable entitlement in Phase 1:
+- a review snapshots one tenant's identity-directory assignments through a
+  single `AssignmentCatalog` per service; installation-scoped grants
+  (MASTER_ADMIN, LICENSE_ADMIN, installation clusters) have no tenant;
+- reviewers need `code-admin:identity:write` on the tenant (or platform
+  provenance), and completing a review removes assignments. That would let a
+  tenant identity administrator, or platform-admin authority, revoke a grant,
+  which ADR-0031 §1 reserves to the dedicated endpoints and the role holders;
+- grants have no revocation in Phase 1.
+
+## Phase 2
+
+- Register the grant and lookup routes (the lookup behind the API's machine
+  credential), and wire the service in the composition root with the
+  process-wide audit sink, the session registry and the user repository.
+- The API client: forward `tikti_platform_privilege`, `scope`, `sid` and `ver`
+  verbatim; send `authentication` on apply, rollback and license changes; map
+  `stepUpRequired` to a step-up prompt in the CLI and Console.
+- Grant revocation, audited write-ahead like creation.
+- Platform update grants as a reviewable entitlement: a review catalog over
+  grant records, reviewed by the role's holders (WORKLOAD_ADMINs for a
+  tenant's cluster, MASTER_ADMINs or LICENSE_ADMINs for installation scopes),
+  revoking through the dedicated revocation path.
+- MFA evidence for federated sessions (SAML `AuthnContext`, OIDC `amr`/`acr`
+  from a trusted IdP), if the owner wants federated operators to update.
+- Notification delivery.
