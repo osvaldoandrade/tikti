@@ -107,3 +107,18 @@ func RequirePlatformTenantAdmin(cfg *config.Config) gin.HandlerFunc {
 		c.Next()
 	}
 }
+
+// HasTenantIdentityWrite reports, without writing a response, whether the
+// validated administrator token holds identity write authority on tenantID.
+func HasTenantIdentityWrite(c *gin.Context, cfg *config.Config, tenantID string) bool {
+	value, exists := c.Get(currentAdminClaimsKey)
+	if !exists {
+		return false
+	}
+	claims, ok := value.(jwt.MapClaims)
+	if !ok || claimString(claims, "sub") == "" || !canonicalTenantIDPath(tenantID) {
+		return false
+	}
+	return hasPlatformTenantAdminProvenance(claims) ||
+		hasClaimScope(claims, tenantIdentityWriteScope) && claimString(claims, "tid") == tenantID
+}

@@ -40,7 +40,7 @@ func (ctrl *updateController) Handle(c *gin.Context) {
 		case errors.Is(err, domain.ErrInvalidToken), errors.Is(err, domain.ErrInvalidCreds):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": domain.ErrInvalidToken.Error()})
 		case errors.Is(err, domain.ErrInvalidArgument):
-			c.JSON(http.StatusBadRequest, gin.H{"error": domain.ErrInvalidArgument.Error()})
+			c.JSON(http.StatusBadRequest, invalidArgumentBody(err))
 		case errors.Is(err, domain.ErrNotFound):
 			c.JSON(http.StatusNotFound, gin.H{"error": domain.ErrNotFound.Error()})
 		case errors.Is(err, domain.ErrVersionConflict):

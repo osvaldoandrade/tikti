@@ -414,3 +414,18 @@ func intersect(values, ceiling []string) []string {
 	}
 	return out
 }
+
+// Active reports whether a partner key is still usable (introspection).
+func (s *Service) Active(ctx context.Context, keyID string) (bool, error) {
+	if !ValidID(keyID) {
+		return false, nil
+	}
+	key, err := s.repo.Lookup(ctx, keyID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ErrUnavailable
+	}
+	return key.Usable(s.now().UTC()), nil
+}
