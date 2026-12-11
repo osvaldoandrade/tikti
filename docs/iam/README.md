@@ -1,0 +1,15 @@
+# IAM roadmap specifications
+
+Each feature ships behind its own default-off flag under `iam:` in the server
+configuration, as an isolated package under `internal/iam/<feature>` that
+follows the same layering:
+
+* `domain.go` — entities, value objects and sentinel errors (no I/O).
+* `ports.go` — narrow interfaces owned by the use-case layer.
+* `service.go` — use cases; depend only on ports.
+* adapters (`redis_*.go`, signers, …) and delivery (`http.go`).
+* composition happens only in `internal/app/iam.go`.
+
+| # | Spec | Flag |
+|---|---|---|
+| 00 | [Partner API keys / client_credentials](00-partner-api-keys.md) | `iam.apiKeys.enabled` |

@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -70,4 +71,27 @@ func requireTenantBoundAdminAuthority(cfg *config.Config, write bool) gin.Handle
 		}
 		c.Next()
 	}
+}
+
+// RequireTenantIdentityAuthority exposes the tenant identity guard as Gin
+// middleware for feature packages that register their own routes. Write
+// requires code-admin:identity:write on the path tenant (or platform
+// provenance); read additionally accepts code-admin:identity:read.
+func RequireTenantIdentityAuthority(cfg *config.Config, write bool) gin.HandlerFunc {
+	return requireTenantBoundAdminAuthority(cfg, write)
+}
+
+// CurrentAdminSubject returns the sub claim of the administrator token that
+// RequireCurrentAdminToken validated for this request.
+func CurrentAdminSubject(c *gin.Context) (string, bool) {
+	value, exists := c.Get(currentAdminClaimsKey)
+	if !exists {
+		return "", false
+	}
+	claims, ok := value.(jwt.MapClaims)
+	if !ok {
+		return "", false
+	}
+	subject := claimString(claims, "sub")
+	return subject, subject != ""
 }

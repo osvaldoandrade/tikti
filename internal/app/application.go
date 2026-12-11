@@ -101,6 +101,9 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err := cfg.ValidateTenantRuntimeAuthority(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateIAM(); err != nil {
+		return nil, err
+	}
 	if cfg.TenantScopedTokenClaimsV1 || cfg.TenantTargetDiscoveryV2 {
 		if err := scopepolicy.ValidateCompiled(); err != nil {
 			return nil, fmt.Errorf("validate tenant scope policy: %w", err)
@@ -318,6 +321,12 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		return nil, fmt.Errorf("AI gateway assignment authority is unavailable")
 	}
 	setupAIGatewayIdentityMappings(engine, cfg, services.NewAIGatewayIdentityService(tenantRepo, roleService, aiClients, aiAssignments), userService)
+	if err := setupIAMFeatures(engine, cfg, iamDependencies{
+		redis: redisClient, clients: clientService, users: userService, limiter: directoryRepo,
+	}); err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
 
 	return &Application{
 		Config:                cfg,
