@@ -80,6 +80,14 @@ go build -o tikti-migrate ./cmd/tikti-migrate
 go build -o tikti-bootstrap ./cmd/tikti-bootstrap
 ```
 
+The bootstrap writes every `TIKTI_BOOTSTRAP_SCOPES` entry into the audience
+ceiling, but the tenant `ADMIN` role receives only custom scopes and the
+reserved scopes the scope manifest marks tenant-assignable. Global or mixed
+scopes such as `code-admin:clusters:read` or `code-admin:identity:read` reach
+tokens through home authority and the audience ceiling. This keeps `ADMIN`
+valid under the identity directory's exact role contract. Re-running the
+bootstrap rewrites an existing `ADMIN` role this way.
+
 An installation that already has an active password `ADMIN` in a workload
 tenant can recover the reserved `local-tenant` MASTER without receiving or
 replacing that administrator's credential. Set

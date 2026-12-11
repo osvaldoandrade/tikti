@@ -406,13 +406,49 @@ func TestBootstrapCanonicalizesAudienceScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"code-admin:clusters:read", "code-admin:services:read"}
+	// The global clusters scope stays in the audience ceiling only: a tenant
+	// role may hold just the tenant-assignable scopes.
 	role, err := data.roles.Get(context.Background(), cfg.tenantID, "ADMIN")
-	if err != nil || role == nil || !reflect.DeepEqual(role.Permissions, want) {
+	if err != nil || role == nil || !reflect.DeepEqual(role.Permissions, []string{"code-admin:services:read"}) {
 		t.Fatalf("role scopes=%#v err=%v", role, err)
 	}
 	audience, err := data.clients.Get(context.Background(), cfg.tenantID, cfg.audience)
 	if err != nil || audience == nil || !reflect.DeepEqual(audience.DefaultScopes, want) {
 		t.Fatalf("audience scopes=%#v err=%v", audience, err)
+	}
+}
+
+// The bootstrap ADMIN role must satisfy the exact role contract the identity
+// directory enforces, or every assignment that keeps ADMIN fails with
+// "stored role contract mismatch" (JIT elevation, access edits).
+func TestBootstrapAdminRoleSatisfiesExactRoleContract(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	data := stores{
+		users: repository.NewRedisRepo(client), tenants: repository.NewTenantRepo(client),
+		memberships: repository.NewMembershipRepo(client), roles: repository.NewRoleRepo(client),
+		clients: repository.NewClientRepo(client), workloads: repository.NewWorkloadBindingRepo(client),
+		directory: repository.NewIdentityDirectoryRepository(client),
+	}
+	cfg := settings{
+		tenantID: "acme", tenantName: "Acme", email: "admin@acme.test",
+		password: "initial-password-123", audience: "acme-admin",
+		scopes: []string{"code-admin:identity:read", "code-admin:identity:write", "orders:read"},
+	}
+	if err := bootstrap(context.Background(), data, cfg); err != nil {
+		t.Fatal(err)
+	}
+	exact := repository.NewRoleRepo(client).(repository.ExactRoleBatchRepository)
+	roles, err := exact.GetManyExact(context.Background(), "acme", []string{"ADMIN"})
+	if err != nil || len(roles) != 1 || roles[0] == nil || !reflect.DeepEqual(roles[0].Permissions, []string{"code-admin:identity:write", "orders:read"}) {
+		t.Fatalf("exact ADMIN role=%#v err=%v", roles, err)
+	}
+	if err := bootstrap(context.Background(), data, settings{
+		tenantID: "acme", tenantName: "Acme", email: "global@acme.test", password: "initial-password-123",
+		audience: "acme-admin", scopes: []string{"code-admin:clusters:read"},
+	}); err == nil {
+		t.Fatal("a bootstrap with no tenant-assignable scope must fail before granting authority")
 	}
 }
 

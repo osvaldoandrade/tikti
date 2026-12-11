@@ -126,9 +126,13 @@ func bootstrap(ctx context.Context, data stores, cfg settings) error {
 		return fmt.Errorf("update bootstrap user: %w", err)
 	}
 
+	roleScopes := exactRolePermissions(cfg.scopes)
+	if len(roleScopes) == 0 {
+		return fmt.Errorf("bootstrap ADMIN role has no tenant-assignable scopes")
+	}
 	if err := data.roles.Create(ctx, cfg.tenantID, &domain.Role{
 		Name: "ADMIN", Scope: domain.RoleScopeTenant, TenantId: cfg.tenantID,
-		Permissions: append([]string(nil), cfg.scopes...),
+		Permissions: roleScopes,
 	}); err != nil {
 		return fmt.Errorf("upsert bootstrap role: %w", err)
 	}
@@ -167,6 +171,23 @@ func bootstrap(ctx context.Context, data stores, cfg settings) error {
 		}
 	}
 	return nil
+}
+
+// exactRolePermissions keeps the audience scopes a tenant role may hold under
+// the exact role contract: custom scopes and reserved scopes the manifest
+// marks tenant-assignable. Reserved global or mixed scopes (for example
+// code-admin:clusters:read, code-admin:identity:read) stay in the audience
+// ceiling and reach tokens through home authority or the client ceiling.
+// Writing them into ADMIN made the identity directory reject every
+// assignment that keeps ADMIN ("stored role contract mismatch").
+func exactRolePermissions(scopes []string) []string {
+	result := make([]string, 0, len(scopes))
+	for _, scope := range scopes {
+		if !strings.HasPrefix(scope, "code-admin:") || scopepolicy.TenantRoleAssignable(scope) {
+			result = append(result, scope)
+		}
+	}
+	return result
 }
 
 // bootstrapExistingUserMasterAccess repairs an installation that has an
