@@ -53,8 +53,10 @@ iam:session:v1:tv:{userId}:{tid}  INT tenant version
 
 `AuthenticatedAt` is the interactive authentication the session rests on: the
 sign-in time, or, when a refresh of a family without a session starts one, the
-family's original sign-in. Extend never moves it. Records written before it
-existed read it as `CreatedAt`.
+family's original sign-in. Extend never moves it. A record written before it
+existed (for example by an older replica) has none: such a record is never
+evidence of a recent authentication, and only the display reads it as
+`CreatedAt`.
 
 Session creation is **fail-closed**: if the registry is unavailable no idToken
 is issued (an unregistered session could not be revoked).

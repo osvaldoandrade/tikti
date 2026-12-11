@@ -10,6 +10,7 @@ import (
 	"github.com/go-redis/redis/v8"
 
 	"github.com/osvaldoandrade/tikti/internal/services"
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 func newService(t *testing.T, max int) (*Service, *miniredis.Miniredis) {
@@ -191,7 +192,9 @@ func TestSessionAuthenticationIsTheOriginalSignInNotCreation(t *testing.T) {
 		}
 	}
 
-	// A record written before AuthenticatedAt existed reads as CreatedAt.
+	// A record written without AuthenticatedAt (before the field existed, or
+	// by an older replica) is never recent: it reports a zero instant, which
+	// the recent-authentication proof reads as step-up. CreatedAt is display.
 	legacy := "BBBBBBBBBBBBBBBBBBBBBB"
 	created := at.Add(-2 * time.Minute)
 	if err := mini.Set(sessionKey(legacy), `{"id":"`+legacy+`","userId":"alice","createdAt":"`+created.Format(time.RFC3339Nano)+
@@ -201,7 +204,26 @@ func TestSessionAuthenticationIsTheOriginalSignInNotCreation(t *testing.T) {
 	if _, err := mini.ZAdd(userKey("alice"), float64(created.UnixNano()), legacy); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := svc.SessionAuthentication(ctx, "alice", legacy); err != nil || got == nil || !got.AuthenticatedAt.Equal(created) {
-		t.Fatalf("legacy record = %+v, %v", got, err)
+	got, err = svc.SessionAuthentication(ctx, "alice", legacy)
+	if err != nil || got == nil || !got.AuthenticatedAt.IsZero() || got.SessionID != legacy {
+		t.Fatalf("legacy record = %+v, %v; want a zero authenticatedAt", got, err)
+	}
+	// Created two minutes ago, single factor allowed: still step-up.
+	version := 0
+	if err := domain.VerifyPlatformUpdateFreshAuthentication(domain.PlatformUpdateFreshAuthenticationPolicy{MaxAge: 15 * time.Minute}, at, "alice",
+		&domain.PlatformUpdateAuthentication{SessionID: legacy, TokenVersion: &version},
+		&domain.PlatformUpdateSessionEvidence{UserID: got.UserID, SessionID: got.SessionID, AuthenticatedAt: got.AuthenticatedAt,
+			ExpiresAt: got.ExpiresAt, AMR: got.AMR, UserActive: true}); !errors.Is(err, domain.ErrPlatformUpdateStepUpRequired) {
+		t.Fatalf("legacy record proved recent authentication: %v", err)
+	}
+	list, _ = svc.List(ctx, "alice", "")
+	var listed *Session
+	for i := range list {
+		if list[i].ID == legacy {
+			listed = &list[i]
+		}
+	}
+	if listed == nil || !listed.AuthenticationInstant().Equal(created) {
+		t.Fatalf("legacy record display = %+v; want createdAt %v", listed, created)
 	}
 }

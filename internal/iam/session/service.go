@@ -167,6 +167,9 @@ var _ services.SessionAuthenticationReader = (*Service)(nil)
 // never CreatedAt: a refresh of a family without a session starts a new
 // session (new CreatedAt) that carries the family's original sign-in, and
 // Extend never moves either, so it proves recency where a token's iat cannot.
+// A record without AuthenticatedAt (written before the field existed, for
+// example by an older replica) returns a zero AuthenticatedAt, which the
+// recent-authentication proof reads as "sign in again", never as CreatedAt.
 func (s *Service) SessionAuthentication(ctx context.Context, userID, sessionID string) (*services.SessionAuthentication, error) {
 	if strings.TrimSpace(userID) == "" || !validID(sessionID) {
 		return nil, nil
@@ -178,7 +181,7 @@ func (s *Service) SessionAuthentication(ctx context.Context, userID, sessionID s
 	for _, session := range sessions {
 		if session.ID == sessionID && session.UserID == userID {
 			return &services.SessionAuthentication{
-				UserID: session.UserID, SessionID: session.ID, AuthenticatedAt: session.AuthenticationInstant().UTC(),
+				UserID: session.UserID, SessionID: session.ID, AuthenticatedAt: authenticatedAt(session),
 				ExpiresAt: session.ExpiresAt.UTC(), AMR: slices.Clone(session.AMR),
 			}, nil
 		}
@@ -189,4 +192,13 @@ func (s *Service) SessionAuthentication(ctx context.Context, userID, sessionID s
 // LastSignIn reports when the user last started an interactive session.
 func (s *Service) LastSignIn(ctx context.Context, userID string) (time.Time, bool) {
 	return s.store.LastSignIn(ctx, userID)
+}
+
+// authenticatedAt is the stored interactive authentication instant, or zero
+// when the record does not carry one. It never falls back to CreatedAt.
+func authenticatedAt(session Session) time.Time {
+	if session.AuthenticatedAt.IsZero() {
+		return time.Time{}
+	}
+	return session.AuthenticatedAt.UTC()
 }

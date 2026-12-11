@@ -25,11 +25,15 @@ type Session struct {
 	// AuthenticatedAt is the interactive authentication the session rests
 	// on: the sign-in time, or, for a session a refresh started, the refresh
 	// family's original sign-in. A record written before the field existed
-	// reads as CreatedAt (see AuthenticationInstant).
+	// (for example by an older replica) leaves it zero: it is never evidence
+	// of recent authentication (Service.SessionAuthentication), and only
+	// AuthenticationInstant, for display, reads it as CreatedAt.
 	AuthenticatedAt time.Time `json:"authenticatedAt,omitzero"`
 }
 
 // AuthenticationInstant is AuthenticatedAt, or CreatedAt for an older record.
+// It is for display only: CreatedAt of a refresh-started session is not a
+// sign-in, so it never proves recent authentication.
 func (s Session) AuthenticationInstant() time.Time {
 	if s.AuthenticatedAt.IsZero() {
 		return s.CreatedAt

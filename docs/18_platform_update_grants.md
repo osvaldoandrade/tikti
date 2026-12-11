@@ -185,9 +185,10 @@ changes. CFP-121 also requires it for every grant write except bootstrap.
   `mfa`. The registry therefore records `authenticatedAt`: the sign-in time
   for a sign-in, and the family's `createdAt` (its original sign-in) for a
   session a refresh starts. A refresh that extends a session moves neither.
-  A refresh therefore never renews the window. A record written before the
-  field existed reads as its `createdAt`; such a record lives at most one
-  idToken lifetime (1 h), which ends long before Phase 2 enables the feature.
+  A refresh therefore never renews the window. A record written without the
+  field, before it existed or by an older replica during a rolling update, is
+  never recent: the registry reports no `authenticatedAt` and the proof asks
+  for step-up. Its `createdAt` is used for display only.
 - **Why `ver`.** A global revocation, an MFA reset or a suspension bumps the
   user's token version but leaves session records in place; comparing `ver`
   closes that gap.
