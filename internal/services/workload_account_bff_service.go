@@ -331,6 +331,7 @@ func (s *workloadAccountBFFService) ensurePasswordUser(
 		Id: uuid.NewString(), Email: credentials.Email, Password: string(hash),
 		Role: domain.RoleCompanyEmployee, Status: domain.UserStatusActive,
 		CompanyId: &client.TenantID, CreatedAt: now, AuthSource: domain.AuthSourcePassword,
+		ProvisionedBy: domain.UserProvisionedByWorkloadAccountBFF,
 	}
 	if err := s.users.CreateUser(ctx, user); err != nil {
 		if !errors.Is(err, domain.ErrEmailExists) {

@@ -148,7 +148,8 @@ func newPUGFixture(t *testing.T) pugFixture {
 	sink := &pugAudit{}
 	auth := &pugAuth{authenticatedAt: pugNow.Add(-5 * time.Minute), amr: []string{"mfa", "otp", "pwd"}, tokenVersion: 2, status: domain.UserStatusActive}
 	service := newPlatformUpdateGrantService(
-		domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation, BootstrapWorkload: pugBootstrapWorkload},
+		domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation, OperatorTenantID: pugOperatorHome,
+			BootstrapWorkload: pugBootstrapWorkload},
 		repository.NewPlatformUpdateGrantRepo(client),
 		func() time.Time { return pugNow },
 		func() string { return fmt.Sprintf("pug_%d", next.Add(1)) },
@@ -159,13 +160,17 @@ func newPUGFixture(t *testing.T) pugFixture {
 	return pugFixture{service: service, client: client, server: server, audit: sink, auth: auth}
 }
 
+// pugAuthentication is a lookup's authentication: sid, ver and the session's
+// tid (the operator tenant) with no tver (read as 0, the fixture's default).
 func pugAuthentication() *domain.PlatformUpdateAuthentication {
 	version := 2
-	return &domain.PlatformUpdateAuthentication{SessionID: pugSID, TokenVersion: &version}
+	return &domain.PlatformUpdateAuthentication{SessionID: pugSID, TokenVersion: &version, SessionTenantID: pugOperatorHome}
 }
 
 func pugSession(tenant string) *domain.PlatformUpdateGrantSession {
-	return &domain.PlatformUpdateGrantSession{PrincipalTenantID: tenant, SessionTenantID: tenant, Authentication: pugAuthentication()}
+	authentication := pugAuthentication()
+	authentication.SessionTenantID = tenant
+	return &domain.PlatformUpdateGrantSession{PrincipalTenantID: tenant, SessionTenantID: tenant, Authentication: authentication}
 }
 
 func pugTenantOwner() *domain.PlatformUpdateClusterOwner {
@@ -178,14 +183,16 @@ func pugOwnOwner() *domain.PlatformUpdateClusterOwner {
 }
 
 // pugBootstrapWorkload is the installation's workload identity.
-var pugBootstrapWorkload = domain.PlatformUpdateBootstrapWorkload{ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"}
+var pugBootstrapWorkload = domain.PlatformUpdateBootstrapWorkload{ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap",
+	ServiceAccountUID: "9d2f0c1e-0000-4000-8000-00000000000a"}
 
 // pugInstallationCaller is that identity as the projected-token verifier
 // reports it.
 func pugInstallationCaller() domain.PlatformUpdateGrantCaller {
 	return domain.PlatformUpdateGrantCaller{Kind: domain.PlatformUpdateGrantCallerInstallationWorkload, Workload: &domain.WorkloadSubject{
 		Subject: pugBootstrapWorkload.Subject(), Namespace: pugBootstrapWorkload.Namespace, ServiceAccount: pugBootstrapWorkload.ServiceAccount,
-		ClusterRef: pugBootstrapWorkload.ClusterRef, Issuer: "https://code-master.example", ServiceAccountUID: "9d2f0c1e-0000-4000-8000-00000000000a",
+		ClusterRef: pugBootstrapWorkload.ClusterRef, Issuer: "https://code-master.example", ServiceAccountUID: pugBootstrapWorkload.ServiceAccountUID,
+		PodUID: "5c0d7e2a-0000-4000-8000-0000000000b1", ExpiresAt: pugNow.Add(10 * time.Minute),
 	}}
 }
 
@@ -535,8 +542,9 @@ func TestPlatformUpdateGrantLookupRechecksTheGrantee(t *testing.T) {
 	}
 
 	// A WORKLOAD_ADMIN of a tenant's cluster that moves to another tenant, or
-	// loses its tenant, no longer holds; an installation-scoped role has no
-	// tenant to belong to, so the same move leaves MASTER_ADMIN held.
+	// loses its tenant, no longer holds; a MASTER_ADMIN that leaves the
+	// operator tenant no longer holds either (ADR-0031 §1 "Installation-scope
+	// roles").
 	for name, tenant := range map[string]*string{"another tenant": ptrString("other-tenant"), "no tenant": nil, "retired default tenant": ptrString(domain.RetiredDefaultTenantID)} {
 		for _, authentication := range []bool{false, true} {
 			user := record("attacher", pugTenant, domain.RoleCompanyAdmin)
@@ -548,7 +556,7 @@ func TestPlatformUpdateGrantLookupRechecksTheGrantee(t *testing.T) {
 			moved := record("operator", pugOperatorHome, domain.RoleCompanyAdmin)
 			moved.CompanyId = tenant
 			f.auth.users = map[string]*domain.User{"operator": moved}
-			if got := lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation, authentication); !got.Granted {
+			if got := lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation, authentication); got.Granted || got.StepUpRequired || got.GrantID != "" {
 				t.Fatalf("%s (authentication %v): MASTER_ADMIN lookup = %+v", name, authentication, got)
 			}
 		}

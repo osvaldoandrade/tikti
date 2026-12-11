@@ -583,3 +583,23 @@ func (h *interruptDirectoryPipelineHook) BeforeProcessPipeline(ctx context.Conte
 func (h *interruptDirectoryPipelineHook) AfterProcessPipeline(context.Context, []redis.Cmder) error {
 	return nil
 }
+
+// The workload account BFF's provisioning marker survives the user store,
+// so the platform update grantee check can read it back (CFP-121).
+func TestCreateUserPersistsTheProvisioningMarker(t *testing.T) {
+	client, _ := newIdentityDirectoryForTest(t)
+	users := NewRedisRepo(client)
+	ctx := context.Background()
+	user := &domain.User{
+		Id: "user-workload", Email: "workload@example.com", Password: "hashed-password",
+		Role: domain.RoleCompanyEmployee, Status: domain.UserStatusActive, AuthSource: domain.AuthSourcePassword,
+		CreatedAt: time.Now().UTC(), ProvisionedBy: domain.UserProvisionedByWorkloadAccountBFF,
+	}
+	if err := users.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := users.(UserIDRepository).FindByID(ctx, user.Id)
+	if err != nil || stored == nil || stored.ProvisionedBy != domain.UserProvisionedByWorkloadAccountBFF {
+		t.Fatalf("FindByID() = %+v, %v", stored, err)
+	}
+}

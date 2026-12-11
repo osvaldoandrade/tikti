@@ -91,17 +91,25 @@ var (
 type PlatformUpdateGrantPolicy struct {
 	InstallationID        string
 	LicenseInstallationID string
+	// OperatorTenantID is the installation's operator tenant. Installation-scope
+	// roles (MASTER_ADMIN, LICENSE_ADMIN, and WORKLOAD_ADMIN on the
+	// installation's own clusters) are held only by its users. Unset, no
+	// installation-scope role is held by anyone.
+	OperatorTenantID string
 	// BootstrapWorkload is the installation's workload identity, the only
 	// caller of bootstrap grants. Unset, no bootstrap grant is possible.
 	BootstrapWorkload PlatformUpdateBootstrapWorkload
 }
 
 // PlatformUpdateBootstrapWorkload names a Kubernetes ServiceAccount on one
-// trusted workload-identity provider (its operator-configured clusterRef).
+// trusted workload-identity provider (its operator-configured clusterRef),
+// pinned to the ServiceAccount object's UID so that a deleted and recreated
+// ServiceAccount of the same name does not inherit the bootstrap.
 type PlatformUpdateBootstrapWorkload struct {
-	ClusterRef     string
-	Namespace      string
-	ServiceAccount string
+	ClusterRef        string
+	Namespace         string
+	ServiceAccount    string
+	ServiceAccountUID string
 }
 
 // Subject is the ServiceAccount's canonical token subject.
@@ -112,7 +120,8 @@ func (w PlatformUpdateBootstrapWorkload) Subject() string {
 // Valid reports whether the identity is fully and canonically named.
 func (w PlatformUpdateBootstrapWorkload) Valid() bool {
 	parsed, ok := ParseWorkloadSubject(w.Subject())
-	return ok && parsed.Namespace == w.Namespace && parsed.ServiceAccount == w.ServiceAccount && ValidWorkloadClusterRef(w.ClusterRef)
+	return ok && parsed.Namespace == w.Namespace && parsed.ServiceAccount == w.ServiceAccount && ValidWorkloadClusterRef(w.ClusterRef) &&
+		ValidWorkloadObjectUID(w.ServiceAccountUID)
 }
 
 // PlatformUpdateGrantCallerKind is who calls the grant service. Grant writes
@@ -137,8 +146,9 @@ type PlatformUpdateGrantCaller struct {
 }
 
 // AuthorizePlatformUpdateBootstrapCaller admits only the installation's
-// configured workload identity, with a bound (non-legacy) token. A user
-// session, any other workload or an unset policy is refused.
+// configured workload identity, pinned by ServiceAccount UID, with a bound
+// (non-legacy) token: a ServiceAccount UID, a Pod UID and a verified expiry.
+// A user session, any other workload or an unset policy is refused.
 func AuthorizePlatformUpdateBootstrapCaller(policy PlatformUpdateGrantPolicy, caller PlatformUpdateGrantCaller) error {
 	expected := policy.BootstrapWorkload
 	if !policy.Valid() || !expected.Valid() || caller.Kind != PlatformUpdateGrantCallerInstallationWorkload || caller.Workload == nil {
@@ -147,7 +157,8 @@ func AuthorizePlatformUpdateBootstrapCaller(policy PlatformUpdateGrantPolicy, ca
 	workload := *caller.Workload
 	if workload.Subject != expected.Subject() || workload.Namespace != expected.Namespace ||
 		workload.ServiceAccount != expected.ServiceAccount || workload.ClusterRef != expected.ClusterRef ||
-		strings.TrimSpace(workload.ServiceAccountUID) == "" {
+		workload.ServiceAccountUID != expected.ServiceAccountUID ||
+		strings.TrimSpace(workload.PodUID) == "" || workload.ExpiresAt.IsZero() {
 		return ErrPlatformUpdateGrantDenied
 	}
 	return nil
@@ -157,6 +168,25 @@ func AuthorizePlatformUpdateBootstrapCaller(policy PlatformUpdateGrantPolicy, ca
 func (p PlatformUpdateGrantPolicy) Valid() bool {
 	return ValidPlatformUpdateInstallationID(p.InstallationID) &&
 		(p.LicenseInstallationID == "" || ValidPlatformUpdateInstallationID(p.LicenseInstallationID))
+}
+
+// ValidPlatformUpdateOperatorTenantID accepts a tenant ID that can be a user's
+// home tenant: the tenant grammar, never the retired default tenant.
+func ValidPlatformUpdateOperatorTenantID(value string) bool {
+	return platformUpdateTenantPattern.MatchString(value) && value != RetiredDefaultTenantID
+}
+
+// PlatformUpdateInstallationScope reports whether role on cluster is an
+// installation-scope role: MASTER_ADMIN, LICENSE_ADMIN, or WORKLOAD_ADMIN on
+// one of the installation's own clusters.
+func PlatformUpdateInstallationScope(role PlatformUpdateRole, cluster *PlatformUpdateClusterOwner) bool {
+	switch role {
+	case PlatformUpdateRoleMasterAdmin, PlatformUpdateRoleLicenseAdmin:
+		return true
+	case PlatformUpdateRoleWorkloadAdmin:
+		return cluster != nil && cluster.Kind == PlatformUpdateClusterOwnerInstallation
+	}
+	return false
 }
 
 // LicenseAuthority reports whether LICENSE_ADMIN exists on this installation.
@@ -218,12 +248,18 @@ type PlatformUpdateGrantSession struct {
 }
 
 // PlatformUpdateGranteeEligible applies ADR-0031 §1 "The grantee" to the
-// grantee's current user record: an existing, active human principal with no
-// persisted platform-admin authority and, for a tenant's cluster, a member of
-// that tenant. Whether the account is one a workload registered is decided
-// by the caller, which can read tenant roles. Unknown values fail closed.
-func PlatformUpdateGranteeEligible(user *User, principal string, cluster *PlatformUpdateClusterOwner) bool {
+// current user record of a principal that holds or is given role (on cluster,
+// for WORKLOAD_ADMIN): an existing, active human principal with no persisted
+// platform-admin authority; for an installation-scope role, a user of the
+// configured operator tenant; for a tenant's cluster, a user of that tenant.
+// A delegating grantor passes the same rule for the role it delegates from.
+// Whether the account is one a workload registered is decided by the caller,
+// which can read tenant roles. Unknown values fail closed.
+func PlatformUpdateGranteeEligible(policy PlatformUpdateGrantPolicy, user *User, principal string, role PlatformUpdateRole, cluster *PlatformUpdateClusterOwner) bool {
 	if user == nil || !ValidPlatformUpdatePrincipal(principal) || user.Id != principal || user.Status != UserStatusActive {
+		return false
+	}
+	if !ValidPlatformUpdateRole(role) || (role == PlatformUpdateRoleWorkloadAdmin) != (cluster != nil) {
 		return false
 	}
 	// Machine subjects are colon-namespaced (system:serviceaccount:…,
@@ -241,10 +277,16 @@ func PlatformUpdateGranteeEligible(user *User, principal string, cluster *Platfo
 	if user.Role != RoleCompanyAdmin && user.Role != RoleCompanyEmployee {
 		return false
 	}
-	if cluster != nil && cluster.Kind == PlatformUpdateClusterOwnerTenant {
-		return PlatformUpdateUserTenant(user) == cluster.TenantID
+	tenant := PlatformUpdateUserTenant(user)
+	if PlatformUpdateInstallationScope(role, cluster) {
+		// On a shared MASTER (Code) this keeps a customer's user from holding
+		// MASTER authority or the installation's own clusters.
+		return ValidPlatformUpdateOperatorTenantID(policy.OperatorTenantID) && tenant == policy.OperatorTenantID
 	}
-	return true
+	if cluster.Kind == PlatformUpdateClusterOwnerTenant {
+		return tenant != "" && tenant == cluster.TenantID
+	}
+	return false
 }
 
 // PlatformUpdateUserTenant is the user's home tenant (CompanyId), or empty.
@@ -279,6 +321,21 @@ func (s PlatformUpdateGrantSession) platformAuthority() bool {
 func (s PlatformUpdateGrantSession) rewritten() bool {
 	return s.TenantRewritten || s.PrincipalTenantID == "" || s.SessionTenantID == "" ||
 		s.PrincipalTenantID != s.SessionTenantID
+}
+
+// ambiguousTenant reports a session whose authentication names a tid or tver
+// other than the session's own: which one the API verified is unknown.
+func (s PlatformUpdateGrantSession) ambiguousTenant() bool {
+	auth := s.Authentication
+	if auth == nil {
+		return false
+	}
+	var tver int64
+	if s.TenantVersion != nil {
+		tver = *s.TenantVersion
+	}
+	return auth.SessionTenantID != "" && auth.SessionTenantID != s.SessionTenantID ||
+		auth.TenantVersion != nil && *auth.TenantVersion != tver
 }
 
 // PlatformUpdateGrantKey identifies at most one grant.
@@ -396,7 +453,7 @@ func AuthorizePlatformUpdateGrant(policy PlatformUpdateGrantPolicy, req Platform
 	if !ValidPlatformUpdatePrincipal(req.Grantor) || req.Session == nil {
 		return none, ErrPlatformUpdateGrantDenied
 	}
-	if req.Session.rewritten() {
+	if req.Session.rewritten() || req.Session.ambiguousTenant() {
 		return none, ErrPlatformUpdateGrantDenied
 	}
 	// Authority derived from platform-admin never grants. A session that

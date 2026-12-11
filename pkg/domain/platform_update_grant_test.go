@@ -263,28 +263,131 @@ func TestPlatformUpdateGrantNotification(t *testing.T) {
 	}
 }
 
+const testBootstrapSAUID = "9d2f0c1e-0000-4000-8000-00000000000a"
+
+func testBootstrapCaller(identity PlatformUpdateBootstrapWorkload) PlatformUpdateGrantCaller {
+	return PlatformUpdateGrantCaller{Kind: PlatformUpdateGrantCallerInstallationWorkload, Workload: &WorkloadSubject{
+		Subject: identity.Subject(), Namespace: identity.Namespace, ServiceAccount: identity.ServiceAccount, ClusterRef: identity.ClusterRef,
+		ServiceAccountUID: identity.ServiceAccountUID, PodUID: "5c0d7e2a-0000-4000-8000-0000000000b1",
+		ExpiresAt: time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC)}}
+}
+
 func TestPlatformUpdateBootstrapWorkloadIdentity(t *testing.T) {
-	valid := PlatformUpdateBootstrapWorkload{ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"}
+	valid := PlatformUpdateBootstrapWorkload{ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap", ServiceAccountUID: testBootstrapSAUID}
 	if !valid.Valid() || valid.Subject() != "system:serviceaccount:code-foundry:platform-bootstrap" {
 		t.Fatalf("valid identity: %v %q", valid.Valid(), valid.Subject())
 	}
 	for name, identity := range map[string]PlatformUpdateBootstrapWorkload{
 		"unset":                  {},
-		"no cluster":             {Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"},
-		"colon in namespace":     {ClusterRef: "code-master", Namespace: "code-foundry:x", ServiceAccount: "platform-bootstrap"},
-		"colon in account":       {ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "a:b"},
-		"uppercase namespace":    {ClusterRef: "code-master", Namespace: "Code", ServiceAccount: "platform-bootstrap"},
-		"invalid cluster ref":    {ClusterRef: "Code Master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"},
-		"padded service account": {ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: " platform-bootstrap"},
+		"no ServiceAccount UID":  {ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap"},
+		"no cluster":             {Namespace: "code-foundry", ServiceAccount: "platform-bootstrap", ServiceAccountUID: testBootstrapSAUID},
+		"colon in namespace":     {ClusterRef: "code-master", Namespace: "code-foundry:x", ServiceAccount: "platform-bootstrap", ServiceAccountUID: testBootstrapSAUID},
+		"colon in account":       {ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: "a:b", ServiceAccountUID: testBootstrapSAUID},
+		"uppercase namespace":    {ClusterRef: "code-master", Namespace: "Code", ServiceAccount: "platform-bootstrap", ServiceAccountUID: testBootstrapSAUID},
+		"invalid cluster ref":    {ClusterRef: "Code Master", Namespace: "code-foundry", ServiceAccount: "platform-bootstrap", ServiceAccountUID: testBootstrapSAUID},
+		"padded service account": {ClusterRef: "code-master", Namespace: "code-foundry", ServiceAccount: " platform-bootstrap", ServiceAccountUID: testBootstrapSAUID},
 	} {
 		if identity.Valid() {
 			t.Fatalf("%s: accepted %+v", name, identity)
 		}
 		policy := PlatformUpdateGrantPolicy{InstallationID: "code", BootstrapWorkload: identity}
-		caller := PlatformUpdateGrantCaller{Kind: PlatformUpdateGrantCallerInstallationWorkload, Workload: &WorkloadSubject{
-			Subject: identity.Subject(), Namespace: identity.Namespace, ServiceAccount: identity.ServiceAccount, ClusterRef: identity.ClusterRef, ServiceAccountUID: "uid"}}
-		if err := AuthorizePlatformUpdateBootstrapCaller(policy, caller); err == nil {
+		if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(identity)); err == nil {
 			t.Fatalf("%s: bootstrap caller admitted", name)
+		}
+	}
+
+	// The caller must be the pinned ServiceAccount object with a bound token:
+	// ServiceAccount UID, Pod UID and a verified expiry.
+	policy := PlatformUpdateGrantPolicy{InstallationID: "code", BootstrapWorkload: valid}
+	if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(valid)); err != nil {
+		t.Fatalf("pinned bound caller refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*WorkloadSubject){
+		"recreated ServiceAccount": func(w *WorkloadSubject) { w.ServiceAccountUID = "9d2f0c1e-0000-4000-8000-00000000000b" },
+		"no ServiceAccount UID":    func(w *WorkloadSubject) { w.ServiceAccountUID = "" },
+		"no Pod UID":               func(w *WorkloadSubject) { w.PodUID = "" },
+		"blank Pod UID":            func(w *WorkloadSubject) { w.PodUID = " " },
+		"no expiry":                func(w *WorkloadSubject) { w.ExpiresAt = time.Time{} },
+	} {
+		caller := testBootstrapCaller(valid)
+		mutate(caller.Workload)
+		if err := AuthorizePlatformUpdateBootstrapCaller(policy, caller); !errors.Is(err, ErrPlatformUpdateGrantDenied) {
+			t.Fatalf("%s: bootstrap caller error = %v", name, err)
+		}
+	}
+}
+
+// ADR-0031 §1 "Installation-scope roles": MASTER_ADMIN, LICENSE_ADMIN and
+// WORKLOAD_ADMIN on the installation's own clusters are held only by users of
+// the configured operator tenant; a tenant's cluster by users of its tenant.
+func TestPlatformUpdateGranteeEligibleBindsInstallationScopeToTheOperatorTenant(t *testing.T) {
+	policy := testGrantPolicy()
+	policy.OperatorTenantID = testPlatformTenantHome
+	user := func(tenant *string) *User {
+		return &User{Id: testGrantee, Status: UserStatusActive, Role: RoleCompanyEmployee, AuthSource: AuthSourcePassword, CompanyId: tenant}
+	}
+	operator, customer, retired := testPlatformTenantHome, testTenantID, RetiredDefaultTenantID
+	for _, test := range []struct {
+		name    string
+		policy  PlatformUpdateGrantPolicy
+		tenant  *string
+		role    PlatformUpdateRole
+		cluster *PlatformUpdateClusterOwner
+		want    bool
+	}{
+		{"MASTER_ADMIN, operator user", policy, &operator, PlatformUpdateRoleMasterAdmin, nil, true},
+		{"LICENSE_ADMIN, operator user", policy, &operator, PlatformUpdateRoleLicenseAdmin, nil, true},
+		{"own cluster, operator user", policy, &operator, PlatformUpdateRoleWorkloadAdmin, installationCluster(), true},
+		{"tenant cluster, tenant user", policy, &customer, PlatformUpdateRoleWorkloadAdmin, tenantCluster(), true},
+		{"MASTER_ADMIN, customer user", policy, &customer, PlatformUpdateRoleMasterAdmin, nil, false},
+		{"LICENSE_ADMIN, customer user", policy, &customer, PlatformUpdateRoleLicenseAdmin, nil, false},
+		{"own cluster, customer user", policy, &customer, PlatformUpdateRoleWorkloadAdmin, installationCluster(), false},
+		{"tenant cluster, operator user", policy, &operator, PlatformUpdateRoleWorkloadAdmin, tenantCluster(), false},
+		{"MASTER_ADMIN, no tenant", policy, nil, PlatformUpdateRoleMasterAdmin, nil, false},
+		{"MASTER_ADMIN, retired default tenant", PlatformUpdateGrantPolicy{InstallationID: testCodeInstallation, OperatorTenantID: RetiredDefaultTenantID}, &retired, PlatformUpdateRoleMasterAdmin, nil, false},
+		{"MASTER_ADMIN, operator tenant unset", testGrantPolicy(), &operator, PlatformUpdateRoleMasterAdmin, nil, false},
+		{"own cluster, operator tenant unset", testGrantPolicy(), &operator, PlatformUpdateRoleWorkloadAdmin, installationCluster(), false},
+		{"tenant cluster, operator tenant unset", testGrantPolicy(), &customer, PlatformUpdateRoleWorkloadAdmin, tenantCluster(), true},
+		{"WORKLOAD_ADMIN without a cluster", policy, &operator, PlatformUpdateRoleWorkloadAdmin, nil, false},
+		{"MASTER_ADMIN with a cluster", policy, &operator, PlatformUpdateRoleMasterAdmin, installationCluster(), false},
+		{"unknown role", policy, &operator, "ROOT", nil, false},
+		{"unknown owner kind", policy, &operator, PlatformUpdateRoleWorkloadAdmin, &PlatformUpdateClusterOwner{Kind: "other"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := PlatformUpdateGranteeEligible(test.policy, user(test.tenant), testGrantee, test.role, test.cluster); got != test.want {
+				t.Fatalf("PlatformUpdateGranteeEligible() = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
+
+// A grant session's authentication may repeat the session's tid and tver,
+// never contradict them.
+func TestPlatformUpdateGrantSessionTenantMustAgree(t *testing.T) {
+	version, other := int64(2), int64(3)
+	request := func(mutate func(*PlatformUpdateGrantSession)) PlatformUpdateGrantRequest {
+		s := session(testPlatformTenantHome)
+		s.TenantVersion = &version
+		s.Authentication = &PlatformUpdateAuthentication{}
+		mutate(s)
+		return PlatformUpdateGrantRequest{Principal: testGrantee, Role: PlatformUpdateRoleMasterAdmin, Scope: testCodeInstallation,
+			Basis: PlatformUpdateGrantBasisDelegated, Grantor: testDelegatedGrantor, Session: s}
+	}
+	for name, test := range map[string]struct {
+		mutate func(*PlatformUpdateGrantSession)
+		ok     bool
+	}{
+		"omitted": {func(*PlatformUpdateGrantSession) {}, true},
+		"repeated": {func(s *PlatformUpdateGrantSession) {
+			s.Authentication.SessionTenantID, s.Authentication.TenantVersion = testPlatformTenantHome, &version
+		}, true},
+		"another tenant":       {func(s *PlatformUpdateGrantSession) { s.Authentication.SessionTenantID = testTenantID }, false},
+		"another tver":         {func(s *PlatformUpdateGrantSession) { s.Authentication.TenantVersion = &other }, false},
+		"tver against missing": {func(s *PlatformUpdateGrantSession) { s.TenantVersion = nil; s.Authentication.TenantVersion = &version }, false},
+	} {
+		_, err := AuthorizePlatformUpdateGrant(testGrantPolicy(), request(test.mutate))
+		if (err == nil) != test.ok {
+			t.Fatalf("%s: error = %v, want ok %v", name, err, test.ok)
 		}
 	}
 }

@@ -82,7 +82,16 @@ type User struct {
 	// PasswordChangeRequired prevents administrator-supplied temporary
 	// credentials from creating a normal session before rotation.
 	PasswordChangeRequired bool `json:"passwordChangeRequired,omitempty"`
+	// ProvisionedBy marks a user that a Tikti component created on behalf of
+	// a workload, never a human (UserProvisionedByWorkloadAccountBFF). It is
+	// set only by server code at creation; no request binds it. Empty for
+	// every other user, including workload accounts created before it existed.
+	ProvisionedBy string `json:"provisionedBy,omitempty"`
 }
+
+// UserProvisionedByWorkloadAccountBFF marks a user the workload account BFF
+// registered for a workload.
+const UserProvisionedByWorkloadAccountBFF = "workload-account-bff"
 
 // SignInReq represents the password-based sign-in payload.
 type SignInReq struct {

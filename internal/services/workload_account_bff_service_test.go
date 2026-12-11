@@ -171,6 +171,7 @@ func TestWorkloadAccountBFFRegistersAndReplaysExactTenantMembership(t *testing.T
 	}
 	if users.created.CompanyId == nil || *users.created.CompanyId != "bereia" ||
 		users.created.Role != domain.RoleCompanyEmployee || users.created.AuthSource != domain.AuthSourcePassword ||
+		users.created.ProvisionedBy != domain.UserProvisionedByWorkloadAccountBFF ||
 		bcrypt.CompareHashAndPassword([]byte(users.created.Password), []byte(request.Password)) != nil {
 		t.Fatalf("stored user = %#v", users.created)
 	}

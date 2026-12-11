@@ -53,12 +53,35 @@ func (p PlatformUpdateFreshAuthenticationPolicy) Valid() bool {
 }
 
 // PlatformUpdateAuthentication is what the API presents from the bearer it
-// verified: the sid and ver claims. Both are required.
+// verified: the sid and ver claims, both required, and the tid and tver
+// claims. A lookup requires SessionTenantID; inside a grant request the
+// session carries tid and tver, and these fields, when set, must agree.
 type PlatformUpdateAuthentication struct {
 	SessionID string `json:"sessionId"`
 	// TokenVersion is the bearer's ver claim. A pointer, so that an omitted
 	// value is refused rather than read as version 0.
 	TokenVersion *int `json:"tokenVersion"`
+	// SessionTenantID is the bearer's tid claim as the API received it.
+	SessionTenantID string `json:"sessionTenantId,omitempty"`
+	// TenantVersion is the bearer's tver claim for SessionTenantID. As
+	// everywhere in Tikti (docs/iam/04), a missing tver reads as 0; it must
+	// equal the principal's current tenant version for that tenant.
+	TenantVersion *int64 `json:"tenantVersion,omitempty"`
+}
+
+// PresentedTenantVersion is the tver to compare: a missing value is 0.
+func (a *PlatformUpdateAuthentication) PresentedTenantVersion() int64 {
+	if a == nil || a.TenantVersion == nil {
+		return 0
+	}
+	return *a.TenantVersion
+}
+
+// ValidLookupTenant reports whether a lookup's authentication names the
+// session tenant its tver belongs to.
+func (a *PlatformUpdateAuthentication) ValidLookupTenant() bool {
+	return a != nil && platformUpdateTenantPattern.MatchString(a.SessionTenantID) &&
+		(a.TenantVersion == nil || *a.TenantVersion >= 0)
 }
 
 // Valid reports whether the presented authentication is well formed.

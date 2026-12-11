@@ -18,6 +18,10 @@ type PlatformUpdateGrantsConfig struct {
 	// LicenseInstallationID names Code's installation. LICENSE_ADMIN exists
 	// only where it equals InstallationID; empty disables LICENSE_ADMIN.
 	LicenseInstallationID string `yaml:"licenseInstallationId"`
+	// OperatorTenantID is the installation's operator tenant: only its users
+	// hold MASTER_ADMIN, LICENSE_ADMIN and WORKLOAD_ADMIN on the
+	// installation's own clusters. Required when enabled.
+	OperatorTenantID string `yaml:"operatorTenantId"`
 	// FreshAuthentication is the recent-authentication proof required for
 	// grant writes, and for apply, rollback and license changes through the
 	// lookup (ADR-0031 §1 "Fresh sessions").
@@ -30,15 +34,17 @@ type PlatformUpdateGrantsConfig struct {
 
 // PlatformUpdateBootstrapWorkloadConfig names the bootstrap ServiceAccount.
 // ClusterRef is the operator-configured clusterRef of the provider whose
-// projected tokens prove it.
+// projected tokens prove it; ServiceAccountUID pins the ServiceAccount object.
 type PlatformUpdateBootstrapWorkloadConfig struct {
-	ClusterRef     string `yaml:"clusterRef"`
-	Namespace      string `yaml:"namespace"`
-	ServiceAccount string `yaml:"serviceAccount"`
+	ClusterRef        string `yaml:"clusterRef"`
+	Namespace         string `yaml:"namespace"`
+	ServiceAccount    string `yaml:"serviceAccount"`
+	ServiceAccountUID string `yaml:"serviceAccountUid"`
 }
 
 func (w PlatformUpdateBootstrapWorkloadConfig) domain() domain.PlatformUpdateBootstrapWorkload {
-	return domain.PlatformUpdateBootstrapWorkload{ClusterRef: w.ClusterRef, Namespace: w.Namespace, ServiceAccount: w.ServiceAccount}
+	return domain.PlatformUpdateBootstrapWorkload{ClusterRef: w.ClusterRef, Namespace: w.Namespace, ServiceAccount: w.ServiceAccount,
+		ServiceAccountUID: w.ServiceAccountUID}
 }
 
 // PlatformUpdateFreshAuthenticationConfig sets the window and the factor.
@@ -63,7 +69,7 @@ func (c PlatformUpdateGrantsConfig) FreshAuthenticationPolicy() domain.PlatformU
 // Policy returns the domain policy. It carries no secret.
 func (c PlatformUpdateGrantsConfig) Policy() domain.PlatformUpdateGrantPolicy {
 	return domain.PlatformUpdateGrantPolicy{InstallationID: c.InstallationID, LicenseInstallationID: c.LicenseInstallationID,
-		BootstrapWorkload: c.BootstrapWorkload.domain()}
+		OperatorTenantID: c.OperatorTenantID, BootstrapWorkload: c.BootstrapWorkload.domain()}
 }
 
 // ValidatePlatformUpdateGrants refuses an enabled policy that cannot
@@ -87,14 +93,20 @@ func (c *Config) ValidatePlatformUpdateGrants() error {
 	if grants.LicenseInstallationID != "" && !domain.ValidPlatformUpdateInstallationID(grants.LicenseInstallationID) {
 		return fmt.Errorf("platformUpdateGrants.licenseInstallationId must be a lowercase installation ID")
 	}
+	if grants.OperatorTenantID != "" && !domain.ValidPlatformUpdateOperatorTenantID(grants.OperatorTenantID) {
+		return fmt.Errorf("platformUpdateGrants.operatorTenantId must be a tenant ID other than the retired default tenant")
+	}
 	if grants.BootstrapWorkload != (PlatformUpdateBootstrapWorkloadConfig{}) && !grants.BootstrapWorkload.domain().Valid() {
-		return fmt.Errorf("platformUpdateGrants.bootstrapWorkload requires a valid clusterRef, namespace and serviceAccount")
+		return fmt.Errorf("platformUpdateGrants.bootstrapWorkload requires a valid clusterRef, namespace, serviceAccount and serviceAccountUid")
 	}
 	if !grants.Enabled {
 		return nil
 	}
 	if !grants.Policy().Valid() {
 		return fmt.Errorf("platformUpdateGrants.enabled requires installationId")
+	}
+	if grants.OperatorTenantID == "" {
+		return fmt.Errorf("platformUpdateGrants.enabled requires operatorTenantId")
 	}
 	if !grants.BootstrapWorkload.domain().Valid() {
 		return fmt.Errorf("platformUpdateGrants.enabled requires bootstrapWorkload")

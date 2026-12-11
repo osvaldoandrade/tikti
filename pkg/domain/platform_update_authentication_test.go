@@ -103,3 +103,31 @@ func TestPlatformUpdateFreshAuthentication(t *testing.T) {
 		t.Fatalf("replica clock skew refused: %v", err)
 	}
 }
+
+// A lookup's authentication names the tid its tver belongs to; a missing tver
+// reads as 0, as everywhere in Tikti (docs/iam/04).
+func TestPlatformUpdateAuthenticationLookupTenant(t *testing.T) {
+	var none *PlatformUpdateAuthentication
+	if none.ValidLookupTenant() || none.PresentedTenantVersion() != 0 {
+		t.Fatal("nil authentication names a tenant")
+	}
+	three, negative := int64(3), int64(-1)
+	for name, test := range map[string]struct {
+		auth PlatformUpdateAuthentication
+		ok   bool
+		tver int64
+	}{
+		"tid, no tver":  {PlatformUpdateAuthentication{SessionTenantID: "codecompany"}, true, 0},
+		"tid and tver":  {PlatformUpdateAuthentication{SessionTenantID: "codecompany", TenantVersion: &three}, true, 3},
+		"no tid":        {PlatformUpdateAuthentication{TenantVersion: &three}, false, 3},
+		"malformed tid": {PlatformUpdateAuthentication{SessionTenantID: "code company"}, false, 0},
+		"negative tver": {PlatformUpdateAuthentication{SessionTenantID: "codecompany", TenantVersion: &negative}, false, -1},
+	} {
+		if got := test.auth.ValidLookupTenant(); got != test.ok {
+			t.Fatalf("%s: ValidLookupTenant() = %v", name, got)
+		}
+		if got := test.auth.PresentedTenantVersion(); got != test.tver {
+			t.Fatalf("%s: PresentedTenantVersion() = %d", name, got)
+		}
+	}
+}

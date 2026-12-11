@@ -55,11 +55,13 @@ the composition-root wiring and the delivery of notifications (see
   | `tenantRewritten` | true when the API substituted the tenant |
   | `platformPrivilege` | the token's `tikti_platform_privilege`, verbatim, or empty |
   | `scopes` | the token's `scope`, split on spaces, verbatim |
-  | `authentication` | the token's `sid` and `ver` (see [Recent authentication](#recent-authentication)) |
+  | `authentication` | the token's `sid` and `ver` (see [Recent authentication](#recent-authentication)); its `sessionTenantId` and `tenantVersion` may repeat `tid` and `tver` and must not contradict them |
   | `tenantVersion` | the token's `tver`, or absent (read as 0, as in docs/iam/04) |
 
   The session counts as rewritten, and the grant is refused, when
-  `tenantRewritten` is true, either tenant is empty, or they differ.
+  `tenantRewritten` is true, either tenant is empty, or they differ. It is
+  also refused when `authentication` names another tenant or `tver` than the
+  session: which one the API verified would be ambiguous.
 - **The grantor's tenant.** `principalTenantId` must be the grantor's current
   home tenant (`companyId`), and `tenantVersion` its current `tver` for
   `sessionTenantId`. A tenant-scoped revocation since the token was issued
@@ -69,25 +71,53 @@ the composition-root wiring and the delivery of notifications (see
   - it exists and is `ACTIVE`;
   - it is a human principal: a user record whose subject is not a machine
     subject (`system:serviceaccount:…`, `apikey:…`), whose `authSource` is
-    password or SAML, and which is not a workload account (it does not hold a
-    configured workload-account broker's registration role in the broker's
-    tenant);
+    password or SAML, and which is not a workload account (it carries no
+    provisioning marker and does not hold a configured workload-account
+    broker's registration role in the broker's tenant);
   - it has no persisted platform-admin authority: its role is
     `COMPANY_ADMIN` or `COMPANY_EMPLOYEE`, never `ADMIN` or an unknown value;
+  - for an installation-scope role (MASTER_ADMIN, LICENSE_ADMIN, or
+    WORKLOAD_ADMIN on one of the installation's own clusters), its
+    `companyId` is the configured operator tenant (`operatorTenantId`);
   - for a tenant's cluster, its `companyId` is the cluster owner's tenant ID.
 
   A missing record is a refusal; a user-store or role-read failure, or a
   service built without the workload-account check, is unavailable. These
   refusals are checked before recent authentication, so step-up is never
   offered for a grant that would be refused.
+- **Installation-scope roles belong to the operator tenant** (ADR-0031 §1).
+  MASTER_ADMIN, LICENSE_ADMIN and WORKLOAD_ADMIN on the installation's own
+  clusters are held only by users whose home tenant is `operatorTenantId`.
+  This is checked at bootstrap, at grant time (grantee and delegating
+  grantor) and at every lookup. On Code's shared MASTER it keeps a customer's
+  user from holding MASTER authority. Without `operatorTenantId` nobody holds
+  an installation-scope role, and a change of `operatorTenantId` leaves the
+  grants of the former operator tenant's users without effect. The retired
+  `default` tenant is never an operator tenant.
+- **Delegating grantors** (ADR-0031 §1) pass the grantee rules at the moment
+  they delegate, for the role they delegate from: a MASTER_ADMIN or
+  LICENSE_ADMIN grantor (including a MASTER_ADMIN granting WORKLOAD_ADMIN on
+  an installation cluster) must be an eligible holder of that installation
+  role, a tenant cluster's WORKLOAD_ADMIN an eligible holder in the cluster's
+  tenant. An `ADMIN`, a workload account, an inactive user or a user outside
+  the tenant does not delegate, even while its entitling grant is stored.
+  For `attach` the grantor is the grantee.
+- **Workload accounts.** The workload account BFF stores a provisioning
+  marker (`provisionedBy: workload-account-bff`) on the users it creates, and
+  the check reads it first; any marker value counts. Accounts created before
+  the marker existed are still recognized by the fallback: holding a
+  configured broker's registration role in the broker's tenant.
 - **Bootstrap** is callable only by the installation's workload identity,
   never by a user session (ADR-0031 §1). The service has two entry points
   with an explicit caller type: `Grant`, for a user's verified session,
   refuses the `bootstrap` basis; `Bootstrap` takes a
   `PlatformUpdateGrantCaller` of kind `installation-workload` whose verified
   projected-token identity must be exactly `bootstrapWorkload` (cluster ref,
-  namespace, ServiceAccount and subject) from a bound token (a ServiceAccount
-  UID is present). A caller of kind `user-session`, any other workload, or an
+  namespace, ServiceAccount and subject), pinned to the configured
+  ServiceAccount UID (`serviceAccountUid`), so a deleted and recreated
+  ServiceAccount of the same name does not inherit it. The token must be
+  bound: the verifier reported a ServiceAccount UID, a Pod UID and an expiry.
+  A caller of kind `user-session`, any other workload, a legacy token, or an
   installation without `bootstrapWorkload` is refused. A bootstrap request
   still carries no session and only the reserved grantor
   `@installation-bootstrap`, which is outside the principal grammar, names an
@@ -96,6 +126,13 @@ the composition-root wiring and the delivery of notifications (see
   (installation ID, owner kind, tenant ID and UID, attaching principal). A
   delegated grant must name the same owner as its grantor's record, so a
   recreated tenant (new UID) or a changed owner invalidates delegation.
+- **The API must send the live Tenant UID.** Tikti cannot verify on its own
+  that a tenant was recreated: it compares the `tenantUid` the API sends in
+  `cluster` (a grant request's `req.Cluster` and every WORKLOAD_ADMIN lookup)
+  with the one the grant recorded. The API must therefore read the Tenant
+  object's current UID at the time of the call and send it, never a cached,
+  recorded or Cluster-copied value; otherwise a grant on a deleted tenant
+  would carry over to a recreated tenant of the same name.
 - **Records.** A stored record that does not decode strictly, disagrees with
   its key, or no longer validates under the current policy is never
   authority.
@@ -176,6 +213,7 @@ changes. CFP-121 also requires it for every grant write except bootstrap.
 | `amr` contains `mfa`, unless `allowSingleFactor` | the session's `amr` |
 | the bearer's `ver` equals the user's current token version | user record |
 | the user is `ACTIVE` | user record |
+| the bearer's `tver` for its `tid` equals the user's current tenant version | session registry |
 
 - **Why not `iat` or `auth_time`.** Tokens carry no `auth_time`, and a refresh
   (docs/iam/05) re-signs the idToken with a new `iat` under the same session.
@@ -199,7 +237,8 @@ changes. CFP-121 also requires it for every grant write except bootstrap.
 - **Federated sessions.** SAML (`amr ["saml"]`) and OIDC
   (`["fed","oidc"]`) sessions never satisfy the MFA requirement in Phase 1.
 
-**Grant writes.** The grantor's session carries `authentication`. A failure
+**Grant writes.** The grantor's session carries `authentication`, and its
+`tid` and `tver` are the session's `sessionTenantId` and `tenantVersion`. A failure
 the principal can cure by signing in again is `ErrPlatformUpdateStepUpRequired`;
 an inactive user is denied; a registry or user-store failure, or a service
 built without the proof, is unavailable.
@@ -217,31 +256,38 @@ deleting them removes only these grants.
 The wire format is `docs/openapi/platform-update-grants.yaml`.
 - **Input:** `version`, `principal`, `role`, `scope`; `cluster`, required
   for WORKLOAD_ADMIN and forbidden otherwise; and optionally `authentication`
-  (`sessionId`, `tokenVersion`: the bearer's `sid` and `ver`).
+  (`sessionId`, `tokenVersion`, `sessionTenantId` and `tenantVersion`: the
+  bearer's `sid`, `ver`, `tid` and `tver`). In a lookup, `sessionTenantId` is
+  required with `authentication`; `tenantVersion` is absent when the token has
+  no `tver` (read as 0).
 - **Live owner.** `cluster` is the cluster's current owner as the API reads it
   from the Cluster's `spec.owner` (cluster UID, kind, installation ID and, for
   a tenant's cluster, tenant ID, tenant UID and attaching principal). It must
   equal the owner snapshot recorded on the grant, field for field. A recreated
   tenant (new UID), a re-attached cluster or a changed owner kind leaves the
-  grant without effect.
+  grant without effect, provided the API sends the live Tenant UID (see
+  Invariants, "The API must send the live Tenant UID").
 - **Live principal.** Every lookup, with or without `authentication`, reads the
   principal's user record and re-applies the grant-time grantee rules
   (Invariants, "The grantee") through the same code path, so the two cannot
   diverge (ADR-0031 §1: platform-admin authority can neither grant nor hold).
   The principal must exist, be `ACTIVE` and human (not a machine subject, a
   non-password/SAML `authSource` or a workload account), hold the role
-  `COMPANY_ADMIN` or `COMPANY_EMPLOYEE` (never `ADMIN`, empty or unknown) and,
-  for WORKLOAD_ADMIN on a tenant's cluster, have `companyId` equal to the
-  tenant ID the grant recorded. A holder later promoted to platform-admin,
-  moved to another tenant or whose role is emptied is not granted. So is a
+  `COMPANY_ADMIN` or `COMPANY_EMPLOYEE` (never `ADMIN`, empty or unknown) and
+  have the right `companyId`: the operator tenant for an installation-scope
+  role, the tenant ID the grant recorded for WORKLOAD_ADMIN on a tenant's
+  cluster. A holder later promoted to platform-admin, moved out of the
+  operator tenant or to another tenant, or whose role is emptied is not
+  granted. So is a
   principal whose record or workload-account check cannot be read, or a
   service built without that check.
 - **Output:** `version` and `granted`, plus `grantId` and `grantor` when it is
   granted, and `authenticatedAt` when the request carried authentication.
 - With `authentication`, `granted` also requires
-  [recent authentication](#recent-authentication). If the grant is valid and
-  only that proof fails, the answer is `granted: false` with
-  `stepUpRequired: true`. `stepUpRequired` is never set without a valid grant,
+  [recent authentication](#recent-authentication), including the same `tver`
+  rule as a grant write: the bearer's `tver` for `sessionTenantId` must equal
+  the principal's current tenant version. If the grant is valid and only that
+  proof fails, the answer is `granted: false` with `stepUpRequired: true`. `stepUpRequired` is never set without a valid grant,
   nor when the proof failed for another reason (inactive user, unavailable
   registry, proof not configured). The field is additive and the route is
   unregistered, so the version stays `v1`.
@@ -259,8 +305,9 @@ ID or grantor:
 - a 2-second timeout;
 - a cancelled caller;
 - a panic;
-- with `authentication`: any failure of the proof (with `stepUpRequired` only
-  as described above).
+- with `authentication`: a missing or malformed `sessionTenantId`, an
+  unreadable tenant version, or any failure of the proof (with
+  `stepUpRequired` only as described above).
 
 The caller must also treat any non-200 answer, or a body it cannot decode, as
 "not granted".
@@ -283,6 +330,7 @@ platformUpdateGrants:
   enabled: false                 # reserved for the Phase 2 routes
   installationId: code           # the only MASTER_ADMIN scope
   licenseInstallationId: code    # Code's installation; LICENSE_ADMIN exists only where it equals installationId
+  operatorTenantId: codecompany  # the only home tenant of MASTER_ADMIN, LICENSE_ADMIN and installation-cluster WORKLOAD_ADMIN
   freshAuthentication:
     maxAgeSeconds: 900           # 60..3600
     allowSingleFactor: false     # true drops the MFA requirement
@@ -290,12 +338,15 @@ platformUpdateGrants:
     clusterRef: code-master      # the trusted workload-identity provider's clusterRef
     namespace: code-foundry
     serviceAccount: platform-bootstrap
+    serviceAccountUid: 9d2f0c1e-0000-4000-8000-00000000000a  # the ServiceAccount object's UID
 ```
 
-Identifiers, the window and `bootstrapWorkload` are validated at startup even
+Identifiers, the window, `operatorTenantId` (never the retired `default`
+tenant) and `bootstrapWorkload` (all four fields) are validated at startup even
 while the feature is disabled. `enabled: true` requires `installationId`,
-`bootstrapWorkload`, `iam.audit.enabled`, `iam.sessions.enabled` and, unless
-`allowSingleFactor` is true, `iam.mfa.enabled`.
+`operatorTenantId`, `bootstrapWorkload`, `iam.audit.enabled`,
+`iam.sessions.enabled` and, unless `allowSingleFactor` is true,
+`iam.mfa.enabled`.
 
 ## Access reviews
 
@@ -319,9 +370,10 @@ these grants, so they are not a reviewable entitlement in Phase 1:
   `newAuditSink` as the trail (the log line as a mirror), the session
   registry, the user repository and `NewPlatformUpdateWorkloadAccountReader`
   over the configured workload-account brokers and the identity directory.
-- The API client: forward `tikti_platform_privilege`, `scope`, `sid` and `ver`
-  verbatim; send the cluster's current `spec.owner` on every WORKLOAD_ADMIN
-  lookup; send `authentication` on apply, rollback and license changes; map
+- The API client: forward `tikti_platform_privilege`, `scope`, `sid`, `ver`,
+  `tid` and `tver` verbatim; send the cluster's current `spec.owner`, with the
+  live Tenant object's UID, on every grant and WORKLOAD_ADMIN lookup; send
+  `authentication` on apply, rollback and license changes; map
   `stepUpRequired` to a step-up prompt in the CLI and Console.
 - Grant revocation, audited write-ahead like creation.
 - Platform update grants as a reviewable entitlement: a review catalog over

@@ -377,6 +377,24 @@ func TestPlatformUpdateGrantChecksTheGranteeAndTheGrantor(t *testing.T) {
 			f.auth.users = map[string]*domain.User{"operator": user("operator", func(u *domain.User) { u.CompanyId = nil })}
 		}, domain.ErrPlatformUpdateGrantDenied},
 		{"grantor deleted", master, "target", func(f *pugFixture) { f.auth.missingUsers = map[string]bool{"operator": true} }, domain.ErrPlatformUpdateGrantDenied},
+		// A delegating grantor passes the grantee rules when it delegates,
+		// although it still holds the entitling grant.
+		{"platform-admin grantor", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"operator": user("operator", func(u *domain.User) { u.Role = domain.RoleAdmin })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"workload-account grantor", master, "target", func(f *pugFixture) { f.auth.workloadAccounts = map[string]bool{"operator": true} }, domain.ErrPlatformUpdateGrantDenied},
+		{"machine auth source grantor", master, "target", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"operator": user("operator", func(u *domain.User) { u.AuthSource = "service-account" })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"grantor workload-account check down", master, "target", func(f *pugFixture) {
+			f.auth.workloadAccountErr = errors.New("down")
+		}, domain.ErrPlatformUpdateGrantUnavailable},
+		{"platform-admin grantor of a tenant's cluster", tenantCluster, "tenant-ops", func(f *pugFixture) {
+			f.auth.users = map[string]*domain.User{"attacher": user("attacher", func(u *domain.User) { u.Role = domain.RoleAdmin; u.CompanyId = ptrString(pugTenant) })}
+		}, domain.ErrPlatformUpdateGrantDenied},
+		{"workload-account grantor of a tenant's cluster", tenantCluster, "tenant-ops", func(f *pugFixture) {
+			f.auth.workloadAccounts = map[string]bool{"attacher": true}
+		}, domain.ErrPlatformUpdateGrantDenied},
 		{"tenant sessions revoked since the token", master, "target", func(f *pugFixture) {
 			f.auth.tenantVersions = map[string]int64{"operator/" + pugOperatorHome: 1}
 		}, domain.ErrPlatformUpdateStepUpRequired},
@@ -453,6 +471,24 @@ func TestPlatformUpdateWorkloadAccountReader(t *testing.T) {
 	if _, err := NewPlatformUpdateWorkloadAccountReader(brokers, pugTenantRoles{err: errors.New("down")}).WorkloadAccount(ctx, account); err == nil {
 		t.Fatal("role reader failure must fail closed")
 	}
+
+	// The provisioning marker is read first: it needs neither a configured
+	// broker nor a role reader, so an account stays a workload account after
+	// its broker is removed from configuration or loses its role. Any marker
+	// value fails closed.
+	for _, marker := range []string{domain.UserProvisionedByWorkloadAccountBFF, "some-future-provisioner"} {
+		marked := &domain.User{Id: "u-2", ProvisionedBy: marker}
+		for name, reader := range map[string]PlatformUpdateWorkloadAccountReader{
+			"no brokers":              NewPlatformUpdateWorkloadAccountReader(nil, nil),
+			"brokers, no role reader": NewPlatformUpdateWorkloadAccountReader(brokers, nil),
+			"role reader down":        NewPlatformUpdateWorkloadAccountReader(brokers, pugTenantRoles{err: errors.New("down")}),
+			"role not held":           NewPlatformUpdateWorkloadAccountReader(brokers, roles),
+		} {
+			if got, err := reader.WorkloadAccount(ctx, marked); !got || err != nil {
+				t.Fatalf("marker %q, %s = %v, %v", marker, name, got, err)
+			}
+		}
+	}
 }
 
 // ADR-0031 §1 "Bootstrap": only the installation's workload identity may call
@@ -497,7 +533,12 @@ func TestPlatformUpdateBootstrapOnlyByTheInstallationWorkload(t *testing.T) {
 		"subject disagrees": caller(func(c *domain.PlatformUpdateGrantCaller) {
 			c.Workload.Subject = "system:serviceaccount:workload-bereia:api"
 		}),
-		"legacy unbound token":       caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ServiceAccountUID = "" }),
+		"legacy unbound token": caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ServiceAccountUID = "" }),
+		"recreated ServiceAccount": caller(func(c *domain.PlatformUpdateGrantCaller) {
+			c.Workload.ServiceAccountUID = "9d2f0c1e-0000-4000-8000-00000000000b"
+		}),
+		"token without a Pod":        caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.PodUID = "" }),
+		"token without an expiry":    caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ExpiresAt = time.Time{} }),
 		"tenant workload, same name": caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ClusterRef = "tenant-cluster" }),
 	} {
 		f.audit.events = nil
@@ -681,5 +722,170 @@ func TestPlatformUpdateGrantConcurrentCreatesOnOneScope(t *testing.T) {
 	holders, err = f.client.SMembers(ctx, "platformUpdateGrants:v1:scope:MASTER_ADMIN/"+pugInstallation).Result()
 	if err != nil || len(holders) != 1+writers/2 {
 		t.Fatalf("MASTER_ADMIN holders after delegation = %v, %v", holders, err)
+	}
+}
+
+// ADR-0031 §1 "Installation-scope roles": MASTER_ADMIN, LICENSE_ADMIN and
+// WORKLOAD_ADMIN on the installation's own clusters are held only by users of
+// the operator tenant, checked at bootstrap, at grant time (grantee and
+// delegating grantor) and at every lookup. On Code's shared MASTER, a
+// customer's user never holds MASTER authority.
+func TestPlatformUpdateInstallationScopeRolesBelongToTheOperatorTenant(t *testing.T) {
+	ctx := context.Background()
+	customer := func(id string) *domain.User {
+		return &domain.User{Id: id, Status: domain.UserStatusActive, TokenVersion: 2, Role: domain.RoleCompanyAdmin,
+			AuthSource: domain.AuthSourcePassword, CompanyId: ptrString(pugTenant)}
+	}
+	written := func(f pugFixture, principal string, role domain.PlatformUpdateRole, scope string) bool {
+		stored, err := f.service.repo.Get(ctx, domain.PlatformUpdateGrantKey{Principal: principal, Role: role, Scope: scope})
+		return err != nil || stored != nil
+	}
+
+	// Bootstrap: a customer's user is refused for both installation roles.
+	f := newPUGFixture(t)
+	for _, role := range []domain.PlatformUpdateRole{domain.PlatformUpdateRoleMasterAdmin, domain.PlatformUpdateRoleLicenseAdmin} {
+		req := pugBootstrap()
+		req.Principal, req.Role = "attacher", role
+		if _, err := f.service.Bootstrap(ctx, pugInstallationCaller(), req); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+			t.Fatalf("customer bootstrap of %s error = %v", role, err)
+		}
+		if written(f, "attacher", role, pugInstallation) {
+			t.Fatalf("customer bootstrap of %s was written", role)
+		}
+	}
+
+	// Without a configured operator tenant, nobody holds an installation role.
+	unset := newPlatformUpdateGrantService(domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation, LicenseInstallationID: pugInstallation,
+		BootstrapWorkload: pugBootstrapWorkload}, f.service.repo, f.service.now, f.service.newID,
+		WithPlatformUpdateGrantAudit(f.audit), WithPlatformUpdateFreshAuthentication(f.service.fresh, f.auth, f.auth), WithPlatformUpdateWorkloadAccounts(f.auth))
+	if _, err := unset.Bootstrap(ctx, pugInstallationCaller(), pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("bootstrap without an operator tenant error = %v", err)
+	}
+
+	// Grant time: a MASTER_ADMIN or LICENSE_ADMIN holder cannot delegate to a
+	// customer's user, nor give it the installation's own cluster.
+	f.mustBootstrap(t, pugBootstrap())
+	license := pugBootstrap()
+	license.Role = domain.PlatformUpdateRoleLicenseAdmin
+	f.mustBootstrap(t, license)
+	for name, req := range map[string]domain.PlatformUpdateGrantRequest{
+		"MASTER_ADMIN": pugDelegated("attacher"),
+		"LICENSE_ADMIN": {Principal: "attacher", Role: domain.PlatformUpdateRoleLicenseAdmin, Scope: pugInstallation,
+			Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugOperatorHome)},
+		"WORKLOAD_ADMIN on the installation's cluster": {Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugOwnCluster,
+			Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugOperatorHome), Cluster: pugOwnOwner()},
+	} {
+		if _, _, err := f.service.Grant(ctx, req); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+			t.Fatalf("%s to a customer's user error = %v", name, err)
+		}
+		if written(f, req.Principal, req.Role, req.Scope) {
+			t.Fatalf("%s to a customer's user was written", name)
+		}
+	}
+
+	// A holder that leaves the operator tenant can neither delegate (its
+	// session now names its new tenant) nor still hold, at lookup.
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugOwnCluster,
+		Basis: domain.PlatformUpdateGrantBasisDelegated, Grantor: "operator", Session: pugSession(pugOperatorHome), Cluster: pugOwnOwner()})
+	for _, holder := range []struct {
+		role  domain.PlatformUpdateRole
+		scope string
+	}{
+		{domain.PlatformUpdateRoleMasterAdmin, pugInstallation},
+		{domain.PlatformUpdateRoleLicenseAdmin, pugInstallation},
+		{domain.PlatformUpdateRoleWorkloadAdmin, pugOwnCluster},
+	} {
+		if got := f.lookupAuthenticated("operator", holder.role, holder.scope); !got.Granted {
+			t.Fatalf("operator %s baseline = %+v", holder.role, got)
+		}
+	}
+	f.auth.users = map[string]*domain.User{"operator": customer("operator")}
+	moved := pugDelegated("operator-2")
+	moved.Session = pugSession(pugTenant)
+	if _, _, err := f.service.Grant(ctx, moved); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("delegation by a grantor outside the operator tenant error = %v", err)
+	}
+	for _, holder := range []struct {
+		role  domain.PlatformUpdateRole
+		scope string
+	}{
+		{domain.PlatformUpdateRoleMasterAdmin, pugInstallation},
+		{domain.PlatformUpdateRoleLicenseAdmin, pugInstallation},
+		{domain.PlatformUpdateRoleWorkloadAdmin, pugOwnCluster},
+	} {
+		if got := f.lookup("operator", holder.role, holder.scope); got.Granted || got.StepUpRequired || got.GrantID != "" {
+			t.Fatalf("%s held outside the operator tenant: %+v", holder.role, got)
+		}
+		if got := f.lookupAuthenticated("operator", holder.role, holder.scope); got.Granted || got.StepUpRequired || got.GrantID != "" {
+			t.Fatalf("%s held outside the operator tenant, authenticated: %+v", holder.role, got)
+		}
+	}
+	f.auth.users = nil
+
+	// A grant written under one operator tenant does not survive a change of
+	// the configured operator tenant.
+	changed := *f.service
+	changed.policy.OperatorTenantID = "other-operator"
+	if got := changed.Lookup(ctx, domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}); got.Granted {
+		t.Fatalf("lookup after the operator tenant changed = %+v", got)
+	}
+}
+
+// A lookup with authentication applies the grant write's tver rule: the
+// bearer's tver for its tid must equal the principal's current version.
+func TestPlatformUpdateGrantLookupChecksTheTenantVersion(t *testing.T) {
+	f := newPUGFixture(t)
+	f.mustBootstrap(t, pugBootstrap())
+	lookup := func(mutate func(*domain.PlatformUpdateAuthentication)) domain.PlatformUpdateGrantLookupResponse {
+		authentication := pugAuthentication()
+		mutate(authentication)
+		return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+			Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation, Authentication: authentication})
+	}
+	current := int64(4)
+	if got := lookup(func(*domain.PlatformUpdateAuthentication) {}); !got.Granted || got.AuthenticatedAt == nil {
+		t.Fatalf("baseline (tver 0) = %+v", got)
+	}
+
+	// Tenant sessions revoked since the token: step up.
+	f.auth.tenantVersions = map[string]int64{"operator/" + pugOperatorHome: current}
+	if got := lookup(func(*domain.PlatformUpdateAuthentication) {}); got.Granted || !got.StepUpRequired || got.GrantID != "" {
+		t.Fatalf("missing tver after a revocation = %+v", got)
+	}
+	stale := current - 1
+	if got := lookup(func(a *domain.PlatformUpdateAuthentication) { a.TenantVersion = &stale }); got.Granted || !got.StepUpRequired {
+		t.Fatalf("stale tver = %+v", got)
+	}
+	if got := lookup(func(a *domain.PlatformUpdateAuthentication) { a.TenantVersion = &current }); !got.Granted {
+		t.Fatalf("current tver = %+v", got)
+	}
+	// The tver is read for the tid the bearer names.
+	if got := lookup(func(a *domain.PlatformUpdateAuthentication) {
+		a.TenantVersion = &current
+		a.SessionTenantID = pugTenant
+	}); got.Granted || !got.StepUpRequired {
+		t.Fatalf("tver of another tenant = %+v", got)
+	}
+
+	// Malformed or unverifiable: not granted, and no step-up is offered.
+	negative := int64(-1)
+	for name, mutate := range map[string]func(*domain.PlatformUpdateAuthentication){
+		"no tid":        func(a *domain.PlatformUpdateAuthentication) { a.SessionTenantID = "" },
+		"malformed tid": func(a *domain.PlatformUpdateAuthentication) { a.SessionTenantID = "a/b" },
+		"negative tver": func(a *domain.PlatformUpdateAuthentication) { a.TenantVersion = &negative },
+	} {
+		if got := lookup(mutate); got.Granted || got.StepUpRequired {
+			t.Fatalf("%s: lookup = %+v", name, got)
+		}
+	}
+	f.auth.tenantVersionErr = errors.New("down")
+	if got := lookup(func(a *domain.PlatformUpdateAuthentication) { a.TenantVersion = &current }); got.Granted || got.StepUpRequired {
+		t.Fatalf("tenant version unavailable: lookup = %+v", got)
+	}
+	f.auth.tenantVersionErr = nil
+	f.service.sessions = struct{ SessionAuthenticationReader }{f.auth}
+	if got := lookup(func(a *domain.PlatformUpdateAuthentication) { a.TenantVersion = &current }); got.Granted || got.StepUpRequired {
+		t.Fatalf("registry without tenant versions: lookup = %+v", got)
 	}
 }

@@ -26,10 +26,14 @@ paths:
         user record and re-applies the grant-time grantee rules, answering
         granted=false unless the principal exists, is ACTIVE and human (not
         a machine subject or workload account), has the role COMPANY_ADMIN
-        or COMPANY_EMPLOYEE (no persisted platform-admin authority) and, for
-        WORKLOAD_ADMIN on a tenant's cluster, has companyId equal to the
-        tenant the grant recorded. A holder later promoted to platform-admin,
-        moved to another tenant or whose role is emptied is not granted.
+        or COMPANY_EMPLOYEE (no persisted platform-admin authority) and has
+        the right home tenant (companyId): for MASTER_ADMIN, LICENSE_ADMIN
+        and WORKLOAD_ADMIN on one of the installation's own clusters, the
+        installation's configured operator tenant (operatorTenantId); for
+        WORKLOAD_ADMIN on a tenant's cluster, the tenant the grant recorded.
+        A holder later promoted to platform-admin, moved out of the operator
+        tenant or to another tenant, or whose role is emptied is not
+        granted.
         A WORKLOAD_ADMIN lookup must carry the cluster's current
         owner, which must equal the owner recorded on the grant. Every
         failure answers granted=false without a grant ID or grantor. When
@@ -37,10 +41,13 @@ paths:
         principal authenticated in that live session within the installation's
         window (default 15 minutes) and, unless the installation opted out,
         with MFA (amr "mfa"); this is read from the session registry and the
-        user record, never from token iat. If the grant is valid and only
-        that proof fails, the answer is granted=false with
-        stepUpRequired=true: the principal signs in again and the caller
-        retries with the new session.
+        user record, never from token iat. A session record that carries no
+        authentication instant (written before the field existed, or by an
+        older replica) is never recent. The bearer's tver for its tid must
+        also equal the principal's current tenant version, as for a grant
+        write. If the grant is valid and only that proof fails, the answer
+        is granted=false with stepUpRequired=true: the principal signs in
+        again and the caller retries with the new session.
       requestBody:
         required: true
         content:
@@ -119,7 +126,10 @@ components:
             spec.owner at the time of the lookup. It must equal the owner
             snapshot recorded on the grant, field for field; otherwise the
             answer is granted=false (a recreated tenant, a re-attached cluster
-            or a changed owner kind leaves the grant without effect).
+            or a changed owner kind leaves the grant without effect). Tikti
+            cannot detect a recreated tenant on its own: the API must send
+            tenantUid as the live Tenant object's UID, read at the time of
+            the call, never a cached or recorded value.
           $ref: '#/components/schemas/ClusterOwner'
         authentication:
           $ref: '#/components/schemas/Authentication'
@@ -143,15 +153,23 @@ components:
         tenantId:
           type: string
         tenantUid:
+          description: >-
+            The live Tenant object's UID, read by the API at the time of the
+            call. A recreated tenant has a new UID, which is how Tikti tells
+            it from the tenant the grant recorded.
           type: string
         attachedBy:
           description: The immutable principal recorded by the attach path.
           type: string
     Authentication:
       description: >-
-        The bearer the API verified for the principal: its sid and ver
-        claims. Both are required; a bearer without sid predates the session
-        registry and gets stepUpRequired.
+        The bearer the API verified for the principal: its sid, ver, tid and
+        tver claims. sessionId and tokenVersion are always required; a
+        bearer without sid predates the session registry and gets
+        stepUpRequired. In a lookup, sessionTenantId is also required
+        (without it the answer is granted=false, without stepUpRequired).
+        In a GrantSession the session carries tid and tver; sessionTenantId
+        and tenantVersion may repeat them and must not contradict them.
       type: object
       additionalProperties: false
       required: [sessionId, tokenVersion]
@@ -165,6 +183,19 @@ components:
             The ver claim. It must equal the user's current token version, so
             a bearer issued before a global revocation, an MFA reset or a
             suspension never proves recent authentication.
+          type: integer
+          minimum: 0
+        sessionTenantId:
+          description: The token's tid as the API received it.
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$'
+        tenantVersion:
+          description: >-
+            The token's tver claim for sessionTenantId, verbatim; absent when
+            the token has none, which reads as 0 (docs/iam/04). It must equal
+            the principal's current tenant version for that tenant;
+            otherwise the answer is stepUpRequired (a tenant-scoped
+            revocation since the token was issued).
           type: integer
           minimum: 0
     LookupResponse:
@@ -218,9 +249,14 @@ components:
         differ, when platformPrivilege is non-empty, when scopes contains
         code-admin:tenants:admin, when principalTenantId is not the
         grantor's current home tenant, when tenantVersion is not the
-        grantor's current tver for sessionTenantId, or when authentication
-        does not prove recent authentication. Bootstrap grants carry no
-        session.
+        grantor's current tver for sessionTenantId, when authentication's
+        sessionTenantId or tenantVersion contradict the session's, or when
+        authentication does not prove recent authentication. The grantor
+        must also pass the grantee rules for the role it delegates from, at
+        the moment it delegates: ACTIVE, human, not a workload account, no
+        persisted platform-admin authority, and in the operator tenant (a
+        MASTER_ADMIN or LICENSE_ADMIN grantor) or in the cluster's tenant (a
+        tenant's WORKLOAD_ADMIN grantor). Bootstrap grants carry no session.
       type: object
       additionalProperties: false
       required: [principalTenantId, sessionTenantId, tenantRewritten, authentication]

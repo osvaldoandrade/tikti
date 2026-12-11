@@ -86,10 +86,12 @@ type PlatformUpdateTenantRoleReader interface {
 	GetEffectiveTenantRoles(ctx context.Context, userID, tenantID string) ([]string, []domain.AccessProvenance, error)
 }
 
-// NewPlatformUpdateWorkloadAccountReader classifies by the configured workload
-// account brokers: a user that holds a broker's registration role in the
-// broker's tenant is that workload's account. Without brokers no workload
-// account exists; with brokers and no role reader, every check fails closed.
+// NewPlatformUpdateWorkloadAccountReader classifies a user as a workload
+// account first by the provisioning marker the workload account BFF stores on
+// the users it creates, then, for accounts created before the marker existed,
+// by the configured workload account brokers: a user that holds a broker's
+// registration role in the broker's tenant is that workload's account. With
+// brokers and no role reader, an unmarked user fails closed.
 func NewPlatformUpdateWorkloadAccountReader(brokers []config.WorkloadAccountBFFClientConfig, roles PlatformUpdateTenantRoleReader) PlatformUpdateWorkloadAccountReader {
 	return &platformUpdateWorkloadAccounts{brokers: slices.Clone(brokers), roles: roles}
 }
@@ -102,6 +104,11 @@ type platformUpdateWorkloadAccounts struct {
 func (w *platformUpdateWorkloadAccounts) WorkloadAccount(ctx context.Context, user *domain.User) (bool, error) {
 	if user == nil {
 		return false, domain.ErrInvalidArgument
+	}
+	// Any provisioning marker fails closed: only server code that creates
+	// accounts for workloads sets one.
+	if user.ProvisionedBy != "" {
+		return true, nil
 	}
 	if len(w.brokers) == 0 {
 		return false, nil
@@ -234,7 +241,7 @@ func (s *platformUpdateGrantService) write(ctx context.Context, req domain.Platf
 	// never offered for a grant that would be refused anyway.
 	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
 		// AuthorizePlatformUpdateGrant guarantees a session here.
-		if err := s.checkGrantor(ctx, req); err != nil {
+		if err := s.checkGrantor(ctx, req, requirement); err != nil {
 			s.recordRefusal(ctx, req, true, err)
 			return nil, nil, err
 		}
@@ -332,9 +339,14 @@ func (s *platformUpdateGrantService) loadPrincipal(ctx context.Context, principa
 	return user, nil
 }
 
-// checkGrantor binds the grantor's session to its home tenant: the token's
-// principal_tid must be the grantor's current CompanyId.
-func (s *platformUpdateGrantService) checkGrantor(ctx context.Context, req domain.PlatformUpdateGrantRequest) error {
+// checkGrantor binds the grantor's session to its home tenant (the token's
+// principal_tid must be the grantor's current CompanyId) and applies the
+// grantee rules to the grantor at the moment it delegates (ADR-0031 §1
+// "Delegating grantors"), for the role it delegates from: an ADMIN, a
+// workload account, an inactive user or a user of the wrong tenant does not
+// delegate even while it still holds the entitling grant. For the attach
+// basis the grantor is the grantee, held to the requested role.
+func (s *platformUpdateGrantService) checkGrantor(ctx context.Context, req domain.PlatformUpdateGrantRequest, requirement domain.PlatformUpdateGrantRequirement) error {
 	user, err := s.loadPrincipal(ctx, req.Grantor)
 	if err != nil {
 		return err
@@ -342,7 +354,15 @@ func (s *platformUpdateGrantService) checkGrantor(ctx context.Context, req domai
 	if tenant := domain.PlatformUpdateUserTenant(user); tenant == "" || tenant != req.Session.PrincipalTenantID {
 		return domain.ErrPlatformUpdateGrantDenied
 	}
-	return nil
+	role := req.Role
+	if requirement.GrantorGrant != nil {
+		role = requirement.GrantorGrant.Role
+	}
+	var cluster *domain.PlatformUpdateClusterOwner
+	if role == domain.PlatformUpdateRoleWorkloadAdmin {
+		cluster = req.Cluster
+	}
+	return s.granteeEligible(ctx, user, req.Grantor, role, cluster)
 }
 
 // checkGrantee applies ADR-0031 §1 "The grantee" to the current user record,
@@ -352,15 +372,17 @@ func (s *platformUpdateGrantService) checkGrantee(ctx context.Context, req domai
 	if err != nil {
 		return err
 	}
-	return s.granteeEligible(ctx, user, req.Principal, req.Cluster)
+	return s.granteeEligible(ctx, user, req.Principal, req.Role, req.Cluster)
 }
 
-// granteeEligible is the one grantee rule set, applied at grant time to the
-// requested cluster owner and at every lookup to the owner the grant
-// recorded, so a holder who later gains platform-admin authority, changes
-// tenant, loses its role or becomes a workload account no longer holds.
-func (s *platformUpdateGrantService) granteeEligible(ctx context.Context, user *domain.User, principal string, cluster *domain.PlatformUpdateClusterOwner) error {
-	if !domain.PlatformUpdateGranteeEligible(user, principal, cluster) {
+// granteeEligible is the one grantee rule set, applied at grant time (and
+// bootstrap) to the requested role and cluster owner, to a delegating grantor
+// for the role it delegates from, and at every lookup to the owner the grant
+// recorded, so a holder who later gains platform-admin authority, leaves the
+// operator tenant, changes tenant, loses its role or becomes a workload
+// account no longer holds.
+func (s *platformUpdateGrantService) granteeEligible(ctx context.Context, user *domain.User, principal string, role domain.PlatformUpdateRole, cluster *domain.PlatformUpdateClusterOwner) error {
+	if !domain.PlatformUpdateGranteeEligible(s.policy, user, principal, role, cluster) {
 		return domain.ErrPlatformUpdateGrantDenied
 	}
 	if s.workloadAccounts == nil {
@@ -381,17 +403,23 @@ func (s *platformUpdateGrantService) granteeEligible(ctx context.Context, user *
 // (docs/iam/04): a tenant-scoped revocation since the token was issued
 // requires a new sign-in.
 func (s *platformUpdateGrantService) checkTenantVersion(ctx context.Context, req domain.PlatformUpdateGrantRequest) error {
+	var presented int64
+	if req.Session.TenantVersion != nil {
+		presented = *req.Session.TenantVersion
+	}
+	return s.tenantVersionCurrent(ctx, req.Grantor, req.Session.SessionTenantID, presented)
+}
+
+// tenantVersionCurrent is the one tver rule of grant writes and lookups: the
+// presented version must equal principal's current version for tenant.
+func (s *platformUpdateGrantService) tenantVersionCurrent(ctx context.Context, principal, tenant string, presented int64) error {
 	reader, ok := s.sessions.(PlatformUpdateTenantVersionReader)
 	if !ok {
 		return domain.ErrPlatformUpdateGrantUnavailable
 	}
-	current, err := reader.TenantVersion(ctx, req.Grantor, req.Session.SessionTenantID)
+	current, err := reader.TenantVersion(ctx, principal, tenant)
 	if err != nil {
 		return domain.ErrPlatformUpdateGrantUnavailable
-	}
-	var presented int64
-	if req.Session.TenantVersion != nil {
-		presented = *req.Session.TenantVersion
 	}
 	if presented != current {
 		return domain.ErrPlatformUpdateStepUpRequired
@@ -563,10 +591,11 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 	// The principal must still be an eligible grantee under the grant-time
 	// rules (ADR-0031 §1 "The grantee"), whether or not the request carries
 	// authentication: an existing, active human, not a workload account, with
-	// no persisted platform-admin authority and, on a tenant's cluster, a
-	// member of the tenant the grant recorded.
+	// no persisted platform-admin authority; for an installation-scope role, a
+	// user of the operator tenant; on a tenant's cluster, a member of the
+	// tenant the grant recorded.
 	user, err := s.loadPrincipal(ctx, req.Principal)
-	if err != nil || s.granteeEligible(ctx, user, req.Principal, stored.Grant.Cluster) != nil || ctx.Err() != nil {
+	if err != nil || s.granteeEligible(ctx, user, req.Principal, req.Role, stored.Grant.Cluster) != nil || ctx.Err() != nil {
 		return response
 	}
 	granted := domain.PlatformUpdateGrantLookupResponse{
@@ -577,8 +606,15 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 		return granted
 	}
 	// The grant is valid; it is granted for this request only if the
-	// principal also authenticated recently in the presented session.
+	// principal also authenticated recently in the presented session and the
+	// bearer's tver is current for its tenant, as for a grant write.
+	if !req.Authentication.ValidLookupTenant() {
+		return response
+	}
 	evidence, err := s.freshAuthentication(ctx, req.Principal, req.Authentication)
+	if err == nil {
+		err = s.tenantVersionCurrent(ctx, req.Principal, req.Authentication.SessionTenantID, req.Authentication.PresentedTenantVersion())
+	}
 	switch {
 	case ctx.Err() != nil:
 		return response
