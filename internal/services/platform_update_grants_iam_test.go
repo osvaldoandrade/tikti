@@ -161,7 +161,7 @@ func TestPlatformUpdateGrantWritesRequireRecentAuthentication(t *testing.T) {
 
 func (f pugFixture) lookupAuthenticated(principal string, role domain.PlatformUpdateRole, scope string) domain.PlatformUpdateGrantLookupResponse {
 	return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{
-		Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Authentication: pugAuthentication(),
+		Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope), Authentication: pugAuthentication(),
 	})
 }
 

@@ -71,9 +71,9 @@ func WithPlatformUpdateGrantAudit(sink audit.Sink) PlatformUpdateGrantOption {
 	return func(s *platformUpdateGrantService) { s.audit = sink }
 }
 
-// WithPlatformUpdateFreshAuthentication sets the recent-authentication proof.
-// Without it, every non-bootstrap grant is refused and a lookup that carries
-// authentication answers not granted.
+// WithPlatformUpdateFreshAuthentication sets the recent-authentication proof
+// and the user reader. Without it, every grant is refused and every lookup
+// answers not granted: each one reads the principal's current user record.
 func WithPlatformUpdateFreshAuthentication(policy domain.PlatformUpdateFreshAuthenticationPolicy, sessions SessionAuthenticationReader, users PlatformUpdatePrincipalReader) PlatformUpdateGrantOption {
 	return func(s *platformUpdateGrantService) { s.fresh, s.sessions, s.users = policy, sessions, users }
 }
@@ -301,9 +301,10 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 			response = domain.NotGrantedPlatformUpdateLookup()
 		}
 	}()
-	if s == nil || s.repo == nil || ctx == nil || req.Version != domain.PlatformUpdateGrantLookupVersion ||
+	if s == nil || s.repo == nil || s.users == nil || ctx == nil || req.Version != domain.PlatformUpdateGrantLookupVersion ||
 		!domain.ValidPlatformUpdatePrincipal(req.Principal) || !domain.ValidPlatformUpdateRole(req.Role) ||
-		!domain.ValidPlatformUpdateScope(s.policy, req.Role, req.Scope) {
+		!domain.ValidPlatformUpdateScope(s.policy, req.Role, req.Scope) ||
+		(req.Role == domain.PlatformUpdateRoleWorkloadAdmin) != (req.Cluster != nil) {
 		return response
 	}
 	ctx, cancel := context.WithTimeout(ctx, platformUpdateGrantLookupTimeout)
@@ -312,6 +313,18 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 	stored, err := s.repo.Get(ctx, key)
 	if err != nil || stored == nil || ctx.Err() != nil ||
 		domain.ValidatePlatformUpdateGrantRecord(s.policy, key, stored.Grant) != nil {
+		return response
+	}
+	// The cluster's current owner must be the one the grant recorded: a
+	// recreated tenant (new UID), a re-attached cluster or a changed owner
+	// kind leaves the grant without effect.
+	if req.Role == domain.PlatformUpdateRoleWorkloadAdmin && (stored.Grant.Cluster == nil || *req.Cluster != *stored.Grant.Cluster) {
+		return response
+	}
+	// The principal must still be an existing, active user, whether or not
+	// the request carries authentication.
+	user, err := s.users.FindByID(ctx, req.Principal)
+	if err != nil || user == nil || ctx.Err() != nil || user.Id != req.Principal || user.Status != domain.UserStatusActive {
 		return response
 	}
 	granted := domain.PlatformUpdateGrantLookupResponse{

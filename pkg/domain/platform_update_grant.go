@@ -400,6 +400,10 @@ type PlatformUpdateGrantLookupRequest struct {
 	Principal string             `json:"principal"`
 	Role      PlatformUpdateRole `json:"role"`
 	Scope     string             `json:"scope"`
+	// Cluster is the cluster's current owner as the API reads it from the
+	// Cluster's spec.owner. It is required for WORKLOAD_ADMIN, where it must
+	// equal the owner snapshot recorded on the grant, and forbidden otherwise.
+	Cluster *PlatformUpdateClusterOwner `json:"cluster,omitempty"`
 	// Authentication, when present, makes granted also require recent
 	// authentication of Principal in that session. The API sends it when it
 	// accepts an apply or a rollback and on every license change; stage

@@ -68,6 +68,8 @@ type pugAuth struct {
 	sessionErr      error
 	userErr         error
 	missingSession  bool
+	// missingUsers have no user record.
+	missingUsers map[string]bool
 }
 
 func (a *pugAuth) SessionAuthentication(_ context.Context, userID, sessionID string) (*SessionAuthentication, error) {
@@ -83,6 +85,9 @@ func (a *pugAuth) SessionAuthentication(_ context.Context, userID, sessionID str
 func (a *pugAuth) FindByID(_ context.Context, id string) (*domain.User, error) {
 	if a.userErr != nil {
 		return nil, a.userErr
+	}
+	if a.missingUsers[id] {
+		return nil, domain.ErrNotFound
 	}
 	return &domain.User{Id: id, Status: a.status, TokenVersion: a.tokenVersion}, nil
 }
@@ -135,8 +140,22 @@ func (f pugFixture) mustGrant(t *testing.T, req domain.PlatformUpdateGrantReques
 
 func (f pugFixture) lookup(principal string, role domain.PlatformUpdateRole, scope string) domain.PlatformUpdateGrantLookupResponse {
 	return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{
-		Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope,
+		Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope),
 	})
+}
+
+// pugCurrentOwner is the cluster owner the API would read for a WORKLOAD_ADMIN
+// lookup of the fixture's clusters, and nil for the other roles.
+func pugCurrentOwner(role domain.PlatformUpdateRole, scope string) *domain.PlatformUpdateClusterOwner {
+	if role != domain.PlatformUpdateRoleWorkloadAdmin {
+		return nil
+	}
+	if scope == pugOwnCluster {
+		return pugOwnOwner()
+	}
+	owner := pugTenantOwner()
+	owner.ClusterUID = scope
+	return owner
 }
 
 func TestPlatformUpdateGrantsEntitlementFlow(t *testing.T) {
@@ -311,5 +330,72 @@ func TestPlatformUpdateGrantLookupRecoversToNotGranted(t *testing.T) {
 		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation})
 	if got.Granted || got.Version != domain.PlatformUpdateGrantLookupVersion {
 		t.Fatalf("Lookup() after panic = %+v", got)
+	}
+}
+
+// ADR-0031 §1 "Live owner and principal": every lookup re-reads the principal,
+// and a WORKLOAD_ADMIN lookup carries the cluster's current owner, which must
+// equal the owner recorded on the grant.
+func TestPlatformUpdateGrantLookupChecksLiveOwnerAndPrincipal(t *testing.T) {
+	f := newPUGFixture(t)
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
+	f.mustGrant(t, pugBootstrap())
+	lookup := func(principal string, role domain.PlatformUpdateRole, scope string, cluster *domain.PlatformUpdateClusterOwner, authentication bool) domain.PlatformUpdateGrantLookupResponse {
+		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Cluster: cluster}
+		if authentication {
+			req.Authentication = pugAuthentication()
+		}
+		return f.service.Lookup(context.Background(), req)
+	}
+	if got := lookup("attacher", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster, pugTenantOwner(), false); !got.Granted {
+		t.Fatalf("current owner lookup = %+v", got)
+	}
+	if got := lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation, nil, false); !got.Granted {
+		t.Fatalf("MASTER_ADMIN lookup = %+v", got)
+	}
+
+	recreated := pugTenantOwner()
+	recreated.TenantUID = "b7e1a2c3-0000-4000-8000-000000000002"
+	moved := pugTenantOwner()
+	moved.TenantID, moved.TenantUID = "other-tenant", "b7e1a2c3-0000-4000-8000-000000000003"
+	reattached := pugTenantOwner()
+	reattached.AttachedBy = "other-attacher"
+	installation := &domain.PlatformUpdateClusterOwner{ClusterUID: pugTenantCluster, Kind: domain.PlatformUpdateClusterOwnerInstallation, InstallationID: pugInstallation}
+	otherCluster := pugTenantOwner()
+	otherCluster.ClusterUID = pugOwnCluster
+	for name, owner := range map[string]*domain.PlatformUpdateClusterOwner{
+		"no owner": nil, "recreated tenant": recreated, "another tenant": moved, "re-attached": reattached,
+		"installation owner": installation, "another cluster's owner": otherCluster, "empty owner": {},
+	} {
+		for _, authentication := range []bool{false, true} {
+			if got := lookup("attacher", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster, owner, authentication); got.Granted || got.StepUpRequired || got.GrantID != "" {
+				t.Fatalf("%s (authentication %v): lookup = %+v", name, authentication, got)
+			}
+		}
+	}
+	// An owner on a role that has none is ambiguous: refused.
+	if got := lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation, pugOwnOwner(), false); got.Granted {
+		t.Fatalf("MASTER_ADMIN lookup with an owner = %+v", got)
+	}
+
+	for name, mutate := range map[string]func(){
+		"suspended":       func() { f.auth.status = domain.UserStatusSuspended },
+		"inactive":        func() { f.auth.status = domain.UserStatusInactive },
+		"deleted":         func() { f.auth.missingUsers = map[string]bool{"attacher": true, "operator": true} },
+		"user store down": func() { f.auth.userErr = errors.New("down") },
+		"no user reader":  func() { f.service.users = nil },
+	} {
+		saved, users := *f.auth, f.service.users
+		mutate()
+		for _, authentication := range []bool{false, true} {
+			if got := lookup("attacher", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster, pugTenantOwner(), authentication); got.Granted || got.StepUpRequired {
+				t.Fatalf("%s (authentication %v): WORKLOAD_ADMIN lookup = %+v", name, authentication, got)
+			}
+			if got := lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation, nil, authentication); got.Granted || got.StepUpRequired {
+				t.Fatalf("%s (authentication %v): MASTER_ADMIN lookup = %+v", name, authentication, got)
+			}
+		}
+		*f.auth, f.service.users = saved, users
 	}
 }

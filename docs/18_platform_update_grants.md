@@ -177,8 +177,18 @@ deleting them removes only these grants.
 ## Lookup contract `platform-update-grants.tikti/v1`
 
 The wire format is `docs/openapi/platform-update-grants.yaml`.
-- **Input:** `version`, `principal`, `role`, `scope`, and optionally
-  `authentication` (`sessionId`, `tokenVersion`: the bearer's `sid` and `ver`).
+- **Input:** `version`, `principal`, `role`, `scope`; `cluster`, required
+  for WORKLOAD_ADMIN and forbidden otherwise; and optionally `authentication`
+  (`sessionId`, `tokenVersion`: the bearer's `sid` and `ver`).
+- **Live owner.** `cluster` is the cluster's current owner as the API reads it
+  from the Cluster's `spec.owner` (cluster UID, kind, installation ID and, for
+  a tenant's cluster, tenant ID, tenant UID and attaching principal). It must
+  equal the owner snapshot recorded on the grant, field for field. A recreated
+  tenant (new UID), a re-attached cluster or a changed owner kind leaves the
+  grant without effect.
+- **Live principal.** Every lookup, with or without `authentication`, reads the
+  principal's user record. A principal that no longer exists or is not
+  `ACTIVE` is not granted, and neither is one whose record cannot be read.
 - **Output:** `version` and `granted`, plus `grantId` and `grantor` when it is
   granted, and `authenticatedAt` when the request carried authentication.
 - With `authentication`, `granted` also requires
@@ -193,6 +203,9 @@ The lookup fails closed. Every one of these answers `granted: false`, with no
 ID or grantor:
 - an unknown version, role or scope;
 - a scope outside the policy;
+- a WORKLOAD_ADMIN lookup without `cluster`, or with an owner that differs
+  from the grant's; any other role with `cluster`;
+- a principal that does not exist or is not `ACTIVE`, or a user store error;
 - a missing or invalid record;
 - a store error;
 - a 2-second timeout;
@@ -251,7 +264,8 @@ these grants, so they are not a reviewable entitlement in Phase 1:
   credential), and wire the service in the composition root with the
   process-wide audit sink, the session registry and the user repository.
 - The API client: forward `tikti_platform_privilege`, `scope`, `sid` and `ver`
-  verbatim; send `authentication` on apply, rollback and license changes; map
+  verbatim; send the cluster's current `spec.owner` on every WORKLOAD_ADMIN
+  lookup; send `authentication` on apply, rollback and license changes; map
   `stepUpRequired` to a step-up prompt in the CLI and Console.
 - Grant revocation, audited write-ahead like creation.
 - Platform update grants as a reviewable entitlement: a review catalog over

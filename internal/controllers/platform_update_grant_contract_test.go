@@ -39,6 +39,7 @@ func TestPlatformUpdateGrantOpenAPIMatchesWireTypes(t *testing.T) {
 		"GrantNotification": domain.PlatformUpdateGrantNotification{},
 		"Authentication":    domain.PlatformUpdateAuthentication{},
 		"GrantSession":      domain.PlatformUpdateGrantSession{},
+		"ClusterOwner":      domain.PlatformUpdateClusterOwner{},
 	} {
 		schema, ok := document.Components.Schemas[name]
 		if !ok {

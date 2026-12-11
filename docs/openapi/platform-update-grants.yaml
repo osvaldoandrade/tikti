@@ -22,6 +22,10 @@ paths:
       description: >-
         Reads only explicit grant records. No tenant role, membership, group,
         JIT elevation or platform-admin privilege implies a grant. Every
+        lookup, with or without authentication, also reads the principal's
+        user record and answers granted=false unless it exists and is
+        ACTIVE. A WORKLOAD_ADMIN lookup must carry the cluster's current
+        owner, which must equal the owner recorded on the grant. Every
         failure answers granted=false without a grant ID or grantor. When
         the request carries authentication, granted also requires that the
         principal authenticated in that live session within the installation's
@@ -102,8 +106,41 @@ components:
           type: string
           minLength: 1
           maxLength: 128
+        cluster:
+          description: >-
+            Required for WORKLOAD_ADMIN and forbidden for the other roles: the
+            cluster's current owner, as the API reads it from the Cluster's
+            spec.owner at the time of the lookup. It must equal the owner
+            snapshot recorded on the grant, field for field; otherwise the
+            answer is granted=false (a recreated tenant, a re-attached cluster
+            or a changed owner kind leaves the grant without effect).
+          $ref: '#/components/schemas/ClusterOwner'
         authentication:
           $ref: '#/components/schemas/Authentication'
+    ClusterOwner:
+      description: >-
+        The typed Cluster spec.owner of ADR-0031 §2. tenantId, tenantUid and
+        attachedBy are present only for kind tenant.
+      type: object
+      additionalProperties: false
+      required: [clusterUid, kind, installationId]
+      properties:
+        clusterUid:
+          description: The Cluster UID; equals the lookup scope.
+          type: string
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        kind:
+          type: string
+          enum: [installation, tenant]
+        installationId:
+          type: string
+        tenantId:
+          type: string
+        tenantUid:
+          type: string
+        attachedBy:
+          description: The immutable principal recorded by the attach path.
+          type: string
     Authentication:
       description: >-
         The bearer the API verified for the principal: its sid and ver
