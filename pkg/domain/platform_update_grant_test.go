@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -388,6 +389,51 @@ func TestPlatformUpdateGrantSessionTenantMustAgree(t *testing.T) {
 		_, err := AuthorizePlatformUpdateGrant(testGrantPolicy(), request(test.mutate))
 		if (err == nil) != test.ok {
 			t.Fatalf("%s: error = %v, want ok %v", name, err, test.ok)
+		}
+	}
+}
+
+// The owner's tenantId, tenantUid and installationId use the Cluster CRD's
+// spec.owner grammars and the bootstrap bundle's installationId grammar; an
+// owner outside them is malformed, never compared. attachedBy keeps Tikti's
+// principal grammar, which the CRD copies.
+func TestPlatformUpdateClusterOwnerGrammars(t *testing.T) {
+	if !tenantCluster().valid() || !installationCluster().valid() {
+		t.Fatal("canonical owners refused")
+	}
+	for name, mutate := range map[string]func(*PlatformUpdateClusterOwner){
+		"uppercase tenant ID":          func(o *PlatformUpdateClusterOwner) { o.TenantID = "Bereia" },
+		"tenant ID with a dot":         func(o *PlatformUpdateClusterOwner) { o.TenantID = "bereia.x" },
+		"tenant ID with an underscore": func(o *PlatformUpdateClusterOwner) { o.TenantID = "bereia_x" },
+		"tenant ID with a digit first": func(o *PlatformUpdateClusterOwner) { o.TenantID = "1bereia" },
+		"one-letter tenant ID":         func(o *PlatformUpdateClusterOwner) { o.TenantID = "b" },
+		"64-character tenant ID":       func(o *PlatformUpdateClusterOwner) { o.TenantID = "b" + strings.Repeat("a", 63) },
+		"uppercase tenant UID":         func(o *PlatformUpdateClusterOwner) { o.TenantUID = strings.ToUpper(testTenantUID) },
+		"tenant UID not a UUID":        func(o *PlatformUpdateClusterOwner) { o.TenantUID = "tenant-uid" },
+		"tenant UID without hyphens":   func(o *PlatformUpdateClusterOwner) { o.TenantUID = strings.ReplaceAll(testTenantUID, "-", "") },
+		"installation ID with a dot":   func(o *PlatformUpdateClusterOwner) { o.InstallationID = "code.prod" },
+		"64-character installation ID": func(o *PlatformUpdateClusterOwner) { o.InstallationID = strings.Repeat("c", 64) },
+		"installation ID ending in -":  func(o *PlatformUpdateClusterOwner) { o.InstallationID = "code-" },
+		"uppercase installation ID":    func(o *PlatformUpdateClusterOwner) { o.InstallationID = "Code" },
+	} {
+		owner := tenantCluster()
+		mutate(owner)
+		if owner.valid() {
+			t.Fatalf("%s: owner accepted: %+v", name, owner)
+		}
+	}
+	for name, owner := range map[string]*PlatformUpdateClusterOwner{
+		"63-character tenant ID":       {ClusterUID: testTenantClusterUID, Type: PlatformUpdateClusterOwnerTenant, InstallationID: testCodeInstallation, TenantID: "b" + strings.Repeat("a", 62), TenantUID: testTenantUID, AttachedBy: testAttacher},
+		"63-character installation ID": {ClusterUID: testInstallClusterUID, Type: PlatformUpdateClusterOwnerInstallation, InstallationID: strings.Repeat("c", 63)},
+		"attachedBy with a colon":      {ClusterUID: testTenantClusterUID, Type: PlatformUpdateClusterOwnerTenant, InstallationID: testCodeInstallation, TenantID: testTenantID, TenantUID: testTenantUID, AttachedBy: "user:a"},
+	} {
+		if !owner.valid() {
+			t.Fatalf("%s: owner refused: %+v", name, owner)
+		}
+	}
+	for _, id := range []string{"code.prod", strings.Repeat("c", 64), "-code", "Code"} {
+		if ValidPlatformUpdateInstallationID(id) || (PlatformUpdateGrantPolicy{InstallationID: id}).Valid() {
+			t.Fatalf("installation ID %q accepted", id)
 		}
 	}
 }

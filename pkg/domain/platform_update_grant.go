@@ -79,10 +79,18 @@ var (
 )
 
 var (
-	platformUpdatePrincipalPattern    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
-	platformUpdateInstallationPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,126}[a-z0-9])?$`)
-	platformUpdateClusterUIDPattern   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	platformUpdateTenantPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	platformUpdatePrincipalPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+	// platformUpdateInstallationPattern is the bootstrap bundle's installationId
+	// grammar (code-admin-infra updateplan Identifier), so every ID Tikti
+	// accepts is one the bundle and the Cluster's spec.owner can carry.
+	platformUpdateInstallationPattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	// platformUpdateClusterUIDPattern is a canonical lowercase UUID, the
+	// Cluster CRD's KubernetesUID grammar; a tenant owner's tenantUid uses it too.
+	platformUpdateClusterUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	platformUpdateTenantPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	// platformUpdateOwnerTenantPattern is the Cluster CRD's spec.owner.tenantId
+	// grammar, a strict subset of platformUpdateTenantPattern.
+	platformUpdateOwnerTenantPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}$`)
 )
 
 // PlatformUpdateGrantPolicy is installation configuration, never request
@@ -215,7 +223,10 @@ func (o PlatformUpdateClusterOwner) valid() bool {
 	case PlatformUpdateClusterOwnerInstallation:
 		return o.TenantID == "" && o.TenantUID == "" && o.AttachedBy == ""
 	case PlatformUpdateClusterOwnerTenant:
-		return platformUpdateTenantPattern.MatchString(o.TenantID) && ValidWorkloadObjectUID(o.TenantUID) &&
+		// The Cluster CRD's spec.owner grammars: tenantId and a lowercase
+		// RFC 4122 tenantUid. attachedBy is Tikti's principal grammar, which
+		// the CRD copies.
+		return platformUpdateOwnerTenantPattern.MatchString(o.TenantID) && platformUpdateClusterUIDPattern.MatchString(o.TenantUID) &&
 			ValidPlatformUpdatePrincipal(o.AttachedBy)
 	default:
 		return false
@@ -389,7 +400,9 @@ func ValidPlatformUpdatePrincipal(value string) bool {
 	return value != "." && value != ".." && platformUpdatePrincipalPattern.MatchString(value)
 }
 
-// ValidPlatformUpdateInstallationID accepts a lowercase installation ID.
+// ValidPlatformUpdateInstallationID accepts a lowercase installation ID in the
+// bootstrap bundle's grammar: at most 63 characters of [a-z0-9-], starting and
+// ending alphanumeric.
 func ValidPlatformUpdateInstallationID(value string) bool {
 	return platformUpdateInstallationPattern.MatchString(value)
 }

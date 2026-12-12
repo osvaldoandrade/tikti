@@ -49,6 +49,7 @@ func TestPlatformUpdateGrantsConfig(t *testing.T) {
 		{"window too long", "platformUpdateGrants:\n  freshAuthentication:\n    maxAgeSeconds: 3601\n", false, false},
 		{"window of five minutes", "platformUpdateGrants:\n  freshAuthentication:\n    maxAgeSeconds: 300\n", true, false},
 		{"uppercase installation", "platformUpdateGrants:\n  installationId: Code\n", false, false},
+		{"dotted installation", "platformUpdateGrants:\n  installationId: code.prod\n", false, false},
 		{"separator in license installation", "platformUpdateGrants:\n  installationId: code\n  licenseInstallationId: co/de\n", false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {

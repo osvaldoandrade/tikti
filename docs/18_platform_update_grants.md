@@ -123,7 +123,11 @@ the composition-root wiring and the delivery of notifications (see
   `@installation-bootstrap`, which is outside the principal grammar, names an
   installation role, and is written only while the scope is vacant.
 - **Tenant identity.** A WORKLOAD_ADMIN grant records the cluster owner
-  (installation ID, owner `type`, tenant ID and UID, attaching principal). A
+  (installation ID, owner `type`, tenant ID and UID, attaching principal), in
+  the Cluster CRD's `spec.owner` grammars: `tenantId` matches
+  `^[a-z][a-z0-9-]{1,62}$`, `tenantUid` is a canonical lowercase UUID, and
+  `installationId` (here and in the policy) is the bootstrap bundle's
+  `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`. An owner outside them is malformed. A
   delegated grant must name the same owner as its grantor's record, so a
   recreated tenant (new UID) or a changed owner invalidates delegation.
 - **The API must send the live Tenant UID.** Tikti cannot verify on its own

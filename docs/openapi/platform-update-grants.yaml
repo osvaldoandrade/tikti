@@ -151,15 +151,23 @@ components:
           type: string
           enum: [installation, tenant]
         installationId:
+          description: The bootstrap bundle's installationId grammar.
           type: string
+          maxLength: 63
+          pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$'
         tenantId:
+          description: The Cluster CRD's spec.owner.tenantId grammar.
           type: string
+          maxLength: 63
+          pattern: '^[a-z][a-z0-9-]{1,62}$'
         tenantUid:
           description: >-
             The live Tenant object's UID, read by the API at the time of the
-            call. A recreated tenant has a new UID, which is how Tikti tells
-            it from the tenant the grant recorded.
+            call, as a canonical lowercase UUID. A recreated tenant has a new
+            UID, which is how Tikti tells it from the tenant the grant
+            recorded.
           type: string
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
         attachedBy:
           description: The immutable principal recorded by the attach path.
           type: string
