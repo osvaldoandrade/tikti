@@ -39,7 +39,7 @@ func TestPlatformUpdateGrantLookupWireContract(t *testing.T) {
 	engine := gin.New()
 	handler := NewPlatformUpdateGrantLookupHandler(fake)
 	engine.Any("/lookup", handler)
-	valid := `{"version":"platform-update-grants.tikti/v1","principal":"operator","role":"MASTER_ADMIN","scope":"code"}`
+	valid := `{"version":"platform-update-grants.tikti/v1","purpose":"recheck","principal":"operator","role":"MASTER_ADMIN","scope":"code"}`
 	authenticated := strings.Replace(valid, `"scope":"code"`, `"scope":"code","authentication":{"sessionId":"AAAAAAAAAAAAAAAAAAAAAA","tokenVersion":2}`, 1)
 	for _, test := range []struct {
 		name        string
@@ -83,6 +83,9 @@ func TestPlatformUpdateGrantLookupWireContract(t *testing.T) {
 	}
 	if got := fake.seen[2].Authentication; got == nil || got.SessionID != "AAAAAAAAAAAAAAAAAAAAAA" || got.TokenVersion == nil || *got.TokenVersion != 2 {
 		t.Fatalf("authentication decoded as %+v", got)
+	}
+	if got := fake.seen[0].Purpose; got != domain.PlatformUpdateGrantLookupPurposeRecheck {
+		t.Fatalf("purpose decoded as %q", got)
 	}
 
 	unavailable := gin.New()

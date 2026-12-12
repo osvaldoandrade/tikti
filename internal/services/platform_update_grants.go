@@ -568,7 +568,10 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 			response = domain.NotGrantedPlatformUpdateLookup()
 		}
 	}()
+	// The purpose has no default, and an admission is never answered without
+	// the recent-authentication proof (ADR-0031 revision 8, Phase 2a).
 	if s == nil || s.repo == nil || s.users == nil || ctx == nil || req.Version != domain.PlatformUpdateGrantLookupVersion ||
+		!req.Purpose.Valid() || (req.Purpose == domain.PlatformUpdateGrantLookupPurposeAdmission && req.Authentication == nil) ||
 		!domain.ValidPlatformUpdatePrincipal(req.Principal) || !domain.ValidPlatformUpdateRole(req.Role) ||
 		!domain.ValidPlatformUpdateScope(s.policy, req.Role, req.Scope) ||
 		(req.Role == domain.PlatformUpdateRoleWorkloadAdmin) != (req.Cluster != nil) {

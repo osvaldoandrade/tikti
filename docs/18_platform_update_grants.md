@@ -250,10 +250,12 @@ the principal can cure by signing in again is `ErrPlatformUpdateStepUpRequired`;
 an inactive user is denied; a registry or user-store failure, or a service
 built without the proof, is unavailable.
 
-**Apply, rollback and license changes** use the lookup with `authentication`
-(below). The API sends it when it accepts an apply or a rollback and on every
-license change. Stage re-checks of an accepted operation omit it, so a long
-apply is not cut off by the window.
+**Apply, rollback and license changes** use the lookup with
+`purpose: admission` and `authentication` (below). The API sends them when it
+accepts an apply or a rollback and on every license change; Tikti refuses an
+admission without `authentication`. Stage re-checks of an accepted operation
+use `purpose: recheck` and omit `authentication`, so a long apply is not cut
+off by the window.
 
 **Rollback.** Revert the commit. The keys are unused by every other path;
 deleting them removes only these grants.
@@ -261,7 +263,17 @@ deleting them removes only these grants.
 ## Lookup contract `platform-update-grants.tikti/v1`
 
 The wire format is `docs/openapi/platform-update-grants.yaml`.
-- **Input:** `version`, `principal`, `role`, `scope`; `cluster`, required
+- **Purpose** (ADR-0031 revision 8, Phase 2a). Every lookup carries
+  `purpose`, with no default:
+  - `admission`: the API accepts an apply, a rollback or a license change.
+    `authentication` is required; an admission lookup without it answers
+    `granted: false`, without `stepUpRequired`, even for a valid grant.
+  - `recheck`: the API re-checks an accepted operation before a stage.
+    `authentication` may be omitted; when present it is proven as for
+    admission.
+
+  A missing or unknown `purpose` answers `granted: false`.
+- **Input:** `version`, `purpose`, `principal`, `role`, `scope`; `cluster`, required
   for WORKLOAD_ADMIN and forbidden otherwise; and optionally `authentication`
   (`sessionId`, `tokenVersion`, `sessionTenantId` and `tenantVersion`: the
   bearer's `sid`, `ver`, `tid` and `tver`). In a lookup, `sessionTenantId` is
@@ -303,7 +315,8 @@ The wire format is `docs/openapi/platform-update-grants.yaml`.
 
 The lookup fails closed. Every one of these answers `granted: false`, with no
 ID or grantor:
-- an unknown version, role or scope;
+- an unknown version, purpose, role or scope;
+- `purpose: admission` without `authentication`;
 - a scope outside the policy;
 - a WORKLOAD_ADMIN lookup without `cluster`, or with an owner that differs
   from the grant's; any other role with `cluster`;

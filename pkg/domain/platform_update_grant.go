@@ -572,10 +572,33 @@ func ValidatePlatformUpdateGrantRecord(policy PlatformUpdateGrantPolicy, key Pla
 	return nil
 }
 
+// PlatformUpdateGrantLookupPurpose says why the API asks (ADR-0031 revision 8,
+// Phase 2a "Tikti"). It has no default: a missing or unknown purpose answers
+// not granted.
+type PlatformUpdateGrantLookupPurpose string
+
+const (
+	// PlatformUpdateGrantLookupPurposeAdmission is the API accepting an apply,
+	// a rollback or a license change. It requires authentication: an
+	// admission lookup without it is never granted.
+	PlatformUpdateGrantLookupPurposeAdmission PlatformUpdateGrantLookupPurpose = "admission"
+	// PlatformUpdateGrantLookupPurposeRecheck is the re-check of an accepted
+	// operation before each stage. Authentication is optional; when present
+	// it is proven as for admission.
+	PlatformUpdateGrantLookupPurposeRecheck PlatformUpdateGrantLookupPurpose = "recheck"
+)
+
+// Valid accepts only the two closed purposes.
+func (p PlatformUpdateGrantLookupPurpose) Valid() bool {
+	return p == PlatformUpdateGrantLookupPurposeAdmission || p == PlatformUpdateGrantLookupPurposeRecheck
+}
+
 // PlatformUpdateGrantLookupRequest is the v1 lookup input.
 type PlatformUpdateGrantLookupRequest struct {
-	Version   string             `json:"version"`
-	Principal string             `json:"principal"`
+	Version string `json:"version"`
+	// Purpose is required: admission (with authentication) or recheck.
+	Purpose   PlatformUpdateGrantLookupPurpose `json:"purpose"`
+	Principal string                           `json:"principal"`
 	Role      PlatformUpdateRole `json:"role"`
 	Scope     string             `json:"scope"`
 	// Cluster is the cluster's current owner as the API reads it from the

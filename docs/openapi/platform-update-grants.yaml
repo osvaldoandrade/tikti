@@ -98,11 +98,23 @@ components:
     LookupRequest:
       type: object
       additionalProperties: false
-      required: [version, principal, role, scope]
+      required: [version, purpose, principal, role, scope]
       properties:
         version:
           type: string
           const: platform-update-grants.tikti/v1
+        purpose:
+          description: >-
+            Why the API asks (ADR-0031 revision 8, Phase 2a). Required, with no
+            default. admission is the API accepting an apply, a rollback or a
+            license change: it requires authentication, and an admission
+            lookup without it answers granted=false (never stepUpRequired).
+            recheck is the re-check of an accepted operation before each
+            stage: authentication may be omitted, and when present it is
+            proven as for admission. A missing or unknown purpose answers
+            granted=false.
+          type: string
+          enum: [admission, recheck]
         principal:
           description: Immutable Tikti user subject (sub).
           type: string

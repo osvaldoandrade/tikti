@@ -179,7 +179,7 @@ func TestPlatformUpdateGrantWritesRequireRecentAuthentication(t *testing.T) {
 
 func (f pugFixture) lookupAuthenticated(principal string, role domain.PlatformUpdateRole, scope string) domain.PlatformUpdateGrantLookupResponse {
 	return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{
-		Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope), Authentication: pugAuthentication(),
+		Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeAdmission, Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope), Authentication: pugAuthentication(),
 	})
 }
 
@@ -829,7 +829,7 @@ func TestPlatformUpdateInstallationScopeRolesBelongToTheOperatorTenant(t *testin
 	// the configured operator tenant.
 	changed := *f.service
 	changed.policy.OperatorTenantID = "other-operator"
-	if got := changed.Lookup(ctx, domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+	if got := changed.Lookup(ctx, domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck,
 		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}); got.Granted {
 		t.Fatalf("lookup after the operator tenant changed = %+v", got)
 	}
@@ -843,7 +843,7 @@ func TestPlatformUpdateGrantLookupChecksTheTenantVersion(t *testing.T) {
 	lookup := func(mutate func(*domain.PlatformUpdateAuthentication)) domain.PlatformUpdateGrantLookupResponse {
 		authentication := pugAuthentication()
 		mutate(authentication)
-		return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+		return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck,
 			Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation, Authentication: authentication})
 	}
 	current := int64(4)

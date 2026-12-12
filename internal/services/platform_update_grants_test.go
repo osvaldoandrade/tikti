@@ -216,7 +216,7 @@ func (f pugFixture) mustGrant(t *testing.T, req domain.PlatformUpdateGrantReques
 
 func (f pugFixture) lookup(principal string, role domain.PlatformUpdateRole, scope string) domain.PlatformUpdateGrantLookupResponse {
 	return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{
-		Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope),
+		Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck, Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope),
 	})
 }
 
@@ -337,10 +337,10 @@ func TestPlatformUpdateGrantLookupFailsClosed(t *testing.T) {
 	}{
 		{"missing version", domain.PlatformUpdateGrantLookupRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
 		{"future version", domain.PlatformUpdateGrantLookupRequest{Version: "platform-update-grants.tikti/v2", Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
-		{"unknown role", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "operator", Role: "platform-admin", Scope: pugInstallation}},
-		{"another installation", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: "conveste"}},
-		{"another principal", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "operator-2", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
-		{"invalid principal", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: "", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
+		{"unknown role", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck, Principal: "operator", Role: "platform-admin", Scope: pugInstallation}},
+		{"another installation", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck, Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: "conveste"}},
+		{"another principal", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck, Principal: "operator-2", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
+		{"invalid principal", domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck, Principal: "", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := f.service.Lookup(context.Background(), test.req); got.Granted || got.GrantID != "" || got.Grantor != "" ||
@@ -352,7 +352,7 @@ func TestPlatformUpdateGrantLookupFailsClosed(t *testing.T) {
 
 	// A record that no longer validates under policy is not authority.
 	moved := newPlatformUpdateGrantService(domain.PlatformUpdateGrantPolicy{InstallationID: "conveste"}, f.service.repo, f.service.now, f.service.newID)
-	if got := moved.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+	if got := moved.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck,
 		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}); got.Granted {
 		t.Fatalf("policy-moved lookup = %+v", got)
 	}
@@ -369,7 +369,7 @@ func TestPlatformUpdateGrantLookupFailsClosed(t *testing.T) {
 	// A cancelled caller and an unavailable store are refusals.
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got := f.service.Lookup(cancelled, domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+	if got := f.service.Lookup(cancelled, domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck,
 		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation}); got.Granted {
 		t.Fatalf("cancelled lookup = %+v", got)
 	}
@@ -402,7 +402,7 @@ func (panickingPlatformUpdateGrantRepo) Get(context.Context, domain.PlatformUpda
 
 func TestPlatformUpdateGrantLookupRecoversToNotGranted(t *testing.T) {
 	service := newPlatformUpdateGrantService(domain.PlatformUpdateGrantPolicy{InstallationID: pugInstallation}, panickingPlatformUpdateGrantRepo{}, time.Now, func() string { return "pug_x" })
-	got := service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+	got := service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck,
 		Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation})
 	if got.Granted || got.Version != domain.PlatformUpdateGrantLookupVersion {
 		t.Fatalf("Lookup() after panic = %+v", got)
@@ -418,7 +418,7 @@ func TestPlatformUpdateGrantLookupChecksLiveOwnerAndPrincipal(t *testing.T) {
 		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
 	f.mustBootstrap(t, pugBootstrap())
 	lookup := func(principal string, role domain.PlatformUpdateRole, scope string, cluster *domain.PlatformUpdateClusterOwner, authentication bool) domain.PlatformUpdateGrantLookupResponse {
-		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope, Cluster: cluster}
+		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck, Principal: principal, Role: role, Scope: scope, Cluster: cluster}
 		if authentication {
 			req.Authentication = pugAuthentication()
 		}
@@ -487,7 +487,7 @@ func TestPlatformUpdateGrantLookupRechecksTheGrantee(t *testing.T) {
 		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
 	f.mustBootstrap(t, pugBootstrap())
 	lookup := func(principal string, role domain.PlatformUpdateRole, scope string, authentication bool) domain.PlatformUpdateGrantLookupResponse {
-		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope,
+		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck, Principal: principal, Role: role, Scope: scope,
 			Cluster: pugCurrentOwner(role, scope)}
 		if authentication {
 			// The bearer is in the tenant the role belongs to.
@@ -581,7 +581,7 @@ func TestPlatformUpdateGrantLookupBindsTheSessionToTheRolesTenant(t *testing.T) 
 	lookup := func(principal string, role domain.PlatformUpdateRole, scope, sessionTenant string) domain.PlatformUpdateGrantLookupResponse {
 		authentication := pugAuthentication()
 		authentication.SessionTenantID = sessionTenant
-		return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+		return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Purpose: domain.PlatformUpdateGrantLookupPurposeRecheck,
 			Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope), Authentication: authentication})
 	}
 	for _, holder := range []struct {
@@ -605,5 +605,41 @@ func TestPlatformUpdateGrantLookupBindsTheSessionToTheRolesTenant(t *testing.T) 
 		if got := f.lookup(holder.principal, holder.role, holder.scope); !got.Granted || got.AuthenticatedAt != nil {
 			t.Fatalf("%s re-check after a foreign session = %+v", holder.principal, got)
 		}
+	}
+}
+
+// ADR-0031 revision 8, Phase 2a: the lookup carries a purpose with no
+// default. An admission without authentication is refused even for a valid
+// grant; a recheck may omit authentication.
+func TestPlatformUpdateGrantLookupPurpose(t *testing.T) {
+	f := newPUGFixture(t)
+	f.mustBootstrap(t, domain.PlatformUpdateGrantRequest{Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation,
+		Basis: domain.PlatformUpdateGrantBasisBootstrap, Grantor: domain.PlatformUpdateBootstrapGrantor})
+	lookup := func(purpose domain.PlatformUpdateGrantLookupPurpose, authentication *domain.PlatformUpdateAuthentication) domain.PlatformUpdateGrantLookupResponse {
+		return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+			Purpose: purpose, Principal: "operator", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: pugInstallation, Authentication: authentication})
+	}
+	if got := lookup(domain.PlatformUpdateGrantLookupPurposeAdmission, pugAuthentication()); !got.Granted || got.AuthenticatedAt == nil {
+		t.Fatalf("admission with authentication = %+v", got)
+	}
+	if got := lookup(domain.PlatformUpdateGrantLookupPurposeRecheck, nil); !got.Granted || got.AuthenticatedAt != nil {
+		t.Fatalf("recheck without authentication = %+v", got)
+	}
+	if got := lookup(domain.PlatformUpdateGrantLookupPurposeRecheck, pugAuthentication()); !got.Granted || got.AuthenticatedAt == nil {
+		t.Fatalf("recheck with authentication = %+v", got)
+	}
+	for _, purpose := range []domain.PlatformUpdateGrantLookupPurpose{"", "Admission", "apply", "recheck "} {
+		if got := lookup(purpose, pugAuthentication()); got.Granted || got.GrantID != "" || got.StepUpRequired {
+			t.Fatalf("purpose %q = %+v", purpose, got)
+		}
+	}
+	got := lookup(domain.PlatformUpdateGrantLookupPurposeAdmission, nil)
+	if got.Granted || got.GrantID != "" || got.Grantor != "" || got.StepUpRequired {
+		t.Fatalf("admission without authentication = %+v", got)
+	}
+	// A failed proof on an admission is still step-up, never granted.
+	f.auth.authenticatedAt = pugNow.Add(-time.Hour)
+	if got := lookup(domain.PlatformUpdateGrantLookupPurposeAdmission, pugAuthentication()); got.Granted || !got.StepUpRequired {
+		t.Fatalf("stale admission = %+v", got)
 	}
 }
