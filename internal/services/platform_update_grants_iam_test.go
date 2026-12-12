@@ -860,12 +860,13 @@ func TestPlatformUpdateGrantLookupChecksTheTenantVersion(t *testing.T) {
 	if got := lookup(func(a *domain.PlatformUpdateAuthentication) { a.TenantVersion = &current }); !got.Granted {
 		t.Fatalf("current tver = %+v", got)
 	}
-	// The tver is read for the tid the bearer names.
+	// A bearer whose tid is not the role's tenant is refused before its tver
+	// is read: no step-up can make it this role's session.
 	if got := lookup(func(a *domain.PlatformUpdateAuthentication) {
 		a.TenantVersion = &current
 		a.SessionTenantID = pugTenant
-	}); got.Granted || !got.StepUpRequired {
-		t.Fatalf("tver of another tenant = %+v", got)
+	}); got.Granted || got.StepUpRequired {
+		t.Fatalf("tid of another tenant = %+v", got)
 	}
 
 	// Malformed or unverifiable: not granted, and no step-up is offered.

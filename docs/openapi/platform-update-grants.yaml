@@ -176,8 +176,10 @@ components:
         The bearer the API verified for the principal: its sid, ver, tid and
         tver claims. sessionId and tokenVersion are always required; a
         bearer without sid predates the session registry and gets
-        stepUpRequired. In a lookup, sessionTenantId is also required
-        (without it the answer is granted=false, without stepUpRequired).
+        stepUpRequired. In a lookup, sessionTenantId is also required and
+        must be the tenant the role belongs to, the principal's home tenant
+        (without it, or with any other tenant, the answer is granted=false,
+        without stepUpRequired).
         In a GrantSession the session carries tid and tver; sessionTenantId
         and tenantVersion may repeat them and must not contradict them.
       type: object

@@ -611,6 +611,13 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 	if !req.Authentication.ValidLookupTenant() {
 		return response
 	}
+	// The presented session must be in the tenant the role belongs to: the
+	// principal's home tenant, which the grantee rules above bound to the
+	// operator tenant or to the cluster's tenant. A session in any other
+	// tenant is not this role's session; no step-up can change that.
+	if req.Authentication.SessionTenantID != domain.PlatformUpdateUserTenant(user) {
+		return response
+	}
 	evidence, err := s.freshAuthentication(ctx, req.Principal, req.Authentication)
 	if err == nil {
 		err = s.tenantVersionCurrent(ctx, req.Principal, req.Authentication.SessionTenantID, req.Authentication.PresentedTenantVersion())

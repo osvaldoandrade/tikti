@@ -490,7 +490,11 @@ func TestPlatformUpdateGrantLookupRechecksTheGrantee(t *testing.T) {
 		req := domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion, Principal: principal, Role: role, Scope: scope,
 			Cluster: pugCurrentOwner(role, scope)}
 		if authentication {
+			// The bearer is in the tenant the role belongs to.
 			req.Authentication = pugAuthentication()
+			if scope == pugTenantCluster {
+				req.Authentication.SessionTenantID = pugTenant
+			}
 		}
 		return f.service.Lookup(context.Background(), req)
 	}
@@ -562,4 +566,44 @@ func TestPlatformUpdateGrantLookupRechecksTheGrantee(t *testing.T) {
 		}
 	}
 	f.auth.users = nil
+}
+
+// A lookup with authentication answers for the session the API presents. That
+// session must be in the tenant the role belongs to, the principal's home
+// tenant: a bearer in any other tenant is not granted, and no step-up is
+// offered, for the operator's MASTER_ADMIN and a tenant cluster's
+// WORKLOAD_ADMIN alike.
+func TestPlatformUpdateGrantLookupBindsTheSessionToTheRolesTenant(t *testing.T) {
+	f := newPUGFixture(t)
+	f.mustGrant(t, domain.PlatformUpdateGrantRequest{Principal: "attacher", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: pugTenantCluster,
+		Basis: domain.PlatformUpdateGrantBasisAttach, Grantor: "attacher", Session: pugSession(pugTenant), Cluster: pugTenantOwner()})
+	f.mustBootstrap(t, pugBootstrap())
+	lookup := func(principal string, role domain.PlatformUpdateRole, scope, sessionTenant string) domain.PlatformUpdateGrantLookupResponse {
+		authentication := pugAuthentication()
+		authentication.SessionTenantID = sessionTenant
+		return f.service.Lookup(context.Background(), domain.PlatformUpdateGrantLookupRequest{Version: domain.PlatformUpdateGrantLookupVersion,
+			Principal: principal, Role: role, Scope: scope, Cluster: pugCurrentOwner(role, scope), Authentication: authentication})
+	}
+	for _, holder := range []struct {
+		principal, home, other string
+		role                   domain.PlatformUpdateRole
+		scope                  string
+	}{
+		{"operator", pugOperatorHome, pugTenant, domain.PlatformUpdateRoleMasterAdmin, pugInstallation},
+		{"operator", pugOperatorHome, "other-tenant", domain.PlatformUpdateRoleMasterAdmin, pugInstallation},
+		{"attacher", pugTenant, pugOperatorHome, domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster},
+		{"attacher", pugTenant, "other-tenant", domain.PlatformUpdateRoleWorkloadAdmin, pugTenantCluster},
+	} {
+		if got := lookup(holder.principal, holder.role, holder.scope, holder.home); !got.Granted || got.AuthenticatedAt == nil {
+			t.Fatalf("%s in %s: lookup = %+v", holder.principal, holder.home, got)
+		}
+		if got := lookup(holder.principal, holder.role, holder.scope, holder.other); got.Granted || got.StepUpRequired ||
+			got.GrantID != "" || got.Grantor != "" || got.AuthenticatedAt != nil {
+			t.Fatalf("%s in %s: lookup = %+v", holder.principal, holder.other, got)
+		}
+		// Without authentication the stage re-check does not depend on a session.
+		if got := f.lookup(holder.principal, holder.role, holder.scope); !got.Granted || got.AuthenticatedAt != nil {
+			t.Fatalf("%s re-check after a foreign session = %+v", holder.principal, got)
+		}
+	}
 }

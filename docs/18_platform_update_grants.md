@@ -262,8 +262,10 @@ The wire format is `docs/openapi/platform-update-grants.yaml`.
   for WORKLOAD_ADMIN and forbidden otherwise; and optionally `authentication`
   (`sessionId`, `tokenVersion`, `sessionTenantId` and `tenantVersion`: the
   bearer's `sid`, `ver`, `tid` and `tver`). In a lookup, `sessionTenantId` is
-  required with `authentication`; `tenantVersion` is absent when the token has
-  no `tver` (read as 0).
+  required with `authentication` and must be the tenant the role belongs to:
+  the principal's home tenant (`companyId`), which "Live principal" binds to
+  the operator tenant or to the cluster's tenant. `tenantVersion` is absent
+  when the token has no `tver` (read as 0).
 - **Live owner.** `cluster` is the cluster's current owner as the API reads it
   from the Cluster's `spec.owner` (cluster UID, `type`, installation ID and, for
   a tenant's cluster, tenant ID, tenant UID and attaching principal). It must
@@ -309,8 +311,9 @@ ID or grantor:
 - a 2-second timeout;
 - a cancelled caller;
 - a panic;
-- with `authentication`: a missing or malformed `sessionTenantId`, an
-  unreadable tenant version, or any failure of the proof (with
+- with `authentication`: a missing or malformed `sessionTenantId`, a
+  `sessionTenantId` other than the principal's home tenant (no
+  `stepUpRequired`), an unreadable tenant version, or any failure of the proof (with
   `stepUpRequired` only as described above).
 
 The caller must also treat any non-200 answer, or a body it cannot decode, as
