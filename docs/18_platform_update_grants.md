@@ -12,7 +12,10 @@ audited in the hash-chained trail (docs/iam/03) and require recent
 authentication (docs/iam/02, 04). Everything sits behind
 `platformUpdateGrants.enabled`, which defaults to false: disabled, no route is
 mounted, no service is wired and nothing is written; `internal/app` has a test
-for this. What remains is in [Later phases](#later-phases).
+for this. The CLI bearer that `cf update` needs is bound to its Console
+session behind a separate flag, `codeAdminCLISessionBinding`, also false by
+default ([Native CLI bearers](#native-cli-bearers)). What remains is in
+[Later phases](#later-phases).
 
 ## Routes
 
@@ -369,6 +372,94 @@ off by the window.
 **Rollback.** Revert the commit. The keys are unused by every other path;
 deleting them removes only these grants.
 
+## Native CLI bearers
+
+ADR-0031 revision 10 (H1), revision 11 condition 10 and revision 12
+conditions 15-16. `cf update apply` runs in the Code Foundry CLI, so an
+admission must be provable from a CLI bearer. Everything here sits behind
+`codeAdminCLISessionBinding` (top-level Tikti configuration, false by
+default; it requires `codeAdminCLIEnabled` and `iam.sessions.enabled`). With
+it off, the CLI login and these routes behave exactly as before.
+
+**The CLI bearer carries the session.** With the flag on, the CLI login
+(docs/adr/0013, "Session binding") admits only a Console source token that
+carries `sid`, and `tver` for its `tid`; both CLI bearers keep them. A
+session revocation, a `tver` bump or a token-version bump refuses the CLI
+bearer on its next validation, because `ValidateAccessToken` runs the
+session checks before the CLI checks. The CLI bearer also accepts exactly
+the MFA method lists Tikti writes (`["hwk","mfa","pwd"]`,
+`["mfa","otp","pwd"]`, `["mfa","pwd"]`), so an MFA-fresh Console session
+can be carried to the CLI. The recent-authentication proof is unchanged: it
+reads the session registry, never the bearer's `amr`.
+
+**Two allow tables, deny by default.**
+
+| Table | Lives in | Decides |
+|---|---|---|
+| Routes a native CLI bearer may call at all | the API (CFP-121 S5) | every API route; unlisted routes refuse a bearer with `native_client_id` |
+| Recent-authentication actions a native bearer may prove | Tikti (`platformUpdateNativeClientAllowTable`) | grant write, grant revocation, lookup |
+
+Why the route table lives in the API: the CLI bearer's audience is the API;
+only the API receives it and only the API knows its routes. Tikti never
+receives a user bearer on these grant routes (they refuse `Authorization`);
+it receives the session the API verified. So Tikti cannot route-gate the
+bearer, but it can, and does, refuse to prove recent authentication for a
+native client it has not listed, whatever the API's table says.
+
+Tikti's table today:
+
+| Action | Native clients accepted |
+|---|---|
+| lookup (`admission`, or `recheck` with `authentication`) | `code-admin` (the Code Foundry CLI) |
+| grant write | none |
+| grant revocation | none |
+
+Grant writes and revocations stay Console-only. Tikti has no distribution
+or enrollment route yet (ADR-0031 revision 9 Phase 2b); when one is added,
+it gets its own row, absent by default.
+
+**The wire.** `authentication.nativeClientId` is the bearer's
+`native_client_id` claim as the API verified it, or the empty string for a
+Console bearer. With the flag on:
+- it is required on every presented `authentication`; a missing value is
+  ambiguous and refused (`PlatformUpdateGrantInvalid`; a lookup answers
+  `granted: false`);
+- a client the table does not list for the action is refused once the
+  request is well formed, before the grantor, grantee and
+  recent-authentication checks (`PlatformUpdateGrantDenied`, audited with
+  reason `denied`;
+  a lookup answers `granted: false` and never `stepUpRequired`);
+- a listed client goes through every other check, including the
+  recent-authentication proof, unchanged.
+
+With the flag off the field is not part of the contract: a request that
+carries it gets exactly the answer an unknown field got before (400 with
+the same body), and the service is not called.
+
+**What stays refused.**
+- A rewritten-tenant session. A CLI login for a target other than the home
+  tenant issues a workload bearer whose `tid` differs from `principal_tid`;
+  a grant write or revocation from it is rewritten, and an admission lookup
+  refuses a `sessionTenantId` other than the principal's home tenant.
+- Session self-service (`/v1/accounts/sessions/*`) with anything but an ID
+  token.
+- A CLI refresh token: the CLI login issues none.
+
+**What the API must do (S5)** before this flag is turned on, in the same
+promotion (revision 12, condition 15):
+- keep its own deny-by-default route table for native CLI bearers;
+- take `sid`, `ver`, `tid`, `tver` and `native_client_id` from verified
+  claims only, and forward `native_client_id` (or `""`) as
+  `authentication.nativeClientId` on every grant write, revocation and
+  authenticated lookup;
+- count a missing `principal_tid`, or one that differs from `tid`, as
+  rewritten.
+
+**Rollback.** Turn the flag off. The API must stop sending
+`nativeClientId` first, or every authenticated call answers 400. Turning it
+off also stops CLI admission (ADR-0031 revision 12 records the CLI-token
+change as one-way for that reason).
+
 ## Lookup contract `platform-update-grants.tikti/v1`
 
 The wire format is `docs/openapi/platform-update-grants.yaml`.
@@ -385,7 +476,9 @@ The wire format is `docs/openapi/platform-update-grants.yaml`.
 - **Input:** `version`, `purpose`, `principal`, `role`, `scope`; `cluster`, required
   for WORKLOAD_ADMIN and forbidden otherwise; and optionally `authentication`
   (`sessionId`, `tokenVersion`, `sessionTenantId` and `tenantVersion`: the
-  bearer's `sid`, `ver`, `tid` and `tver`). In a lookup, `sessionTenantId` is
+  bearer's `sid`, `ver`, `tid` and `tver`; and, only while
+  `codeAdminCLISessionBinding` is on, `nativeClientId`, see
+  [Native CLI bearers](#native-cli-bearers)). In a lookup, `sessionTenantId` is
   required with `authentication` and must be the tenant the role belongs to:
   the principal's home tenant (`companyId`), which "Live principal" binds to
   the operator tenant or to the cluster's tenant. `tenantVersion` is absent
@@ -579,7 +672,8 @@ these grants, so they are not a reviewable entitlement yet:
 ## Later phases
 
 - The API client: forward `tikti_platform_privilege`, `scope`, `sid`, `ver`,
-  `tid` and `tver` verbatim; send the cluster's current `spec.owner`, with the
+  `tid` and `tver` verbatim, and, with `codeAdminCLISessionBinding`,
+  `native_client_id` as `authentication.nativeClientId`; send the cluster's current `spec.owner`, with the
   live Tenant object's UID, on every grant and WORKLOAD_ADMIN lookup; send
   `authentication` on apply, rollback and license changes; map
   `stepUpRequired` to a step-up prompt in the CLI and Console.

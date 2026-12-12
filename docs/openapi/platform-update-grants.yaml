@@ -430,6 +430,22 @@ components:
             revocation since the token was issued).
           type: integer
           minimum: 0
+        nativeClientId:
+          description: >-
+            The bearer's native_client_id claim as the API verified it: the
+            empty string for a Console (browser) bearer, the native client's
+            ID otherwise. Only while Tikti's codeAdminCLISessionBinding is
+            on: it is then required on every authentication, and Tikti's
+            allow table decides which native clients each action accepts.
+            Today only the lookup (admission, or a re-check with
+            authentication) accepts "code-admin", the Code Foundry CLI; a
+            grant write or a revocation by a native bearer is refused with
+            PlatformUpdateGrantDenied, and a lookup answers granted=false
+            without stepUpRequired. A missing value is refused as
+            PlatformUpdateGrantInvalid (granted=false for a lookup). While
+            the flag is off the field is not part of the contract: a request
+            that carries it is refused exactly as an unknown field (400).
+          type: string
     LookupResponse:
       type: object
       additionalProperties: false

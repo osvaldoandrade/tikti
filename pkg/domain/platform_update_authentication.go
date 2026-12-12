@@ -67,6 +67,14 @@ type PlatformUpdateAuthentication struct {
 	// everywhere in Tikti (docs/iam/04), a missing tver reads as 0; it must
 	// equal the principal's current tenant version for that tenant.
 	TenantVersion *int64 `json:"tenantVersion,omitempty"`
+	// NativeClientID is the bearer's native_client_id claim as the API
+	// verified it: empty for a Console (browser) bearer, the native client's
+	// ID for a native bearer such as the Code Foundry CLI's. Tikti's own
+	// allow table decides which native clients each recent-authentication
+	// action accepts (docs/18, "Native CLI bearers"). It is read, and
+	// required, only while codeAdminCLISessionBinding is on; with it off a
+	// request that carries it is refused as an unknown field, as before.
+	NativeClientID *string `json:"nativeClientId,omitempty"`
 }
 
 // PresentedTenantVersion is the tver to compare: a missing value is 0.

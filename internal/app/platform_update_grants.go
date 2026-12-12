@@ -69,6 +69,7 @@ func newPlatformUpdateGrantService(cfg *config.Config, client *redis.Client, use
 		services.WithPlatformUpdateFreshAuthentication(grants.FreshAuthenticationPolicy(), sessions, users),
 		services.WithPlatformUpdateWorkloadAccounts(services.NewPlatformUpdateAttestedWorkloadAccountReader(
 			services.NewPlatformUpdateWorkloadAccountReader(cfg.WorkloadAccountBFF.Clients, roles), records)),
+		services.WithPlatformUpdateNativeClientBinding(cfg.CodeAdminCLISessionBinding),
 	), nil
 }
 
@@ -113,11 +114,14 @@ func setupPlatformUpdateGrantMappings(engine *gin.Engine, cfg *config.Config, se
 	machine := func(handler gin.HandlerFunc) []gin.HandlerFunc {
 		return []gin.HandlerFunc{controllers.RequirePlatformUpdateGrantMachineCaller(false), installationAPIKey(cfg), handler}
 	}
+	// codeAdminCLISessionBinding admits authentication.nativeClientId; off,
+	// it is refused as an unknown field (docs/18, "Native CLI bearers").
+	native := controllers.WithPlatformUpdateGrantNativeClientBinding(cfg.CodeAdminCLISessionBinding)
 	routes := map[string][]gin.HandlerFunc{
-		platformUpdateGrantsPrefix:                     machine(controllers.NewPlatformUpdateGrantHandler(service)),
-		platformUpdateGrantsPrefix + "/revoke":         machine(controllers.NewPlatformUpdateGrantRevokeHandler(service)),
+		platformUpdateGrantsPrefix:                     machine(controllers.NewPlatformUpdateGrantHandler(service, native)),
+		platformUpdateGrantsPrefix + "/revoke":         machine(controllers.NewPlatformUpdateGrantRevokeHandler(service, native)),
 		platformUpdateGrantsPrefix + "/revoke-retired": machine(controllers.NewPlatformUpdateGrantRetiredRevokeHandler(service)),
-		platformUpdateGrantsPrefix + "/lookup":         machine(controllers.NewPlatformUpdateGrantLookupHandler(service)),
+		platformUpdateGrantsPrefix + "/lookup":         machine(controllers.NewPlatformUpdateGrantLookupHandler(service, native)),
 		platformUpdateGrantsPrefix + "/bootstrap": {controllers.RequirePlatformUpdateGrantMachineCaller(true),
 			controllers.NewPlatformUpdateGrantBootstrapHandler(service, verifier)},
 	}

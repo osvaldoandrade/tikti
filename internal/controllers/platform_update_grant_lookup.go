@@ -21,7 +21,7 @@ const platformUpdateGrantLookupMaxBody = 4096
 // only while platformUpdateGrants.enabled is true, behind the installation
 // service key and RequirePlatformUpdateGrantMachineCaller, never a browser
 // session. Every failure answers granted=false.
-func NewPlatformUpdateGrantLookupHandler(service services.PlatformUpdateGrantService) gin.HandlerFunc {
+func NewPlatformUpdateGrantLookupHandler(service services.PlatformUpdateGrantService, options ...PlatformUpdateGrantHandlerOption) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.Header("X-Content-Type-Options", "nosniff")
@@ -54,6 +54,10 @@ func NewPlatformUpdateGrantLookupHandler(service services.PlatformUpdateGrantSer
 			return
 		}
 		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			refuse(http.StatusBadRequest)
+			return
+		}
+		if platformUpdateNativeClientFieldRefused(options, request.Authentication) {
 			refuse(http.StatusBadRequest)
 			return
 		}

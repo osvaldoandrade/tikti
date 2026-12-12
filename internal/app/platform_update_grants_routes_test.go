@@ -352,3 +352,33 @@ func TestPlatformUpdateGrantsRoutesAndTheirAuthentication(t *testing.T) {
 		t.Fatal("trail holds a session ID or a token")
 	}
 }
+
+// codeAdminCLISessionBinding reaches the mounted grant routes: off,
+// authentication.nativeClientId is refused as an unknown field; on, it is
+// part of the contract and the service applies its allow table.
+func TestPlatformUpdateGrantsNativeClientFieldFollowsTheBinding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	issuer := newProjectedIssuer(t, pugAppProjectedIssuer)
+	server := miniredis.RunT(t)
+	seedPlatformUpdateProvisionedByRecord(t, server.Addr())
+	lookup := `{"version":"platform-update-grants.tikti/v1","purpose":"admission","principal":"u-operator","role":"MASTER_ADMIN","scope":"code",` +
+		`"authentication":{"sessionId":"AAAAAAAAAAAAAAAAAAAAAA","tokenVersion":0,"sessionTenantId":"codecompany","nativeClientId":"code-admin"}}`
+	for _, binding := range []bool{false, true} {
+		cfg := platformUpdateGrantsAppConfig(t, server.Addr(), issuer.server.URL+"/jwks", true)
+		cfg.CodeAdminCLIEnabled, cfg.CodeAdminCLISessionBinding = binding, binding
+		cfg.JwtSecret = strings.Repeat("k", 32)
+		application, err := NewApplication(cfg)
+		if err != nil {
+			t.Fatalf("binding %v: NewApplication() error = %v", binding, err)
+		}
+		recorder := pugAppRequest(application.Engine, http.MethodPost, platformUpdateGrantsPrefix+"/lookup", lookup, map[string]string{"X-API-Key": pugAppAPIKey})
+		_ = application.Redis.Close()
+		want := http.StatusBadRequest
+		if binding {
+			want = http.StatusOK
+		}
+		if recorder.Code != want || strings.Contains(recorder.Body.String(), `"granted":true`) {
+			t.Fatalf("binding %v: status=%d body=%s", binding, recorder.Code, recorder.Body.String())
+		}
+	}
+}

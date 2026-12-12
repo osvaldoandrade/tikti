@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
+	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -183,6 +184,61 @@ func WithPlatformUpdateFreshAuthentication(policy domain.PlatformUpdateFreshAuth
 	return func(s *platformUpdateGrantService) { s.fresh, s.sessions, s.users = policy, sessions, users }
 }
 
+// WithPlatformUpdateNativeClientBinding follows codeAdminCLISessionBinding.
+// On, every presented authentication must name the bearer's native client
+// (empty for a Console bearer), and Tikti's allow table decides which native
+// clients each action accepts. Off, a named native client is refused as an
+// unknown field, as before.
+func WithPlatformUpdateNativeClientBinding(enabled bool) PlatformUpdateGrantOption {
+	return func(s *platformUpdateGrantService) { s.nativeClientBinding = enabled }
+}
+
+// platformUpdateNativeAction is one of Tikti's own recent-authentication
+// actions.
+type platformUpdateNativeAction string
+
+const (
+	platformUpdateNativeActionGrant  platformUpdateNativeAction = "grant"
+	platformUpdateNativeActionRevoke platformUpdateNativeAction = "revoke"
+	platformUpdateNativeActionLookup platformUpdateNativeAction = "lookup"
+)
+
+// platformUpdateNativeClientAllowTable is Tikti's per-action allow table for
+// native bearers (ADR-0031 revision 11 condition 10, revision 12 condition
+// 15). Deny by default: an action absent from the table, or a client absent
+// from its entry, is refused. Only the admission (and an authenticated
+// re-check) of an apply, a rollback or a license change accepts the CLI
+// bearer: `cf update` is the CLI's. Grant writes and revocations stay
+// Console-only. The API keeps its own deny-by-default table for the routes a
+// native bearer may call at all; this one binds Tikti's own proof.
+var platformUpdateNativeClientAllowTable = map[platformUpdateNativeAction][]string{
+	platformUpdateNativeActionLookup: {nativeauth.CLIClientID},
+}
+
+// nativeClientAllowed applies the allow table to one presented
+// authentication. Without authentication there is nothing to bind; the
+// recent-authentication proof answers as before.
+func (s *platformUpdateGrantService) nativeClientAllowed(action platformUpdateNativeAction, presented *domain.PlatformUpdateAuthentication) error {
+	if presented == nil {
+		return nil
+	}
+	if !s.nativeClientBinding {
+		if presented.NativeClientID != nil {
+			return domain.ErrInvalidArgument
+		}
+		return nil
+	}
+	if presented.NativeClientID == nil {
+		// The API did not say which client the bearer belongs to: ambiguous.
+		return domain.ErrInvalidArgument
+	}
+	client := *presented.NativeClientID
+	if client == "" || slices.Contains(platformUpdateNativeClientAllowTable[action], client) {
+		return nil
+	}
+	return domain.ErrPlatformUpdateGrantDenied
+}
+
 type platformUpdateGrantService struct {
 	policy   domain.PlatformUpdateGrantPolicy
 	repo     repository.PlatformUpdateGrantRepository
@@ -195,6 +251,8 @@ type platformUpdateGrantService struct {
 	workloadAccounts PlatformUpdateWorkloadAccountReader
 	now              func() time.Time
 	newID            func() string
+	// nativeClientBinding is codeAdminCLISessionBinding.
+	nativeClientBinding bool
 }
 
 // NewPlatformUpdateGrantService binds the service to installation policy.
@@ -254,7 +312,12 @@ func (s *platformUpdateGrantService) write(ctx context.Context, req domain.Platf
 	// Refusals come before the recent-authentication proof, so step-up is
 	// never offered for a grant that would be refused anyway.
 	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
-		// AuthorizePlatformUpdateGrant guarantees a session here.
+		// AuthorizePlatformUpdateGrant guarantees a session here. No native
+		// bearer writes a grant (platformUpdateNativeClientAllowTable).
+		if err := s.nativeClientAllowed(platformUpdateNativeActionGrant, req.Session.Authentication); err != nil {
+			s.recordRefusal(ctx, req, true, err)
+			return nil, nil, err
+		}
 		if err := s.checkGrantor(ctx, req, requirement); err != nil {
 			s.recordRefusal(ctx, req, true, err)
 			return nil, nil, err
@@ -614,6 +677,13 @@ func (s *platformUpdateGrantService) Revoke(ctx context.Context, req domain.Plat
 		return nil, err
 	}
 	// Refusals come before the recent-authentication proof, as for grants.
+	// No native bearer revokes a grant (platformUpdateNativeClientAllowTable).
+	if req.Session != nil {
+		if err := s.nativeClientAllowed(platformUpdateNativeActionRevoke, req.Session.Authentication); err != nil {
+			s.recordRevocation(ctx, actor, req.GrantID, target, true, err)
+			return nil, err
+		}
+	}
 	if err := s.checkSessionHolder(ctx, req.Revoker, req.Session, requirement.RevokerGrant.Role, target.Cluster); err != nil {
 		s.recordRevocation(ctx, actor, req.GrantID, target, true, err)
 		return nil, err
@@ -756,6 +826,11 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 		!domain.ValidPlatformUpdatePrincipal(req.Principal) || !domain.ValidPlatformUpdateRole(req.Role) ||
 		!domain.ValidPlatformUpdateScope(s.policy, req.Role, req.Scope) ||
 		(req.Role == domain.PlatformUpdateRoleWorkloadAdmin) != (req.Cluster != nil) {
+		return response
+	}
+	// The bearer's native client must be listed for the lookup; a refusal
+	// here never offers step-up.
+	if s.nativeClientAllowed(platformUpdateNativeActionLookup, req.Authentication) != nil {
 		return response
 	}
 	ctx, cancel := context.WithTimeout(ctx, platformUpdateGrantLookupTimeout)

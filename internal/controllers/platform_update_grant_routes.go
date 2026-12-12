@@ -95,6 +95,32 @@ type platformUpdateGrantWireError struct {
 	Code    string `json:"code"`
 }
 
+// PlatformUpdateGrantHandlerOption configures the grant write, revocation
+// and lookup handlers.
+type PlatformUpdateGrantHandlerOption func(*platformUpdateGrantHandlerOptions)
+
+type platformUpdateGrantHandlerOptions struct{ nativeClientBinding bool }
+
+// WithPlatformUpdateGrantNativeClientBinding follows
+// codeAdminCLISessionBinding. Without it, authentication.nativeClientId is
+// refused exactly as an unknown field was before the field existed: the same
+// status and body, before the service is called.
+func WithPlatformUpdateGrantNativeClientBinding(enabled bool) PlatformUpdateGrantHandlerOption {
+	return func(o *platformUpdateGrantHandlerOptions) { o.nativeClientBinding = enabled }
+}
+
+// platformUpdateNativeClientFieldRefused reports a nativeClientId the
+// handler must refuse as an unknown field.
+func platformUpdateNativeClientFieldRefused(options []PlatformUpdateGrantHandlerOption, presented *domain.PlatformUpdateAuthentication) bool {
+	var resolved platformUpdateGrantHandlerOptions
+	for _, option := range options {
+		if option != nil {
+			option(&resolved)
+		}
+	}
+	return presented != nil && presented.NativeClientID != nil && !resolved.nativeClientBinding
+}
+
 func platformUpdateGrantRefuse(c *gin.Context, status int, code string) {
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
@@ -188,11 +214,15 @@ func platformUpdateGrantWrite(service services.PlatformUpdateGrantService, handl
 
 // NewPlatformUpdateGrantHandler serves the delegated grant. The API calls it
 // with its service credential and the grantor's verified session.
-func NewPlatformUpdateGrantHandler(service services.PlatformUpdateGrantService) gin.HandlerFunc {
+func NewPlatformUpdateGrantHandler(service services.PlatformUpdateGrantService, options ...PlatformUpdateGrantHandlerOption) gin.HandlerFunc {
 	return platformUpdateGrantWrite(service, func(c *gin.Context) {
 		var request platformUpdateGrantWireRequest
 		if status, code, ok := decodePlatformUpdateGrantBody(c, platformUpdateGrantWriteMaxBody, &request); !ok {
 			platformUpdateGrantRefuse(c, status, code)
+			return
+		}
+		if request.Session != nil && platformUpdateNativeClientFieldRefused(options, request.Session.Authentication) {
+			platformUpdateGrantRefuse(c, http.StatusBadRequest, PlatformUpdateGrantCodeInvalid)
 			return
 		}
 		if request.Version != domain.PlatformUpdateGrantLookupVersion || request.Session == nil {
@@ -220,11 +250,15 @@ func NewPlatformUpdateGrantHandler(service services.PlatformUpdateGrantService) 
 // NewPlatformUpdateGrantRevokeHandler serves a role holder's revocation by
 // grant ID. The API calls it with its service credential and the revoker's
 // verified session.
-func NewPlatformUpdateGrantRevokeHandler(service services.PlatformUpdateGrantService) gin.HandlerFunc {
+func NewPlatformUpdateGrantRevokeHandler(service services.PlatformUpdateGrantService, options ...PlatformUpdateGrantHandlerOption) gin.HandlerFunc {
 	return platformUpdateGrantWrite(service, func(c *gin.Context) {
 		var request platformUpdateRevocationWireRequest
 		if status, code, ok := decodePlatformUpdateGrantBody(c, platformUpdateGrantWriteMaxBody, &request); !ok {
 			platformUpdateGrantRefuse(c, status, code)
+			return
+		}
+		if request.Session != nil && platformUpdateNativeClientFieldRefused(options, request.Session.Authentication) {
+			platformUpdateGrantRefuse(c, http.StatusBadRequest, PlatformUpdateGrantCodeInvalid)
 			return
 		}
 		if request.Version != domain.PlatformUpdateGrantLookupVersion || request.Session == nil {
