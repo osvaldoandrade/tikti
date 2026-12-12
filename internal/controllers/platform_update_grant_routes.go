@@ -102,15 +102,16 @@ type PlatformUpdateGrantHandlerOption func(*platformUpdateGrantHandlerOptions)
 type platformUpdateGrantHandlerOptions struct{ nativeClientBinding bool }
 
 // WithPlatformUpdateGrantNativeClientBinding follows
-// codeAdminCLISessionBinding. Without it, authentication.nativeClientId is
-// refused exactly as an unknown field was before the field existed: the same
-// status and body, before the service is called.
+// codeAdminCLISessionBinding. Without it, authentication.nativeClientId and
+// authentication.nativeTargetTenantId are refused exactly as an unknown field
+// was before the fields existed: the same status and body, before the service
+// is called.
 func WithPlatformUpdateGrantNativeClientBinding(enabled bool) PlatformUpdateGrantHandlerOption {
 	return func(o *platformUpdateGrantHandlerOptions) { o.nativeClientBinding = enabled }
 }
 
-// platformUpdateNativeClientFieldRefused reports a nativeClientId the
-// handler must refuse as an unknown field.
+// platformUpdateNativeClientFieldRefused reports a nativeClientId or a
+// nativeTargetTenantId the handler must refuse as an unknown field.
 func platformUpdateNativeClientFieldRefused(options []PlatformUpdateGrantHandlerOption, presented *domain.PlatformUpdateAuthentication) bool {
 	var resolved platformUpdateGrantHandlerOptions
 	for _, option := range options {
@@ -118,7 +119,7 @@ func platformUpdateNativeClientFieldRefused(options []PlatformUpdateGrantHandler
 			option(&resolved)
 		}
 	}
-	return presented != nil && presented.NativeClientID != nil && !resolved.nativeClientBinding
+	return presented != nil && (presented.NativeClientID != nil || presented.NativeTargetTenantID != nil) && !resolved.nativeClientBinding
 }
 
 func platformUpdateGrantRefuse(c *gin.Context, status int, code string) {

@@ -216,14 +216,25 @@ var platformUpdateNativeClientAllowTable = map[platformUpdateNativeAction][]stri
 }
 
 // nativeClientAllowed applies the allow table to one presented
-// authentication. Without authentication there is nothing to bind; the
-// recent-authentication proof answers as before.
-func (s *platformUpdateGrantService) nativeClientAllowed(action platformUpdateNativeAction, presented *domain.PlatformUpdateAuthentication) error {
+// authentication, and binds a native bearer to the tenant its login was
+// approved for. sessionTenant is the bearer's tid as the API received it.
+// Without authentication there is nothing to bind; the recent-authentication
+// proof answers as before.
+//
+// The target binding closes the cross-tenant identity bearer (CFP-121 S3
+// security review): a CLI login approved for tenant T, by a principal whose
+// home tenant is H, also issues an identity bearer with tid H, principal_tid
+// H, the home session's sid and tver, and native_cli_target_tid T. Its tid
+// and principal_tid agree, so it does not read as a rewritten session, and
+// only T's enrollment was ever checked. Requiring the target to equal the
+// session tenant means an admission in H needs a CLI login approved for H,
+// which needs H's own CLI enrollment.
+func (s *platformUpdateGrantService) nativeClientAllowed(action platformUpdateNativeAction, presented *domain.PlatformUpdateAuthentication, sessionTenant string) error {
 	if presented == nil {
 		return nil
 	}
 	if !s.nativeClientBinding {
-		if presented.NativeClientID != nil {
+		if presented.NativeClientID != nil || presented.NativeTargetTenantID != nil {
 			return domain.ErrInvalidArgument
 		}
 		return nil
@@ -233,10 +244,33 @@ func (s *platformUpdateGrantService) nativeClientAllowed(action platformUpdateNa
 		return domain.ErrInvalidArgument
 	}
 	client := *presented.NativeClientID
-	if client == "" || slices.Contains(platformUpdateNativeClientAllowTable[action], client) {
+	target := ""
+	if presented.NativeTargetTenantID != nil {
+		target = *presented.NativeTargetTenantID
+	}
+	if client == "" {
+		// A Console bearer has no native target; one that names a target is
+		// contradictory.
+		if target != "" {
+			return domain.ErrInvalidArgument
+		}
 		return nil
 	}
-	return domain.ErrPlatformUpdateGrantDenied
+	if target == "" {
+		// A native bearer whose approved target the API did not state:
+		// ambiguous.
+		return domain.ErrInvalidArgument
+	}
+	if !slices.Contains(platformUpdateNativeClientAllowTable[action], client) {
+		return domain.ErrPlatformUpdateGrantDenied
+	}
+	if sessionTenant == "" || target != sessionTenant {
+		// A bearer for a tenant other than the one its login was approved
+		// for (the cross-tenant identity bearer) proves nothing here; no
+		// step-up changes that.
+		return domain.ErrPlatformUpdateGrantDenied
+	}
+	return nil
 }
 
 type platformUpdateGrantService struct {
@@ -314,7 +348,7 @@ func (s *platformUpdateGrantService) write(ctx context.Context, req domain.Platf
 	if req.Basis != domain.PlatformUpdateGrantBasisBootstrap {
 		// AuthorizePlatformUpdateGrant guarantees a session here. No native
 		// bearer writes a grant (platformUpdateNativeClientAllowTable).
-		if err := s.nativeClientAllowed(platformUpdateNativeActionGrant, req.Session.Authentication); err != nil {
+		if err := s.nativeClientAllowed(platformUpdateNativeActionGrant, req.Session.Authentication, req.Session.SessionTenantID); err != nil {
 			s.recordRefusal(ctx, req, true, err)
 			return nil, nil, err
 		}
@@ -679,7 +713,7 @@ func (s *platformUpdateGrantService) Revoke(ctx context.Context, req domain.Plat
 	// Refusals come before the recent-authentication proof, as for grants.
 	// No native bearer revokes a grant (platformUpdateNativeClientAllowTable).
 	if req.Session != nil {
-		if err := s.nativeClientAllowed(platformUpdateNativeActionRevoke, req.Session.Authentication); err != nil {
+		if err := s.nativeClientAllowed(platformUpdateNativeActionRevoke, req.Session.Authentication, req.Session.SessionTenantID); err != nil {
 			s.recordRevocation(ctx, actor, req.GrantID, target, true, err)
 			return nil, err
 		}
@@ -828,9 +862,10 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 		(req.Role == domain.PlatformUpdateRoleWorkloadAdmin) != (req.Cluster != nil) {
 		return response
 	}
-	// The bearer's native client must be listed for the lookup; a refusal
-	// here never offers step-up.
-	if s.nativeClientAllowed(platformUpdateNativeActionLookup, req.Authentication) != nil {
+	// The bearer's native client must be listed for the lookup, and a native
+	// bearer's approved target must be its session tenant; a refusal here
+	// never offers step-up.
+	if req.Authentication != nil && s.nativeClientAllowed(platformUpdateNativeActionLookup, req.Authentication, req.Authentication.SessionTenantID) != nil {
 		return response
 	}
 	ctx, cancel := context.WithTimeout(ctx, platformUpdateGrantLookupTimeout)

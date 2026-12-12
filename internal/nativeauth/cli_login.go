@@ -62,6 +62,18 @@ func (e CLITenantEnrollment) AllowsProjection(claims jwt.MapClaims) bool {
 	return ok && cliTenant.MatchString(target) && e.Allows(target)
 }
 
+// IsCLIBearer reports claims of a bearer the Code Foundry CLI login issued.
+// Any one marker is enough, so a partial marker set fails closed.
+func IsCLIBearer(claims jwt.MapClaims) bool {
+	if claims == nil {
+		return false
+	}
+	_, target := claims[CLITargetTenantClaim]
+	client, _ := claims["native_client_id"].(string)
+	policy, _ := claims["native_policy"].(string)
+	return target || client == CLIClientID || policy == CLIPolicy
+}
+
 type CLIStart struct {
 	ClientID    string `json:"clientId"`
 	RedirectURI string `json:"redirectUri"`

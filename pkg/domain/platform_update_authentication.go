@@ -75,6 +75,16 @@ type PlatformUpdateAuthentication struct {
 	// required, only while codeAdminCLISessionBinding is on; with it off a
 	// request that carries it is refused as an unknown field, as before.
 	NativeClientID *string `json:"nativeClientId,omitempty"`
+	// NativeTargetTenantID is the bearer's native_cli_target_tid claim as the
+	// API verified it: the tenant the CLI login was approved for. It is
+	// required whenever NativeClientID names a native client, absent (or
+	// empty) for a Console bearer, and must equal SessionTenantID: a CLI
+	// login for one tenant also issues an identity bearer whose tid is the
+	// principal's home tenant, and that bearer is not a login for the home
+	// tenant (docs/18, "Native CLI bearers"). Like NativeClientID it is read
+	// only while codeAdminCLISessionBinding is on; off, it is refused as an
+	// unknown field.
+	NativeTargetTenantID *string `json:"nativeTargetTenantId,omitempty"`
 }
 
 // PresentedTenantVersion is the tver to compare: a missing value is 0.

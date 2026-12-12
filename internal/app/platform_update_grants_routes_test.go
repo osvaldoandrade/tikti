@@ -354,15 +354,16 @@ func TestPlatformUpdateGrantsRoutesAndTheirAuthentication(t *testing.T) {
 }
 
 // codeAdminCLISessionBinding reaches the mounted grant routes: off,
-// authentication.nativeClientId is refused as an unknown field; on, it is
-// part of the contract and the service applies its allow table.
+// authentication.nativeClientId and nativeTargetTenantId are refused as
+// unknown fields; on, they are part of the contract and the service applies
+// its allow table and the target binding.
 func TestPlatformUpdateGrantsNativeClientFieldFollowsTheBinding(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	issuer := newProjectedIssuer(t, pugAppProjectedIssuer)
 	server := miniredis.RunT(t)
 	seedPlatformUpdateProvisionedByRecord(t, server.Addr())
 	lookup := `{"version":"platform-update-grants.tikti/v1","purpose":"admission","principal":"u-operator","role":"MASTER_ADMIN","scope":"code",` +
-		`"authentication":{"sessionId":"AAAAAAAAAAAAAAAAAAAAAA","tokenVersion":0,"sessionTenantId":"codecompany","nativeClientId":"code-admin"}}`
+		`"authentication":{"sessionId":"AAAAAAAAAAAAAAAAAAAAAA","tokenVersion":0,"sessionTenantId":"codecompany","nativeClientId":"code-admin","nativeTargetTenantId":"codecompany"}}`
 	for _, binding := range []bool{false, true} {
 		cfg := platformUpdateGrantsAppConfig(t, server.Addr(), issuer.server.URL+"/jwks", true)
 		cfg.CodeAdminCLIEnabled, cfg.CodeAdminCLISessionBinding = binding, binding

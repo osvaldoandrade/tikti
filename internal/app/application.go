@@ -519,8 +519,12 @@ func newObjectStorageAdminController(cfg *config.Config, userService services.Us
 	if cfg.ObjectStorageBrowser.DeleteEnabled {
 		deleteCohortTenants = cfg.ObjectStorageBrowser.DeleteCohortTenants
 	}
+	var tokens storagests.AdminAccessTokenValidator = userService
+	if cfg.CodeAdminCLISessionBinding {
+		tokens = nativeCLIRefusingValidator{inner: userService}
+	}
 	broker, err := storagests.NewAdminServiceWithDelete(
-		userService, signer, authorizer, minio, minio,
+		tokens, signer, authorizer, minio, minio,
 		cfg.IssuerBaseURL, cfg.DefaultAudience, cfg.ObjectStorageBrowser.CohortTenants,
 		deleteCohortTenants,
 		cfg.StorageSTS.MaximumConcurrent,

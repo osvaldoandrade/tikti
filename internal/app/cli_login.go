@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,7 +10,10 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 func setupCLILogin(engine *gin.Engine, apiKeyGuard gin.HandlerFunc, b *nativeauth.CLIBroker, limiter nativeauth.AttemptLimiter) {
@@ -64,6 +68,28 @@ func setupCLILogin(engine *gin.Engine, apiKeyGuard gin.HandlerFunc, b *nativeaut
 		out, err := b.Redeem(c.Request.Context(), in)
 		cliResult(c, out, err)
 	})
+}
+
+// nativeCLIRefusingValidator refuses Code Foundry CLI bearers on an
+// administrative route that validates its bearer itself instead of through
+// controllers.RequireCurrentAdminToken (the object-storage browser). It is
+// wired only while codeAdminCLISessionBinding is on; no such route is listed
+// for the CLI (CFP-121 S3 security review).
+type nativeCLIRefusingValidator struct {
+	inner interface {
+		ValidateAccessToken(context.Context, string, string, string) (jwt.MapClaims, error)
+	}
+}
+
+func (v nativeCLIRefusingValidator) ValidateAccessToken(ctx context.Context, token, issuer, audience string) (jwt.MapClaims, error) {
+	claims, err := v.inner.ValidateAccessToken(ctx, token, issuer, audience)
+	if err != nil {
+		return nil, err
+	}
+	if nativeauth.IsCLIBearer(claims) {
+		return nil, domain.ErrInvalidToken
+	}
+	return claims, nil
 }
 
 func cliBody(c *gin.Context, out any) bool {

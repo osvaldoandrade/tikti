@@ -446,6 +446,23 @@ components:
             the flag is off the field is not part of the contract: a request
             that carries it is refused exactly as an unknown field (400).
           type: string
+        nativeTargetTenantId:
+          description: >-
+            The bearer's native_cli_target_tid claim as the API verified it:
+            the tenant the CLI login was approved for. Only while Tikti's
+            codeAdminCLISessionBinding is on. Required whenever
+            nativeClientId is a native client (a missing or empty value is
+            PlatformUpdateGrantInvalid; granted=false for a lookup); absent
+            or empty for a Console bearer (a Console bearer that names a
+            target is PlatformUpdateGrantInvalid). It must equal the
+            bearer's tid (sessionTenantId in a lookup): a CLI login for one
+            tenant also issues an identity bearer whose tid is the
+            principal's home tenant, and that bearer is refused
+            (PlatformUpdateGrantDenied; granted=false without
+            stepUpRequired). While the flag is off the field is not part of
+            the contract: a request that carries it is refused exactly as an
+            unknown field (400).
+          type: string
     LookupResponse:
       type: object
       additionalProperties: false

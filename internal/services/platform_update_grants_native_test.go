@@ -16,10 +16,26 @@ import (
 // Tikti's own recent-authentication actions accept a native bearer only when
 // the allow table lists its client for the action.
 
+// pugNative is a presented authentication from a bearer of client. A native
+// bearer (a non-empty client) is well formed: its approved target is its
+// session tenant, as for a CLI login approved for the home tenant.
 func pugNative(client *string) *domain.PlatformUpdateAuthentication {
 	authentication := pugAuthentication()
 	authentication.NativeClientID = client
+	if client != nil && *client != "" {
+		authentication.NativeTargetTenantID = ptrString(authentication.SessionTenantID)
+	}
 	return authentication
+}
+
+// pugBindNativeClient states client on a grant or revocation session; a
+// native client's approved target is the session tenant, so only the allow
+// table decides.
+func pugBindNativeClient(session *domain.PlatformUpdateGrantSession, client *string) {
+	session.Authentication.NativeClientID = client
+	if client != nil && *client != "" {
+		session.Authentication.NativeTargetTenantID = ptrString(session.SessionTenantID)
+	}
 }
 
 func pugAdmission(authentication *domain.PlatformUpdateAuthentication, purpose domain.PlatformUpdateGrantLookupPurpose) domain.PlatformUpdateGrantLookupRequest {
@@ -37,20 +53,20 @@ func TestPlatformUpdateNativeClientAllowTable(t *testing.T) {
 	}
 	s := &platformUpdateGrantService{nativeClientBinding: true}
 	for _, action := range []platformUpdateNativeAction{platformUpdateNativeActionGrant, platformUpdateNativeActionRevoke, platformUpdateNativeActionLookup, "unlisted"} {
-		if err := s.nativeClientAllowed(action, pugNative(ptrString(""))); err != nil {
+		if err := s.nativeClientAllowed(action, pugNative(ptrString("")), pugOperatorHome); err != nil {
 			t.Fatalf("%s refused a Console bearer: %v", action, err)
 		}
-		if err := s.nativeClientAllowed(action, pugNative(ptrString("other-native-app"))); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
+		if err := s.nativeClientAllowed(action, pugNative(ptrString("other-native-app")), pugOperatorHome); !errors.Is(err, domain.ErrPlatformUpdateGrantDenied) {
 			t.Fatalf("%s accepted an unlisted native client: %v", action, err)
 		}
-		if err := s.nativeClientAllowed(action, pugNative(nil)); !errors.Is(err, domain.ErrInvalidArgument) {
+		if err := s.nativeClientAllowed(action, pugNative(nil), pugOperatorHome); !errors.Is(err, domain.ErrInvalidArgument) {
 			t.Fatalf("%s accepted an unstated client: %v", action, err)
 		}
-		cli := s.nativeClientAllowed(action, pugNative(ptrString(nativeauth.CLIClientID)))
+		cli := s.nativeClientAllowed(action, pugNative(ptrString(nativeauth.CLIClientID)), pugOperatorHome)
 		if (action == platformUpdateNativeActionLookup) != (cli == nil) {
 			t.Fatalf("%s: CLI bearer = %v", action, cli)
 		}
-		if err := s.nativeClientAllowed(action, nil); err != nil {
+		if err := s.nativeClientAllowed(action, nil, pugOperatorHome); err != nil {
 			t.Fatalf("%s: no authentication = %v", action, err)
 		}
 	}
@@ -86,7 +102,7 @@ func TestPlatformUpdateGrantWritesRefuseNativeBearers(t *testing.T) {
 			f.audit.events = nil
 
 			req := pugDelegated("operator-2")
-			req.Session.Authentication.NativeClientID = test.client
+			pugBindNativeClient(req.Session, test.client)
 			_, _, err := f.service.Grant(ctx, req)
 			if !errors.Is(err, test.want) {
 				t.Fatalf("grant error = %v, want %v", err, test.want)
@@ -99,7 +115,7 @@ func TestPlatformUpdateGrantWritesRefuseNativeBearers(t *testing.T) {
 			}
 
 			revocation := pugRevocation(second.ID, "operator", pugOperatorHome, nil)
-			revocation.Session.Authentication.NativeClientID = test.client
+			pugBindNativeClient(revocation.Session, test.client)
 			_, err = f.service.Revoke(ctx, revocation)
 			if !errors.Is(err, test.want) {
 				t.Fatalf("revoke error = %v, want %v", err, test.want)

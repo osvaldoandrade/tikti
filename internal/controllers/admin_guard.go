@@ -9,6 +9,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
+	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/internal/utils"
 	"github.com/osvaldoandrade/tikti/pkg/config"
@@ -46,9 +47,50 @@ func RequireCurrentAdminToken(service services.UserService, cfg *config.Config) 
 			c.Abort()
 			return
 		}
+		if nativeCLIAdminBearerRefused(cfg, claims, c.Request.Method, c.FullPath()) {
+			c.JSON(http.StatusForbidden, gin.H{"error": nativeCLIAdminRefusal})
+			c.Abort()
+			return
+		}
 		c.Set(currentAdminClaimsKey, claims)
 		c.Next()
 	}
+}
+
+const nativeCLIAdminRefusal = "native client bearer is not accepted on this route"
+
+// nativeCLIAdminRoutes lists the Tikti administrative routes (method and
+// registered path) that accept a Code Foundry CLI bearer while
+// codeAdminCLISessionBinding is on (CFP-121 S3 security review). Deny by
+// default: every other route that RequireCurrentAdminToken guards refuses
+// it. The one entry is the CLI's `cf identity list`, which the API proxies
+// to the directory with the CLI's identity bearer; it is a read. No Tikti
+// write, tenant, session, client, role, SAML/OIDC or AI-identity route is
+// listed. A new CLI command that needs a Tikti administrative route adds its
+// row here, reviewed, together with the API's own route table.
+var nativeCLIAdminRoutes = map[string]struct{}{
+	http.MethodGet + " /v1/admin/identity/directory/users": {},
+}
+
+// NativeCLIAdminRoutes returns the listed routes, "METHOD path", sorted, so
+// the application can prove each one is mounted.
+func NativeCLIAdminRoutes() []string {
+	routes := make([]string, 0, len(nativeCLIAdminRoutes))
+	for route := range nativeCLIAdminRoutes {
+		routes = append(routes, route)
+	}
+	slices.Sort(routes)
+	return routes
+}
+
+// nativeCLIAdminBearerRefused applies nativeCLIAdminRoutes. With
+// codeAdminCLISessionBinding off it refuses nothing, as before.
+func nativeCLIAdminBearerRefused(cfg *config.Config, claims jwt.MapClaims, method, route string) bool {
+	if cfg == nil || !cfg.CodeAdminCLISessionBinding || !nativeauth.IsCLIBearer(claims) {
+		return false
+	}
+	_, listed := nativeCLIAdminRoutes[method+" "+route]
+	return route == "" || !listed
 }
 
 func requireTenantIAMWrite(c *gin.Context, cfg *config.Config, tenantID string) (jwt.MapClaims, bool) {
@@ -145,6 +187,12 @@ func privilegedBearerClaims(c *gin.Context, cfg *config.Config) (jwt.MapClaims, 
 	claims, err := strictAdminClaims(parts[1], cfg)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
+		return nil, false
+	}
+	// A route that did not run RequireCurrentAdminToken is never listed for
+	// a native CLI bearer.
+	if cfg != nil && cfg.CodeAdminCLISessionBinding && nativeauth.IsCLIBearer(claims) {
+		c.JSON(http.StatusForbidden, gin.H{"error": nativeCLIAdminRefusal})
 		return nil, false
 	}
 	return claims, true
