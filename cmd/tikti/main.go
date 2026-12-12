@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -29,12 +30,28 @@ import (
 
 var configFile = flag.String("f", "config/tikti.yaml", "Path to the YAML config file")
 
+// backfillProvisionedBy runs the CFP-121 ProvisionedBy backfill and exits.
+// Run it once before platformUpdateGrants.enabled is first set
+// (docs/18_platform_update_grants.md).
+var backfillProvisionedBy = flag.Bool("backfill-platform-update-provisioned-by", false,
+	"Mark every workload account that lacks the provisioning marker, verify, and exit")
+
 func main() {
 	flag.Parse()
 
 	cfg, err := config.LoadConfig(*configFile)
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
+	}
+
+	if *backfillProvisionedBy {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		err := app.RunPlatformUpdateProvisionedByBackfill(ctx, cfg, os.Stdout)
+		cancel()
+		if err != nil {
+			log.Fatalf("%v", err)
+		}
+		return
 	}
 
 	// Root context: cancelled when SIGTERM or SIGINT is received.

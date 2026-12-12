@@ -93,6 +93,12 @@ type User struct {
 // registered for a workload.
 const UserProvisionedByWorkloadAccountBFF = "workload-account-bff"
 
+// UserProvisionedByWorkloadAccountBFFBackfill marks a workload account that
+// the BFF created before the marker existed, as the CFP-121 backfill found it
+// (a holder of a configured broker's registration role in the broker's
+// tenant). Any marker value makes the account a workload account.
+const UserProvisionedByWorkloadAccountBFFBackfill = "workload-account-bff-backfill"
+
 // SignInReq represents the password-based sign-in payload.
 type SignInReq struct {
 	Email             string `json:"email"`

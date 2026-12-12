@@ -154,7 +154,9 @@ equal to the mounted routes.
   marker (`provisionedBy: workload-account-bff`) on the users it creates, and
   the check reads it first; any marker value counts. Accounts created before
   the marker existed are still recognized by the fallback: holding a
-  configured broker's registration role in the broker's tenant.
+  configured broker's registration role in the broker's tenant. The
+  [ProvisionedBy backfill](#provisionedby-backfill) marks them before the
+  feature is enabled, so losing the role later does not make them human.
 - **Bootstrap** is callable only by the installation's workload identity,
   never by a user session (ADR-0031 §1). The service has two entry points
   with an explicit caller type: `Grant`, for a user's verified session,
@@ -448,6 +450,51 @@ grant. Its fields:
   including the new grantee, sorted, de-duplicated and at most 64.
 
 The delegated grant route returns it; the API delivers it.
+
+## ProvisionedBy backfill
+
+Every workload account must carry the marker before
+`platformUpdateGrants.enabled` is first set. Without it, an account that
+predates the marker is a workload account only while it still holds its
+broker's registration role; if the role is removed or the broker
+configuration changes, it would read as a human grantee.
+
+**Choice: an explicit, idempotent admin task**, not a startup check. A
+startup check alone could never pass on an installation whose workload
+accounts all predate the marker, and a backfill at server startup would write
+user records from every replica. The task runs once, serves no traffic and
+exits:
+
+```sh
+tikti -f /etc/tikti/tikti.yaml -backfill-platform-update-provisioned-by
+```
+
+- It scans every password user of the identity directory (`users_v2`, where
+  the BFF creates accounts) and applies the grant service's own
+  classification. An unmarked user that holds a configured broker's
+  registration role in the broker's tenant
+  (`workloadAccountBFF.clients`, read even while the BFF is disabled) gets
+  `provisionedBy: workload-account-bff-backfill`.
+- The write changes only `provisionedBy` and bumps `revision`, under
+  `WATCH`, keeping every other stored field byte for byte. The bump makes a
+  directory writer holding an older copy fail with a version conflict instead
+  of erasing the marker. A user already marked is never rewritten.
+- A verification pass scans again and fails if any unmarked user is still
+  classified as a workload account.
+- Any store or role-read error stops the run with a non-zero exit; it never
+  guesses. A second run marks nothing.
+- The output is counts and the IDs of the users it marked; never an e-mail
+  address or a credential.
+
+**Rollout order.** Deploy this release with the flag off; run the task; then
+enable the feature. **Residual:** a pre-marker workload account that has
+already lost its broker role cannot be told from a human by any stored fact,
+by this task or by the fallback. It must also pass every other grantee rule
+(active, the operator or cluster tenant, no platform-admin role) and still
+needs an explicit grant from a holder.
+
+**Rollback.** The marker is additive and read only by this feature;
+leaving it in place is harmless.
 
 ## Configuration
 
