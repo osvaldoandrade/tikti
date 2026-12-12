@@ -489,7 +489,7 @@ func (s *platformUpdateGrantService) auditEvent(action, outcome string, req doma
 		Target: clean(domain.ValidPlatformUpdatePrincipal(req.Principal), req.Principal),
 		Reason: reason, Details: details,
 	}
-	if authorized && req.Cluster != nil && req.Cluster.Kind == domain.PlatformUpdateClusterOwnerTenant {
+	if authorized && req.Cluster != nil && req.Cluster.Type == domain.PlatformUpdateClusterOwnerTenant {
 		event.TenantID = req.Cluster.TenantID
 	}
 	return event
@@ -553,7 +553,7 @@ func platformUpdateGrantAuditOutcome(cause error) (string, string) {
 
 // sameClusterOwner binds a delegated WORKLOAD_ADMIN grant to the cluster
 // owner the grantor's own grant recorded: a recreated tenant (new UID) or a
-// changed owner kind invalidates the grantor's authority.
+// changed owner type invalidates the grantor's authority.
 func sameClusterOwner(requested, recorded *domain.PlatformUpdateClusterOwner, grantorRole domain.PlatformUpdateRole) bool {
 	if grantorRole != domain.PlatformUpdateRoleWorkloadAdmin {
 		return recorded == nil
@@ -584,7 +584,7 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 	}
 	// The cluster's current owner must be the one the grant recorded: a
 	// recreated tenant (new UID), a re-attached cluster or a changed owner
-	// kind leaves the grant without effect.
+	// type leaves the grant without effect.
 	if req.Role == domain.PlatformUpdateRoleWorkloadAdmin && (stored.Grant.Cluster == nil || *req.Cluster != *stored.Grant.Cluster) {
 		return response
 	}

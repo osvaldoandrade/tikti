@@ -123,7 +123,7 @@ the composition-root wiring and the delivery of notifications (see
   `@installation-bootstrap`, which is outside the principal grammar, names an
   installation role, and is written only while the scope is vacant.
 - **Tenant identity.** A WORKLOAD_ADMIN grant records the cluster owner
-  (installation ID, owner kind, tenant ID and UID, attaching principal). A
+  (installation ID, owner `type`, tenant ID and UID, attaching principal). A
   delegated grant must name the same owner as its grantor's record, so a
   recreated tenant (new UID) or a changed owner invalidates delegation.
 - **The API must send the live Tenant UID.** Tikti cannot verify on its own
@@ -261,10 +261,10 @@ The wire format is `docs/openapi/platform-update-grants.yaml`.
   required with `authentication`; `tenantVersion` is absent when the token has
   no `tver` (read as 0).
 - **Live owner.** `cluster` is the cluster's current owner as the API reads it
-  from the Cluster's `spec.owner` (cluster UID, kind, installation ID and, for
+  from the Cluster's `spec.owner` (cluster UID, `type`, installation ID and, for
   a tenant's cluster, tenant ID, tenant UID and attaching principal). It must
   equal the owner snapshot recorded on the grant, field for field. A recreated
-  tenant (new UID), a re-attached cluster or a changed owner kind leaves the
+  tenant (new UID), a re-attached cluster or a changed owner `type` leaves the
   grant without effect, provided the API sends the live Tenant UID (see
   Invariants, "The API must send the live Tenant UID").
 - **Live principal.** Every lookup, with or without `authentication`, reads the

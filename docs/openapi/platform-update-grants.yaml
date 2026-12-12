@@ -126,7 +126,7 @@ components:
             spec.owner at the time of the lookup. It must equal the owner
             snapshot recorded on the grant, field for field; otherwise the
             answer is granted=false (a recreated tenant, a re-attached cluster
-            or a changed owner kind leaves the grant without effect). Tikti
+            or a changed owner type leaves the grant without effect). Tikti
             cannot detect a recreated tenant on its own: the API must send
             tenantUid as the live Tenant object's UID, read at the time of
             the call, never a cached or recorded value.
@@ -136,16 +136,18 @@ components:
     ClusterOwner:
       description: >-
         The typed Cluster spec.owner of ADR-0031 §2. tenantId, tenantUid and
-        attachedBy are present only for kind tenant.
+        attachedBy are present only for type tenant.
       type: object
       additionalProperties: false
-      required: [clusterUid, kind, installationId]
+      required: [clusterUid, type, installationId]
       properties:
         clusterUid:
           description: The Cluster UID; equals the lookup scope.
           type: string
           pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-        kind:
+        type:
+          description: >-
+            The owner type, under the Cluster CRD's spec.owner tag "type".
           type: string
           enum: [installation, tenant]
         installationId:

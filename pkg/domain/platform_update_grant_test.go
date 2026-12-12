@@ -29,14 +29,14 @@ func testGrantPolicy() PlatformUpdateGrantPolicy {
 
 func tenantCluster() *PlatformUpdateClusterOwner {
 	return &PlatformUpdateClusterOwner{
-		ClusterUID: testTenantClusterUID, Kind: PlatformUpdateClusterOwnerTenant, InstallationID: testCodeInstallation,
+		ClusterUID: testTenantClusterUID, Type: PlatformUpdateClusterOwnerTenant, InstallationID: testCodeInstallation,
 		TenantID: testTenantID, TenantUID: testTenantUID, AttachedBy: testAttacher,
 	}
 }
 
 func installationCluster() *PlatformUpdateClusterOwner {
 	return &PlatformUpdateClusterOwner{
-		ClusterUID: testInstallClusterUID, Kind: PlatformUpdateClusterOwnerInstallation, InstallationID: testCodeInstallation,
+		ClusterUID: testInstallClusterUID, Type: PlatformUpdateClusterOwnerInstallation, InstallationID: testCodeInstallation,
 	}
 }
 
@@ -351,7 +351,7 @@ func TestPlatformUpdateGranteeEligibleBindsInstallationScopeToTheOperatorTenant(
 		{"WORKLOAD_ADMIN without a cluster", policy, &operator, PlatformUpdateRoleWorkloadAdmin, nil, false},
 		{"MASTER_ADMIN with a cluster", policy, &operator, PlatformUpdateRoleMasterAdmin, installationCluster(), false},
 		{"unknown role", policy, &operator, "ROOT", nil, false},
-		{"unknown owner kind", policy, &operator, PlatformUpdateRoleWorkloadAdmin, &PlatformUpdateClusterOwner{Kind: "other"}, false},
+		{"unknown owner type", policy, &operator, PlatformUpdateRoleWorkloadAdmin, &PlatformUpdateClusterOwner{Type: "other"}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := PlatformUpdateGranteeEligible(test.policy, user(test.tenant), testGrantee, test.role, test.cluster); got != test.want {

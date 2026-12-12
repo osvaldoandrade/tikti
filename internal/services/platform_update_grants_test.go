@@ -174,12 +174,12 @@ func pugSession(tenant string) *domain.PlatformUpdateGrantSession {
 }
 
 func pugTenantOwner() *domain.PlatformUpdateClusterOwner {
-	return &domain.PlatformUpdateClusterOwner{ClusterUID: pugTenantCluster, Kind: domain.PlatformUpdateClusterOwnerTenant,
+	return &domain.PlatformUpdateClusterOwner{ClusterUID: pugTenantCluster, Type: domain.PlatformUpdateClusterOwnerTenant,
 		InstallationID: pugInstallation, TenantID: pugTenant, TenantUID: pugTenantUID, AttachedBy: "attacher"}
 }
 
 func pugOwnOwner() *domain.PlatformUpdateClusterOwner {
-	return &domain.PlatformUpdateClusterOwner{ClusterUID: pugOwnCluster, Kind: domain.PlatformUpdateClusterOwnerInstallation, InstallationID: pugInstallation}
+	return &domain.PlatformUpdateClusterOwner{ClusterUID: pugOwnCluster, Type: domain.PlatformUpdateClusterOwnerInstallation, InstallationID: pugInstallation}
 }
 
 // pugBootstrapWorkload is the installation's workload identity.
@@ -437,7 +437,7 @@ func TestPlatformUpdateGrantLookupChecksLiveOwnerAndPrincipal(t *testing.T) {
 	moved.TenantID, moved.TenantUID = "other-tenant", "b7e1a2c3-0000-4000-8000-000000000003"
 	reattached := pugTenantOwner()
 	reattached.AttachedBy = "other-attacher"
-	installation := &domain.PlatformUpdateClusterOwner{ClusterUID: pugTenantCluster, Kind: domain.PlatformUpdateClusterOwnerInstallation, InstallationID: pugInstallation}
+	installation := &domain.PlatformUpdateClusterOwner{ClusterUID: pugTenantCluster, Type: domain.PlatformUpdateClusterOwnerInstallation, InstallationID: pugInstallation}
 	otherCluster := pugTenantOwner()
 	otherCluster.ClusterUID = pugOwnCluster
 	for name, owner := range map[string]*domain.PlatformUpdateClusterOwner{

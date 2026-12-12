@@ -41,13 +41,13 @@ const (
 	PlatformUpdateGrantBasisDelegated PlatformUpdateGrantBasis = "delegated"
 )
 
-// PlatformUpdateClusterOwnerKind mirrors the typed Cluster spec.owner of
+// PlatformUpdateClusterOwnerType mirrors the typed Cluster spec.owner of
 // ADR-0031 §2.
-type PlatformUpdateClusterOwnerKind string
+type PlatformUpdateClusterOwnerType string
 
 const (
-	PlatformUpdateClusterOwnerInstallation PlatformUpdateClusterOwnerKind = "installation"
-	PlatformUpdateClusterOwnerTenant       PlatformUpdateClusterOwnerKind = "tenant"
+	PlatformUpdateClusterOwnerInstallation PlatformUpdateClusterOwnerType = "installation"
+	PlatformUpdateClusterOwnerTenant       PlatformUpdateClusterOwnerType = "tenant"
 )
 
 const (
@@ -184,7 +184,7 @@ func PlatformUpdateInstallationScope(role PlatformUpdateRole, cluster *PlatformU
 	case PlatformUpdateRoleMasterAdmin, PlatformUpdateRoleLicenseAdmin:
 		return true
 	case PlatformUpdateRoleWorkloadAdmin:
-		return cluster != nil && cluster.Kind == PlatformUpdateClusterOwnerInstallation
+		return cluster != nil && cluster.Type == PlatformUpdateClusterOwnerInstallation
 	}
 	return false
 }
@@ -198,7 +198,7 @@ func (p PlatformUpdateGrantPolicy) LicenseAuthority() bool {
 // spec.owner (ADR-0031 §2), passed with every WORKLOAD_ADMIN grant.
 type PlatformUpdateClusterOwner struct {
 	ClusterUID     string                         `json:"clusterUid"`
-	Kind           PlatformUpdateClusterOwnerKind `json:"kind"`
+	Type           PlatformUpdateClusterOwnerType `json:"type"`
 	InstallationID string                         `json:"installationId"`
 	// TenantID, TenantUID and AttachedBy are set only for a tenant's cluster.
 	// AttachedBy is the immutable principal recorded by the attach path.
@@ -211,7 +211,7 @@ func (o PlatformUpdateClusterOwner) valid() bool {
 	if !platformUpdateClusterUIDPattern.MatchString(o.ClusterUID) || !ValidPlatformUpdateInstallationID(o.InstallationID) {
 		return false
 	}
-	switch o.Kind {
+	switch o.Type {
 	case PlatformUpdateClusterOwnerInstallation:
 		return o.TenantID == "" && o.TenantUID == "" && o.AttachedBy == ""
 	case PlatformUpdateClusterOwnerTenant:
@@ -283,7 +283,7 @@ func PlatformUpdateGranteeEligible(policy PlatformUpdateGrantPolicy, user *User,
 		// MASTER authority or the installation's own clusters.
 		return ValidPlatformUpdateOperatorTenantID(policy.OperatorTenantID) && tenant == policy.OperatorTenantID
 	}
-	if cluster.Kind == PlatformUpdateClusterOwnerTenant {
+	if cluster.Type == PlatformUpdateClusterOwnerTenant {
 		return tenant != "" && tenant == cluster.TenantID
 	}
 	return false
@@ -489,7 +489,7 @@ func authorizeWorkloadAdminGrant(policy PlatformUpdateGrantPolicy, req PlatformU
 	if cluster.InstallationID != policy.InstallationID {
 		return none, ErrPlatformUpdateGrantDenied
 	}
-	switch cluster.Kind {
+	switch cluster.Type {
 	case PlatformUpdateClusterOwnerInstallation:
 		// The installation's own clusters: a MASTER_ADMIN grants.
 		if req.Basis != PlatformUpdateGrantBasisDelegated {
@@ -552,7 +552,7 @@ func ValidatePlatformUpdateGrantRecord(policy PlatformUpdateGrantPolicy, key Pla
 		return ErrPlatformUpdateGrantInvariant
 	}
 	if grant.Basis == PlatformUpdateGrantBasisAttach &&
-		(cluster.Kind != PlatformUpdateClusterOwnerTenant || grant.Principal != cluster.AttachedBy || grant.Grantor != cluster.AttachedBy) {
+		(cluster.Type != PlatformUpdateClusterOwnerTenant || grant.Principal != cluster.AttachedBy || grant.Grantor != cluster.AttachedBy) {
 		return ErrPlatformUpdateGrantInvariant
 	}
 	return nil

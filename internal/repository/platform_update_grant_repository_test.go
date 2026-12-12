@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,6 +153,51 @@ func TestPlatformUpdateGrantRepositoryRejectsInvalidInputAndRecords(t *testing.T
 	server.Close()
 	if _, err := repo.Get(ctx, key); err == nil {
 		t.Fatal("storage failure was hidden")
+	}
+}
+
+// The owner snapshot carries the Cluster CRD's spec.owner tag, "type". A
+// record that names the owner's type under any other tag never decodes, so it
+// is never authority.
+func TestPlatformUpdateGrantRepositoryOwnerTypeTag(t *testing.T) {
+	ctx := context.Background()
+	repo, client, _ := newPlatformUpdateGrantTestRepo(t)
+	key := domain.PlatformUpdateGrantKey{Principal: "user-a", Role: domain.PlatformUpdateRoleWorkloadAdmin, Scope: repoTestClusterUID}
+	field := platformUpdateGrantField(key)
+	record := func(tag string) string {
+		return `{"id":"pug_user-a","principal":"user-a","role":"WORKLOAD_ADMIN","scope":"` + repoTestClusterUID +
+			`","basis":"attach","grantor":"user-a","grantedAt":"2026-12-11T12:00:00Z","cluster":{"clusterUid":"` + repoTestClusterUID +
+			`","` + tag + `":"tenant","installationId":"code","tenantId":"acme","tenantUid":"5c0d7e2a-0000-4000-8000-0000000000a1","attachedBy":"user-a"}}`
+	}
+
+	if err := client.HSet(ctx, platformUpdateGrantsKey, field, record("type")).Err(); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := repo.Get(ctx, key)
+	if err != nil || stored == nil || stored.Grant.Cluster == nil || stored.Grant.Cluster.Type != domain.PlatformUpdateClusterOwnerTenant {
+		t.Fatalf("Get(type) = %+v, %v", stored, err)
+	}
+
+	if err := client.HSet(ctx, platformUpdateGrantsKey, field, record("kind")).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := repo.Get(ctx, key); !errors.Is(err, domain.ErrPlatformUpdateGrantInvariant) || stored != nil {
+		t.Fatalf("Get(kind) = %+v, %v", stored, err)
+	}
+
+	// A written grant serializes the owner's type under "type".
+	grant := repoTestGrant("user-b", domain.PlatformUpdateRoleWorkloadAdmin, repoTestClusterUID, domain.PlatformUpdateGrantBasisAttach, "user-b")
+	grant.Cluster = &domain.PlatformUpdateClusterOwner{ClusterUID: repoTestClusterUID, Type: domain.PlatformUpdateClusterOwnerTenant,
+		InstallationID: "code", TenantID: "acme", TenantUID: "5c0d7e2a-0000-4000-8000-0000000000a1", AttachedBy: "user-b"}
+	if err := client.HDel(ctx, platformUpdateGrantsKey, field).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Create(ctx, grant, domain.PlatformUpdateGrantRequirement{ScopeMustBeVacant: true}, nil); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	raw, err := client.HGet(ctx, platformUpdateGrantsKey, platformUpdateGrantField(grant.Key())).Result()
+	if err != nil || !strings.Contains(raw, `"type":"tenant"`) || strings.Contains(raw, `"kind"`) {
+		t.Fatalf("stored owner = %s, %v", raw, err)
 	}
 }
 
