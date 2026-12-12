@@ -354,6 +354,17 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	setupStorageSTSMappings(engine, cfg, storageSTSController)
 	setupObjectStorageBrowserMappings(engine, cfg, storageAdminController)
 	setupIdentityDirectoryMappings(engine, cfg, directoryService, userService)
+	userByID, userByIDOK := userRepo.(repository.UserIDRepository)
+	if !userByIDOK {
+		_ = redisClient.Close()
+		return nil, fmt.Errorf("user identity repository is unavailable")
+	}
+	platformUpdateGrants, err := newPlatformUpdateGrantService(cfg, redisClient, userByID, sessionService, auditChain, directoryRepo)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
+	setupPlatformUpdateGrantMappings(engine, cfg, platformUpdateGrants, workloadService)
 	aiClients, aiClientsOK := clientRepo.(services.AIGatewayClientStore)
 	if !aiClientsOK {
 		_ = redisClient.Close()

@@ -8,10 +8,10 @@ import (
 )
 
 // PlatformUpdateGrantsConfig is the CFP-121 platform update grant policy
-// (ADR-0031 §1). It is off by default; Phase 1 registers no route and wires
-// no service from it.
+// (ADR-0031 §1). It is off by default; disabled, no grant route is mounted
+// and no grant service is wired.
 type PlatformUpdateGrantsConfig struct {
-	// Enabled is reserved for the Phase 2 routes and defaults to false.
+	// Enabled mounts the grant routes and defaults to false.
 	Enabled bool `yaml:"enabled"`
 	// InstallationID is this installation: the only MASTER_ADMIN scope.
 	InstallationID string `yaml:"installationId"`

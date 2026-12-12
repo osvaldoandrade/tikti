@@ -1,24 +1,168 @@
 openapi: 3.1.0
 info:
-  title: Tikti platform update grant lookup
-  version: 1.0.0
+  title: Tikti platform update grants
+  version: 1.1.0
   description: >-
-    CFP-121, ADR-0031 §1. The live lookup the API calls at admission, before
-    signing each stage, and on every license change. Contract version
-    platform-update-grants.tikti/v1. Phase 1 defines this contract only: the
-    path is NOT registered, even with platformUpdateGrants.enabled. Phase 2
-    mounts it behind the API's machine credential; browser sessions never
-    call it. The caller must treat any non-200 status, timeout or
-    undecodable body as "not granted". With an authentication object the
-    lookup also proves recent authentication (ADR-0031 §1 "Fresh
-    sessions"); the API sends it when it accepts an apply or a rollback and
-    on every license change, and omits it on stage re-checks.
-x-tikti-route-status: unregistered (CFP-121 Phase 2 registers it)
+    CFP-121, ADR-0031 §1 and revision 8 (Phase 2a). The grant writes, the
+    revocations, the bootstrap grant and the live lookup the API calls at
+    admission, before signing each stage, and on every license change.
+    Contract version platform-update-grants.tikti/v1. Every path is
+    registered only while platformUpdateGrants.enabled is true (default
+    false); disabled, every path is an unknown path. The grant, revocation
+    and lookup paths are the API's internal calls: they require the
+    installation service key (X-API-Key) and refuse any request that
+    carries a Cookie, an Origin or an Authorization header, so a browser
+    session is never accepted. The bootstrap path accepts only the
+    installation workload's projected ServiceAccount token. Preflight
+    (OPTIONS) on every path answers 404 without CORS headers. Lookup callers
+    must treat any non-200 status, timeout or undecodable body as "not
+    granted".
+x-tikti-route-status: registered only when platformUpdateGrants.enabled is true
 paths:
+  /v1/internal/platform-update-grants:
+    post:
+      operationId: grantPlatformUpdateRole
+      summary: A delegated grant, made by a holder in its session.
+      description: >-
+        The API calls it with the service key and the grantor's session as it
+        verified the bearer. The basis is always delegated (attach is Phase
+        2b). Tikti applies ADR-0031 §1: the grantor's entitling grant, the
+        grantee and delegating-grantor rules, no rewritten tenant or
+        platform-admin marker, recent authentication and a current tver. The
+        grant is recorded in the hash-chained trail before it is written,
+        fail closed.
+      security:
+        - serviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GrantRequest'
+      responses:
+        '201':
+          description: >-
+            Written. For WORKLOAD_ADMIN, notification is the event for the
+            cluster's WORKLOAD_ADMINs, which the API delivers;
+            notificationUnavailable=true means the grant is written but its
+            event could not be built.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantResponse'
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/internal/platform-update-grants/revoke:
+    post:
+      operationId: revokePlatformUpdateGrant
+      summary: A role holder revokes a grant by its ID.
+      description: >-
+        Who may grant a grant may revoke it (docs/18 "Revocation"), from a
+        direct session in the scope's tenant, under the checks of a grant
+        write applied to the revoker. A WORKLOAD_ADMIN revocation carries
+        the cluster's current owner, which must equal the owner the grant
+        recorded. A holder never removes the last MASTER_ADMIN,
+        LICENSE_ADMIN or tenant-cluster WORKLOAD_ADMIN (409
+        PlatformUpdateGrantLastHolder). Audited write-ahead, fail closed;
+        the record, its ID and its scope membership are removed atomically.
+      security:
+        - serviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevocationRequest'
+      responses:
+        '200':
+          description: Revoked; the body is the removed record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantResponse'
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/internal/platform-update-grants/revoke-retired:
+    post:
+      operationId: revokeRetiredClusterGrant
+      summary: The API's retire path revokes a grant a retired cluster holds.
+      description: >-
+        A machine principal, authenticated by the service key alone. It
+        revokes only a WORKLOAD_ADMIN grant whose scope is clusterUid,
+        including the last one, and never MASTER_ADMIN, LICENSE_ADMIN or
+        another cluster's grant. Audited write-ahead as @cluster-retire.
+      security:
+        - serviceKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RetiredRevocationRequest'
+      responses:
+        '200':
+          description: Revoked; the body is the removed record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantResponse'
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /v1/internal/platform-update-grants/bootstrap:
+    post:
+      operationId: bootstrapPlatformUpdateRole
+      summary: The installation's first MASTER_ADMIN or LICENSE_ADMIN.
+      description: >-
+        Only the installation's workload identity may call it, never a user
+        session: Authorization carries a projected ServiceAccount token of
+        the configured bootstrapWorkload (trusted provider clusterRef,
+        namespace, ServiceAccount, ServiceAccount UID), bound to a Pod and
+        unexpired. The service key is not a credential here. The grant is
+        written only while the scope has no holder.
+      security:
+        - projectedServiceAccountToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BootstrapRequest'
+      responses:
+        '201':
+          description: Written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrantResponse'
+        '400': {$ref: '#/components/responses/Invalid'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '409': {$ref: '#/components/responses/Conflict'}
+        '413': {$ref: '#/components/responses/TooLarge'}
+        '415': {$ref: '#/components/responses/MediaType'}
+        '503': {$ref: '#/components/responses/Unavailable'}
   /v1/internal/platform-update-grants/lookup:
     post:
       operationId: lookupPlatformUpdateGrant
       summary: Is this principal explicitly granted this role on this scope?
+      security:
+        - serviceKey: []
       description: >-
         Reads only explicit grant records. No tenant role, membership, group,
         JIT elevation or platform-admin privilege implies a grant. Every
@@ -67,7 +211,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/LookupResponse'
         '400':
-          description: Not POST, a query string, malformed JSON, an unknown field or trailing data.
+          description: >-
+            Not POST, a query string, malformed JSON, an unknown field or
+            trailing data; or a Cookie, an Origin or an Authorization header,
+            refused before the service key is read.
           content:
             application/json:
               schema:
@@ -84,6 +231,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NotGranted'
+        '401':
+          description: Missing or wrong service key. Not granted.
         '503':
           description: Lookup not configured.
           content:
@@ -91,6 +240,65 @@ paths:
               schema:
                 $ref: '#/components/schemas/NotGranted'
 components:
+  securitySchemes:
+    serviceKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: >-
+        The installation service key, as on every API-to-Tikti call. A
+        request that also carries a Cookie, an Origin or an Authorization
+        header is refused with 400.
+    projectedServiceAccountToken:
+      type: http
+      scheme: bearer
+      description: A projected Kubernetes ServiceAccount token for audience tikti-workload-exchange.
+  responses:
+    Invalid:
+      description: >-
+        Malformed request (not POST, a query string, unknown field, trailing
+        data, wrong version, missing session), or a browser credential
+        (Cookie, Origin, or Authorization on a service-key route).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: Missing or wrong service key, or (bootstrap) a missing or invalid projected token.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: PlatformUpdateGrantDenied, or PlatformUpdateStepUpRequired (sign in again with MFA and retry).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Conflict:
+      description: PlatformUpdateGrantExists, or PlatformUpdateGrantLastHolder.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotFound:
+      description: PlatformUpdateGrantNotFound, no grant has the ID (never written, or already revoked).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    TooLarge:
+      description: Body above 8192 bytes.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    MediaType:
+      description: Content-Type is not application/json.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: >-
+        PlatformUpdateGrantsUnavailable. Nothing was written, or (after an
+        intent) the store decides; the caller may retry.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
   schemas:
     Role:
       type: string
@@ -267,7 +475,7 @@ components:
           const: false
     GrantSession:
       description: >-
-        Input of the Phase 2 grant endpoints (not of the lookup): the
+        Input of the grant and revocation endpoints (not of the lookup): the
         grantor's session as the API verified it. Tikti refuses the grant
         when the tenant was rewritten, when either tenant is empty or they
         differ, when platformPrivilege is non-empty, when scopes contains
@@ -315,8 +523,8 @@ components:
     GrantNotification:
       description: >-
         Event tikti.platform-update-grant.created.v1 for a WORKLOAD_ADMIN
-        grant, addressed to the cluster's WORKLOAD_ADMINs. Type only in Phase
-        1; Phase 2 delivers it.
+        grant, addressed to the cluster's WORKLOAD_ADMINs. The grant route
+        returns it; the API delivers it.
       type: object
       additionalProperties: false
       required: [type, grantId, clusterUid, role, principal, grantor, basis, grantedAt, recipients]
@@ -348,3 +556,135 @@ components:
           uniqueItems: true
           items:
             type: string
+    GrantRequest:
+      type: object
+      additionalProperties: false
+      required: [version, principal, role, scope, grantor, session]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        principal:
+          description: The grantee's immutable Tikti user subject.
+          type: string
+        role:
+          $ref: '#/components/schemas/Role'
+        scope:
+          type: string
+        grantor:
+          description: The session's subject (sub), as the API verified it.
+          type: string
+        session:
+          $ref: '#/components/schemas/GrantSession'
+        cluster:
+          description: Required for WORKLOAD_ADMIN, forbidden otherwise; the cluster's current owner with the live Tenant UID.
+          $ref: '#/components/schemas/ClusterOwner'
+    RevocationRequest:
+      type: object
+      additionalProperties: false
+      required: [version, grantId, revoker, session]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        grantId:
+          type: string
+          pattern: '^[A-Za-z0-9_.:-]{1,128}$'
+        revoker:
+          description: The session's subject (sub), as the API verified it.
+          type: string
+        session:
+          $ref: '#/components/schemas/GrantSession'
+        cluster:
+          description: Required when the grant is WORKLOAD_ADMIN, forbidden otherwise; must equal the owner the grant recorded.
+          $ref: '#/components/schemas/ClusterOwner'
+    RetiredRevocationRequest:
+      type: object
+      additionalProperties: false
+      required: [version, grantId, clusterUid]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        grantId:
+          type: string
+          pattern: '^[A-Za-z0-9_.:-]{1,128}$'
+        clusterUid:
+          description: The retired Cluster's UID; the grant's scope must equal it.
+          type: string
+          pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    BootstrapRequest:
+      type: object
+      additionalProperties: false
+      required: [version, principal, role, scope]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        principal:
+          type: string
+        role:
+          type: string
+          enum: [MASTER_ADMIN, LICENSE_ADMIN]
+        scope:
+          type: string
+    Grant:
+      description: A stored grant record.
+      type: object
+      additionalProperties: false
+      required: [id, principal, role, scope, basis, grantor, grantedAt]
+      properties:
+        id:
+          type: string
+        principal:
+          type: string
+        role:
+          $ref: '#/components/schemas/Role'
+        scope:
+          type: string
+        basis:
+          type: string
+          enum: [bootstrap, attach, delegated]
+        grantor:
+          type: string
+        grantedAt:
+          type: string
+          format: date-time
+        cluster:
+          $ref: '#/components/schemas/ClusterOwner'
+    GrantResponse:
+      type: object
+      additionalProperties: false
+      required: [version, grant]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        grant:
+          $ref: '#/components/schemas/Grant'
+        notification:
+          $ref: '#/components/schemas/GrantNotification'
+        notificationUnavailable:
+          type: boolean
+          const: true
+    Error:
+      type: object
+      additionalProperties: false
+      required: [version, code]
+      properties:
+        version:
+          type: string
+          const: platform-update-grants.tikti/v1
+        code:
+          type: string
+          enum:
+            - PlatformUpdateGrantInvalid
+            - PlatformUpdateGrantDenied
+            - PlatformUpdateStepUpRequired
+            - PlatformUpdateGrantExists
+            - PlatformUpdateGrantNotFound
+            - PlatformUpdateGrantLastHolder
+            - PlatformUpdateGrantUnauthorized
+            - PlatformUpdateGrantTooLarge
+            - PlatformUpdateGrantUnsupportedMediaType
+            - PlatformUpdateGrantsUnavailable

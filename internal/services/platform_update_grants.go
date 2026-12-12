@@ -35,8 +35,9 @@ const (
 	PlatformUpdateGrantAuditRevoke = "platform_update_grant.revoke"
 )
 
-// PlatformUpdateGrantService owns the CFP-121 platform update grants. Phase 1
-// does not wire it into the application or any route.
+// PlatformUpdateGrantService owns the CFP-121 platform update grants. The
+// application wires it, and mounts its routes, only while
+// platformUpdateGrants.enabled is true (internal/app).
 type PlatformUpdateGrantService interface {
 	// Grant writes one explicit grant made by a user in a session. For
 	// WORKLOAD_ADMIN it also returns the notification for the cluster's

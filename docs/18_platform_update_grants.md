@@ -3,15 +3,63 @@
 Tikti stores the explicit grants that let `cf update` change an installation's
 platform components. The API reads them live: at admission, before it signs
 each stage, and on every license change. The normative decision is platform
-ADR-0031 §1. This chapter documents what Tikti implements in Phase 1.
+ADR-0031 §1 and its revision 8 (Phase 2 contract decisions). This chapter
+documents what Tikti implements through Phase 2a.
 
-**Phase 1 status.** The domain, the store, the service, the configuration and
-the lookup wire contract exist. Grant writes are audited in the hash-chained
-trail (docs/iam/03) and require recent authentication (docs/iam/02, 04). No
-route is registered, even with `platformUpdateGrants.enabled: true`;
-`internal/app` has a test for this. Phase 2 adds the routes, the API client,
-the composition-root wiring and the delivery of notifications (see
-[Phase 2](#phase-2)).
+**Status.** The domain, the store, the service, the configuration, the
+routes and their wire contract exist. Grant writes and revocations are
+audited in the hash-chained trail (docs/iam/03) and require recent
+authentication (docs/iam/02, 04). Everything sits behind
+`platformUpdateGrants.enabled`, which defaults to false: disabled, no route is
+mounted, no service is wired and nothing is written; `internal/app` has a test
+for this. What remains is in [Later phases](#later-phases).
+
+## Routes
+
+Registered only while `platformUpdateGrants.enabled` is true. The wire
+format is `docs/openapi/platform-update-grants.yaml`; a test keeps its paths
+equal to the mounted routes.
+
+| Route | Caller | Authentication |
+|---|---|---|
+| `POST /v1/internal/platform-update-grants` | the API, for a grantor's delegated grant | service key |
+| `POST /v1/internal/platform-update-grants/revoke` | the API, for a role holder's revocation | service key |
+| `POST /v1/internal/platform-update-grants/revoke-retired` | the API's retire path | service key |
+| `POST /v1/internal/platform-update-grants/lookup` | the API, at admission and at each stage | service key |
+| `POST /v1/internal/platform-update-grants/bootstrap` | the installation's bootstrap workload | projected ServiceAccount token |
+
+- **Service key.** The API reaches Tikti as on every internal call, with the
+  installation service key in `X-API-Key` (the keyring's accepted keys when
+  key rotation is on). The user's authority travels in the body, as the
+  session the API verified; Tikti re-proves it from its own records.
+- **Never a browser session.** These routes refuse, with 400 and before the
+  key is read, any request that carries a `Cookie`, an `Origin` or an
+  `Authorization` header. A user bearer is therefore never a credential here.
+  `OPTIONS` on every path answers 404 before the browser CORS middleware.
+- **Bootstrap** accepts only `Authorization: Bearer <projected token>`, still
+  refusing a `Cookie` or an `Origin`. Tikti verifies the token with the
+  workload identity verifier and passes the verified identity as an
+  `installation-workload` caller; the service matches it against
+  `bootstrapWorkload` (see Invariants, "Bootstrap"). The service key is not a
+  credential on this route. The request names only `principal`, `role` and
+  `scope`: the basis, grantor and session are fixed.
+- **The delegated grant** always has the `delegated` basis; `attach` waits for
+  Phase 2b (tenant attach). Its answer carries the WORKLOAD_ADMIN
+  notification for the API to deliver.
+- **Refusals** carry a stable `code` and no message text:
+  `PlatformUpdateGrantInvalid` (400), `PlatformUpdateGrantUnauthorized` (401),
+  `PlatformUpdateGrantDenied` and `PlatformUpdateStepUpRequired` (403),
+  `PlatformUpdateGrantNotFound` (404), `PlatformUpdateGrantExists` and
+  `PlatformUpdateGrantLastHolder` (409), `PlatformUpdateGrantTooLarge` (413),
+  `PlatformUpdateGrantUnsupportedMediaType` (415),
+  `PlatformUpdateGrantsUnavailable` (503).
+- **Startup.** Enabled, Tikti refuses to start unless the configuration
+  validates, the IAM audit chain and session registry exist, and
+  `bootstrapWorkload.clusterRef` names a trusted workload identity provider.
+  The service takes the chain as its trail, the JSON log line as a mirror when
+  `iam.audit.logSink` is on, the session registry, the user records, and the
+  workload-account check over `workloadAccountBFF.clients` and the identity
+  directory.
 
 ## Roles and scopes
 
@@ -366,7 +414,7 @@ The wire format is `docs/openapi/platform-update-grants.yaml`.
   proof fails, the answer is `granted: false` with `stepUpRequired: true`. `stepUpRequired` is never set without a valid grant,
   nor when the proof failed for another reason (inactive user, unavailable
   registry, proof not configured). The field is additive and the route is
-  unregistered, so the version stays `v1`.
+  first served in Phase 2a, so the version stays `v1`.
 
 The lookup fails closed. Every one of these answers `granted: false`, with no
 ID or grantor:
@@ -390,7 +438,7 @@ ID or grantor:
 The caller must also treat any non-200 answer, or a body it cannot decode, as
 "not granted".
 
-## Notification event (type only)
+## Notification event
 
 `tikti.platform-update-grant.created.v1` is built for every WORKLOAD_ADMIN
 grant. Its fields:
@@ -399,13 +447,13 @@ grant. Its fields:
 - `recipients`: the cluster's WORKLOAD_ADMINs read atomically with the write,
   including the new grantee, sorted, de-duplicated and at most 64.
 
-Delivery is Phase 2.
+The delegated grant route returns it; the API delivers it.
 
 ## Configuration
 
 ```yaml
 platformUpdateGrants:
-  enabled: false                 # reserved for the Phase 2 routes
+  enabled: false                 # mounts the grant routes
   installationId: code           # the only MASTER_ADMIN scope
   licenseInstallationId: code    # Code's installation; LICENSE_ADMIN exists only where it equals installationId
   operatorTenantId: codecompany  # the only home tenant of MASTER_ADMIN, LICENSE_ADMIN and installation-cluster WORKLOAD_ADMIN
@@ -424,12 +472,13 @@ tenant) and `bootstrapWorkload` (all four fields) are validated at startup even
 while the feature is disabled. `enabled: true` requires `installationId`,
 `operatorTenantId`, `bootstrapWorkload`, `iam.audit.enabled`,
 `iam.sessions.enabled` and, unless `allowSingleFactor` is true,
-`iam.mfa.enabled`.
+`iam.mfa.enabled`; at startup `bootstrapWorkload.clusterRef` must also name a
+trusted workload identity provider.
 
 ## Access reviews
 
 The access-review mechanism (docs/iam/09) is not generic enough to carry
-these grants, so they are not a reviewable entitlement in Phase 1:
+these grants, so they are not a reviewable entitlement yet:
 - a review snapshots one tenant's identity-directory assignments through a
   single `AssignmentCatalog` per service; installation-scoped grants
   (MASTER_ADMIN, LICENSE_ADMIN, installation clusters) have no tenant;
@@ -438,15 +487,8 @@ these grants, so they are not a reviewable entitlement in Phase 1:
   tenant identity administrator, or platform-admin authority, revoke a grant,
   which ADR-0031 §1 reserves to the dedicated endpoints and the role holders.
 
-## Phase 2
+## Later phases
 
-- Register the grant and lookup routes: the lookup behind the API's machine
-  credential; the bootstrap grant behind projected-token verification only,
-  passing the verified identity as an `installation-workload` caller.
-- Wire the service in the composition root with the chain from
-  `newAuditSink` as the trail (the log line as a mirror), the session
-  registry, the user repository and `NewPlatformUpdateWorkloadAccountReader`
-  over the configured workload-account brokers and the identity directory.
 - The API client: forward `tikti_platform_privilege`, `scope`, `sid`, `ver`,
   `tid` and `tver` verbatim; send the cluster's current `spec.owner`, with the
   live Tenant object's UID, on every grant and WORKLOAD_ADMIN lookup; send
@@ -458,4 +500,7 @@ these grants, so they are not a reviewable entitlement in Phase 1:
   revoking through the dedicated revocation path.
 - MFA evidence for federated sessions (SAML `AuthnContext`, OIDC `amr`/`acr`
   from a trusted IdP), if the owner wants federated operators to update.
-- Notification delivery.
+- Notification delivery (the grant route returns the event; the API delivers
+  it).
+- Phase 2b (ADR-0031 revision 9): tenant attach and its `attach` route, and
+  how the retire path enumerates a retired cluster's grant IDs.

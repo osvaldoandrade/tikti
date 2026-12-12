@@ -34,12 +34,19 @@ func TestPlatformUpdateGrantOpenAPIMatchesWireTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, value := range map[string]any{
-		"LookupRequest":     domain.PlatformUpdateGrantLookupRequest{},
-		"LookupResponse":    domain.PlatformUpdateGrantLookupResponse{},
-		"GrantNotification": domain.PlatformUpdateGrantNotification{},
-		"Authentication":    domain.PlatformUpdateAuthentication{},
-		"GrantSession":      domain.PlatformUpdateGrantSession{},
-		"ClusterOwner":      domain.PlatformUpdateClusterOwner{},
+		"LookupRequest":            domain.PlatformUpdateGrantLookupRequest{},
+		"LookupResponse":           domain.PlatformUpdateGrantLookupResponse{},
+		"GrantNotification":        domain.PlatformUpdateGrantNotification{},
+		"Authentication":           domain.PlatformUpdateAuthentication{},
+		"GrantSession":             domain.PlatformUpdateGrantSession{},
+		"ClusterOwner":             domain.PlatformUpdateClusterOwner{},
+		"GrantRequest":             platformUpdateGrantWireRequest{},
+		"RevocationRequest":        platformUpdateRevocationWireRequest{},
+		"RetiredRevocationRequest": platformUpdateRetiredRevocationWireRequest{},
+		"BootstrapRequest":         platformUpdateBootstrapWireRequest{},
+		"Grant":                    domain.PlatformUpdateGrant{},
+		"GrantResponse":            platformUpdateGrantWireResponse{},
+		"Error":                    platformUpdateGrantWireError{},
 	} {
 		schema, ok := document.Components.Schemas[name]
 		if !ok {
@@ -59,7 +66,17 @@ func TestPlatformUpdateGrantOpenAPIMatchesWireTypes(t *testing.T) {
 			}
 		}
 	}
-	for schema, field := range map[string]string{"LookupRequest": "version", "LookupResponse": "version", "NotGranted": "version"} {
+	for _, code := range []string{PlatformUpdateGrantCodeInvalid, PlatformUpdateGrantCodeDenied, PlatformUpdateGrantCodeStepUp,
+		PlatformUpdateGrantCodeExists, PlatformUpdateGrantCodeNotFound, PlatformUpdateGrantCodeLastHolder, PlatformUpdateGrantCodeUnauthorized,
+		PlatformUpdateGrantCodeTooLarge, PlatformUpdateGrantCodeMediaType, PlatformUpdateGrantCodeUnavailable} {
+		documented, _ := document.Components.Schemas["Error"].Properties["code"]["enum"].([]any)
+		if !slices.Contains(documented, any(code)) {
+			t.Fatalf("Error.code does not document %s", code)
+		}
+	}
+	for schema, field := range map[string]string{"LookupRequest": "version", "LookupResponse": "version", "NotGranted": "version",
+		"GrantRequest": "version", "RevocationRequest": "version", "RetiredRevocationRequest": "version", "BootstrapRequest": "version",
+		"GrantResponse": "version", "Error": "version"} {
 		if got := document.Components.Schemas[schema].Properties[field]["const"]; got != domain.PlatformUpdateGrantLookupVersion {
 			t.Fatalf("%s.%s const = %v", schema, field, got)
 		}

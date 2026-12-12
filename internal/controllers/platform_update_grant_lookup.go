@@ -17,9 +17,10 @@ import (
 const platformUpdateGrantLookupMaxBody = 4096
 
 // NewPlatformUpdateGrantLookupHandler serves the v1 lookup wire contract
-// (docs/openapi/platform-update-grants.yaml). Phase 1 registers it on no
-// route. Phase 2 mounts it behind the API's machine credential, never a
-// browser session. Every failure answers granted=false.
+// (docs/openapi/platform-update-grants.yaml). The application mounts it,
+// only while platformUpdateGrants.enabled is true, behind the installation
+// service key and RequirePlatformUpdateGrantMachineCaller, never a browser
+// session. Every failure answers granted=false.
 func NewPlatformUpdateGrantLookupHandler(service services.PlatformUpdateGrantService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
