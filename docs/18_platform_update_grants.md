@@ -156,7 +156,10 @@ equal to the mounted routes.
   the marker existed are still recognized by the fallback: holding a
   configured broker's registration role in the broker's tenant. The
   [ProvisionedBy backfill](#provisionedby-backfill) marks them before the
-  feature is enabled, so losing the role later does not make them human.
+  feature is enabled, so losing the role later does not make them human. The
+  enabled service does not start without the backfill's verified record, and
+  every workload-account check fails closed while that record is absent,
+  malformed or invalidated.
 - **Bootstrap** is callable only by the installation's workload identity,
   never by a user session (ADR-0031 §1). The service has two entry points
   with an explicit caller type: `Grant`, for a user's verified session,
@@ -203,6 +206,7 @@ migration:
 platformUpdateGrants:v1                       HASH  <role>/<scope>/<principal> -> grant JSON
 platformUpdateGrants:v1:scope:<role>/<scope>  SET   principals holding <role> on <scope>
 platformUpdateGrants:v1:id                    HASH  <grant ID> -> <role>/<scope>/<principal>
+platformUpdateGrants:v1:provisionedByBackfill STRING the verified ProvisionedBy backfill record (JSON)
 ```
 
 A grant record has `id` (`pug_<uuid>`), `principal`, `role`, `scope`,
@@ -485,16 +489,53 @@ tikti -f /etc/tikti/tikti.yaml -backfill-platform-update-provisioned-by
   guesses. A second run marks nothing.
 - The output is counts and the IDs of the users it marked; never an e-mail
   address or a credential.
+- Only after a passing verification it stores the **backfill record** at
+  `platformUpdateGrants:v1:provisionedByBackfill`: `schemaVersion` (1),
+  `generation`, `verifiedAt` (UTC), `marked` (accounts this run marked),
+  `verified` (users carrying a marker in the verification pass) and `scanned`.
+  The write succeeds only if the stored record's `generation` is still the
+  one the run read when it started, so an invalidation written during the run
+  is never overwritten; the run then fails and is simply run again.
+
+**The record is enforced.**
+- With `platformUpdateGrants.enabled: true`, Tikti refuses to start without
+  the record, or with one it cannot read or that does not decode strictly
+  under schema version 1. The error is
+  `platformUpdateGrants.enabled requires a verified provisionedBy backfill record`,
+  and the log line names the task to run. With the flag off, startup is
+  unchanged.
+- The workload account BFF creates every new account with
+  `provisionedBy: workload-account-bff`, so new accounts keep the record
+  valid.
+- Every workload-account check of the grant service (grantee, delegating
+  grantor, revoking holder, bootstrap and every lookup) reads the record
+  first and fails closed (`ErrPlatformUpdateProvisionedByUnverified`; a grant
+  write answers unavailable, a lookup not granted) unless it is present and
+  not invalidated.
+- If such a check finds an **unmarked** user that the fallback classifies as
+  a workload account, the verification no longer holds: the service writes
+  `invalidatedAt` and `invalidatedFor` (that user's ID; the first cause is
+  kept) into the record, logs
+  `platform update grants: failing closed: unmarked workload account user=<id> ...`,
+  and from then on every check, on every replica, fails closed.
+- **Recovery:** run the task again. It marks the account, verifies, and
+  stores a fresh record with the next `generation`; grants resume without a
+  restart. An invalidated record does not stop Tikti from starting, so the
+  rest of the identity service stays available while grants fail closed.
+- A malformed record also blocks the task (it never overwrites what it
+  cannot read). Inspect the key, delete it deliberately, and re-run the task.
+- Revocation by the retire path (`revoke-retired`, a machine call) does not
+  read the record, so retiring a cluster still removes its grants.
 
 **Rollout order.** Deploy this release with the flag off; run the task; then
-enable the feature. **Residual:** a pre-marker workload account that has
+enable the feature. The startup check enforces the order. **Residual:** a pre-marker workload account that has
 already lost its broker role cannot be told from a human by any stored fact,
 by this task or by the fallback. It must also pass every other grantee rule
 (active, the operator or cluster tenant, no platform-admin role) and still
 needs an explicit grant from a holder.
 
-**Rollback.** The marker is additive and read only by this feature;
-leaving it in place is harmless.
+**Rollback.** The marker and the record are additive and read only by this
+feature; leaving them in place is harmless.
 
 ## Configuration
 
@@ -520,7 +561,8 @@ while the feature is disabled. `enabled: true` requires `installationId`,
 `operatorTenantId`, `bootstrapWorkload`, `iam.audit.enabled`,
 `iam.sessions.enabled` and, unless `allowSingleFactor` is true,
 `iam.mfa.enabled`; at startup `bootstrapWorkload.clusterRef` must also name a
-trusted workload identity provider.
+trusted workload identity provider, and the
+[ProvisionedBy backfill](#provisionedby-backfill) record must exist.
 
 ## Access reviews
 

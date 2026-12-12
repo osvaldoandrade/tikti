@@ -1,8 +1,11 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"slices"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
@@ -13,6 +16,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/pkg/config"
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 // platformUpdateGrantsPrefix is the CFP-121 grant API (docs/18,
@@ -20,10 +24,15 @@ import (
 // while platformUpdateGrants.enabled is false.
 const platformUpdateGrantsPrefix = "/v1/internal/platform-update-grants"
 
+// platformUpdateProvisionedByReadTimeout bounds the startup read of the
+// backfill record.
+const platformUpdateProvisionedByReadTimeout = 5 * time.Second
+
 // newPlatformUpdateGrantService wires the grant service only when the feature
 // is enabled, and refuses to start when it is enabled without every
 // collaborator the service fails closed without: the hash-chained trail, the
-// session registry, the user records and a trusted bootstrap provider.
+// session registry, the user records, a trusted bootstrap provider and the
+// record of a verified ProvisionedBy backfill.
 func newPlatformUpdateGrantService(cfg *config.Config, client *redis.Client, users repository.UserIDRepository, sessions *session.Service,
 	chain *audit.RedisChainSink, roles services.PlatformUpdateTenantRoleReader) (services.PlatformUpdateGrantService, error) {
 	if cfg == nil || !cfg.PlatformUpdateGrants.Enabled {
@@ -47,6 +56,10 @@ func newPlatformUpdateGrantService(cfg *config.Config, client *redis.Client, use
 		// provider; an untrusted clusterRef could never be proven.
 		return nil, fmt.Errorf("platformUpdateGrants.bootstrapWorkload.clusterRef must name a trusted workload identity provider")
 	}
+	records := repository.NewPlatformUpdateProvisionedByStore(client)
+	if err := requirePlatformUpdateProvisionedByRecord(records); err != nil {
+		return nil, err
+	}
 	var mirrors []audit.Sink
 	if cfg.IAM.Audit.LogSinkEnabled() {
 		mirrors = append(mirrors, audit.LogSink{})
@@ -54,8 +67,34 @@ func newPlatformUpdateGrantService(cfg *config.Config, client *redis.Client, use
 	return services.NewPlatformUpdateGrantService(grants.Policy(), repository.NewPlatformUpdateGrantRepo(client),
 		services.WithPlatformUpdateGrantAudit(chain, mirrors...),
 		services.WithPlatformUpdateFreshAuthentication(grants.FreshAuthenticationPolicy(), sessions, users),
-		services.WithPlatformUpdateWorkloadAccounts(services.NewPlatformUpdateWorkloadAccountReader(cfg.WorkloadAccountBFF.Clients, roles)),
+		services.WithPlatformUpdateWorkloadAccounts(services.NewPlatformUpdateAttestedWorkloadAccountReader(
+			services.NewPlatformUpdateWorkloadAccountReader(cfg.WorkloadAccountBFF.Clients, roles), records)),
 	), nil
+}
+
+// requirePlatformUpdateProvisionedByRecord refuses to start the enabled
+// service unless the ProvisionedBy backfill has stored its record. An
+// invalidated record does not stop Tikti: every grant fails closed on it
+// (services.NewPlatformUpdateAttestedWorkloadAccountReader) until the
+// backfill is re-run, and the identity service keeps serving everything else.
+func requirePlatformUpdateProvisionedByRecord(records repository.PlatformUpdateProvisionedByRecords) error {
+	ctx, cancel := context.WithTimeout(context.Background(), platformUpdateProvisionedByReadTimeout)
+	defer cancel()
+	record, err := records.ReadProvisionedByRecord(ctx)
+	switch {
+	case err != nil:
+		log.Printf("platformUpdateGrants.enabled: cannot read the provisionedBy backfill record %s: %v",
+			repository.PlatformUpdateProvisionedByRecordKey, err)
+		return fmt.Errorf("%w: read %s: %v", domain.ErrPlatformUpdateProvisionedByBackfillRequired, repository.PlatformUpdateProvisionedByRecordKey, err)
+	case record == nil:
+		log.Printf("platformUpdateGrants.enabled refused: no provisionedBy backfill record; with platformUpdateGrants.enabled false, " +
+			"run `tikti -f <config> -backfill-platform-update-provisioned-by` once and then enable the feature (docs/18_platform_update_grants.md)")
+		return domain.ErrPlatformUpdateProvisionedByBackfillRequired
+	case !record.Attests():
+		log.Printf("platformUpdateGrants: the provisionedBy backfill record is invalidated (user=%s at %s); every grant fails closed "+
+			"until `tikti -f <config> -backfill-platform-update-provisioned-by` is re-run", record.InvalidatedFor, record.InvalidatedAt.UTC().Format(time.RFC3339))
+	}
+	return nil
 }
 
 // setupPlatformUpdateGrantMappings registers the grant routes only while the

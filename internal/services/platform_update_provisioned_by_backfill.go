@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -23,6 +24,8 @@ type PlatformUpdateProvisionedByBackfill struct {
 	Scanned       int
 	AlreadyMarked int
 	Marked        []string
+	// Record is the verified record the run stored, set only on success.
+	Record *domain.PlatformUpdateProvisionedByRecord
 }
 
 // BackfillPlatformUpdateProvisionedBy is the CFP-121 admin task that makes
@@ -33,7 +36,11 @@ type PlatformUpdateProvisionedByBackfill struct {
 //     holder of a configured broker's registration role in the broker's
 //     tenant) receives UserProvisionedByWorkloadAccountBFFBackfill;
 //   - a verification pass then scans again and fails if any unmarked user is
-//     still classified as a workload account.
+//     still classified as a workload account;
+//   - only then it stores the verified record the enabled grant service
+//     requires (domain.PlatformUpdateProvisionedByRecord), and only if the
+//     stored record has not changed since the run started, so an
+//     invalidation written during the run is never overwritten.
 //
 // Any read or classification error stops the run with an error: it never
 // guesses. A second run marks nothing.
@@ -42,7 +49,15 @@ func BackfillPlatformUpdateProvisionedBy(ctx context.Context, store repository.P
 	if ctx == nil || store == nil || classifier == nil {
 		return result, domain.ErrInvalidArgument
 	}
-	err := scanPlatformUpdateUnmarked(ctx, store, &result, func(user *domain.User) error {
+	start, err := store.ReadProvisionedByRecord(ctx)
+	if err != nil {
+		return result, fmt.Errorf("read the backfill record %s: %w", repository.PlatformUpdateProvisionedByRecordKey, err)
+	}
+	var generation int64
+	if start != nil {
+		generation = start.Generation
+	}
+	err = scanPlatformUpdateUnmarked(ctx, store, &result, func(user *domain.User) error {
 		wrote, err := store.MarkProvisionedBy(ctx, user.Id, domain.UserProvisionedByWorkloadAccountBFFBackfill)
 		if err != nil {
 			return fmt.Errorf("mark user %s: %w", user.Id, err)
@@ -58,9 +73,19 @@ func BackfillPlatformUpdateProvisionedBy(ctx context.Context, store repository.P
 	slices.Sort(result.Marked)
 	// Verification: nothing classified as a workload account is unmarked.
 	var check PlatformUpdateProvisionedByBackfill
-	return result, scanPlatformUpdateUnmarked(ctx, store, &check, func(user *domain.User) error {
+	if err := scanPlatformUpdateUnmarked(ctx, store, &check, func(user *domain.User) error {
 		return fmt.Errorf("%w: user %s", ErrPlatformUpdateProvisionedByIncomplete, user.Id)
-	}, classifier)
+	}, classifier); err != nil {
+		return result, err
+	}
+	record, err := store.WriteProvisionedByRecord(ctx, generation, domain.PlatformUpdateProvisionedByRecord{
+		VerifiedAt: time.Now().UTC(), Marked: len(result.Marked), Verified: check.AlreadyMarked, Scanned: check.Scanned,
+	})
+	if err != nil {
+		return result, fmt.Errorf("record the verified backfill (re-run the task): %w", err)
+	}
+	result.Record = &record
+	return result, nil
 }
 
 // scanPlatformUpdateUnmarked calls found for every unmarked user that

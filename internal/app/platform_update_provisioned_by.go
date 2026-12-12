@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
 	"github.com/osvaldoandrade/tikti/internal/providers"
@@ -49,5 +50,9 @@ func RunPlatformUpdateProvisionedByBackfill(ctx context.Context, cfg *config.Con
 		return fmt.Errorf("platform update provisionedBy backfill: %w", err)
 	}
 	_, _ = fmt.Fprintln(out, "platform update provisionedBy backfill: verified, no workload account lacks the marker")
+	if record := result.Record; record != nil {
+		_, _ = fmt.Fprintf(out, "platform update provisionedBy backfill: recorded schemaVersion=%d generation=%d verifiedAt=%s marked=%d verified=%d scanned=%d\n",
+			record.SchemaVersion, record.Generation, record.VerifiedAt.Format(time.RFC3339), record.Marked, record.Verified, record.Scanned)
+	}
 	return nil
 }

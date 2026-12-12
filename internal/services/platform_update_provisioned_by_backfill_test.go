@@ -3,7 +3,9 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,6 +72,13 @@ func TestPlatformUpdateProvisionedByBackfillIsIdempotentAndVerified(t *testing.T
 	if err != nil || result.Scanned != 4 || result.AlreadyMarked != 1 || !slices.Equal(result.Marked, []string{"u-legacy-workload"}) {
 		t.Fatalf("first run = %+v, %v", result, err)
 	}
+	// The verified run stores the record the enabled service requires.
+	record, err := store.ReadProvisionedByRecord(ctx)
+	if err != nil || record == nil || !record.Attests() || result.Record == nil || *record != *result.Record ||
+		record.SchemaVersion != domain.PlatformUpdateProvisionedBySchemaVersion || record.Generation != 1 ||
+		record.Marked != 1 || record.Verified != 2 || record.Scanned != 4 || time.Since(record.VerifiedAt) > time.Minute {
+		t.Fatalf("stored record = %+v, %v (result %+v)", record, err, result.Record)
+	}
 	if user, _ := store.FindByID(ctx, "u-legacy-workload"); user.ProvisionedBy != domain.UserProvisionedByWorkloadAccountBFFBackfill {
 		t.Fatalf("legacy workload marker = %q", user.ProvisionedBy)
 	}
@@ -88,7 +97,8 @@ func TestPlatformUpdateProvisionedByBackfillIsIdempotentAndVerified(t *testing.T
 	}
 
 	again, err := BackfillPlatformUpdateProvisionedBy(ctx, store, classifier)
-	if err != nil || again.Scanned != 4 || again.AlreadyMarked != 2 || len(again.Marked) != 0 {
+	if err != nil || again.Scanned != 4 || again.AlreadyMarked != 2 || len(again.Marked) != 0 ||
+		again.Record == nil || again.Record.Generation != 2 || again.Record.Marked != 0 || again.Record.Verified != 2 {
 		t.Fatalf("second run = %+v, %v", again, err)
 	}
 }
@@ -131,6 +141,10 @@ func TestPlatformUpdateProvisionedByBackfillFailsClosed(t *testing.T) {
 	if user := mustFind(t, store, "u-legacy-workload"); user.ProvisionedBy != "" {
 		t.Fatalf("a failed run wrote %q", user.ProvisionedBy)
 	}
+	// No failed run leaves a record behind.
+	if record, err := store.ReadProvisionedByRecord(ctx); err != nil || record != nil {
+		t.Fatalf("a failed run stored %+v, %v", record, err)
+	}
 	if _, err := BackfillPlatformUpdateProvisionedBy(ctx, nil, nil); !errors.Is(err, domain.ErrInvalidArgument) {
 		t.Fatalf("nil collaborators error = %v", err)
 	}
@@ -139,5 +153,145 @@ func TestPlatformUpdateProvisionedByBackfillFailsClosed(t *testing.T) {
 	result, err := BackfillPlatformUpdateProvisionedBy(ctx, store, NewPlatformUpdateWorkloadAccountReader(nil, nil))
 	if err != nil || result.Scanned != 2 || len(result.Marked) != 0 {
 		t.Fatalf("no-broker run = %+v, %v", result, err)
+	}
+}
+
+// invalidatingStore invalidates the record while the run marks, as a grant
+// replica would on finding an unmarked workload account mid-run.
+type invalidatingStore struct {
+	repository.PlatformUpdateProvisionedByStore
+}
+
+func (s invalidatingStore) MarkProvisionedBy(ctx context.Context, userID, marker string) (bool, error) {
+	if _, err := s.InvalidateProvisionedByRecord(ctx, "u-found-mid-run", time.Now()); err != nil {
+		return false, err
+	}
+	return s.PlatformUpdateProvisionedByStore.MarkProvisionedBy(ctx, userID, marker)
+}
+
+// A run never overwrites an invalidation written after it started; the next
+// run re-verifies and records again.
+func TestPlatformUpdateProvisionedByBackfillKeepsAConcurrentInvalidation(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newBackfillStore(t, backfillUser("u-legacy-workload", ""))
+	classifier := NewPlatformUpdateWorkloadAccountReader(backfillBrokers,
+		&backfillRoles{roles: map[string][]string{"u-legacy-workload/bereia": {"workload-registrar"}}})
+	if _, err := store.WriteProvisionedByRecord(ctx, 0, domain.PlatformUpdateProvisionedByRecord{VerifiedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BackfillPlatformUpdateProvisionedBy(ctx, invalidatingStore{store}, classifier); !errors.Is(err, domain.ErrVersionConflict) {
+		t.Fatalf("concurrent invalidation error = %v", err)
+	}
+	if record, _ := store.ReadProvisionedByRecord(ctx); record == nil || record.Attests() || record.InvalidatedFor != "u-found-mid-run" {
+		t.Fatalf("record after the conflicting run = %+v", record)
+	}
+	result, err := BackfillPlatformUpdateProvisionedBy(ctx, store, classifier)
+	if err != nil || result.Record == nil || !result.Record.Attests() || result.Record.Generation != 3 {
+		t.Fatalf("re-run = %+v, %v", result, err)
+	}
+}
+
+// The grant service's workload-account check requires a verified backfill,
+// and an unmarked workload account found after it invalidates the record so
+// every later check fails closed until the backfill is re-run.
+func TestPlatformUpdateAttestedWorkloadAccountReader(t *testing.T) {
+	ctx := context.Background()
+	store, _ := newBackfillStore(t,
+		backfillUser("u-human", ""),
+		backfillUser("u-marked", domain.UserProvisionedByWorkloadAccountBFF),
+		backfillUser("u-late-workload", ""),
+	)
+	roles := &backfillRoles{roles: map[string][]string{}}
+	classifier := NewPlatformUpdateWorkloadAccountReader(backfillBrokers, roles)
+	reader := NewPlatformUpdateAttestedWorkloadAccountReader(classifier, store).(*platformUpdateAttestedWorkloadAccounts)
+	var logged []string
+	reader.logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+
+	// No record: every check fails closed, a human included.
+	if _, err := reader.WorkloadAccount(ctx, mustFind(t, store, "u-human")); !errors.Is(err, domain.ErrPlatformUpdateProvisionedByUnverified) {
+		t.Fatalf("no record error = %v", err)
+	}
+	if _, err := BackfillPlatformUpdateProvisionedBy(ctx, store, classifier); err != nil {
+		t.Fatal(err)
+	}
+	if workload, err := reader.WorkloadAccount(ctx, mustFind(t, store, "u-human")); err != nil || workload {
+		t.Fatalf("human = %t, %v", workload, err)
+	}
+	if workload, err := reader.WorkloadAccount(ctx, mustFind(t, store, "u-marked")); err != nil || !workload {
+		t.Fatalf("marked workload = %t, %v", workload, err)
+	}
+
+	// A workload account appears unmarked after the verification.
+	roles.roles["u-late-workload/bereia"] = []string{"workload-registrar"}
+	if _, err := reader.WorkloadAccount(ctx, mustFind(t, store, "u-late-workload")); !errors.Is(err, domain.ErrPlatformUpdateProvisionedByUnverified) {
+		t.Fatalf("unmarked workload error = %v", err)
+	}
+	record, _ := store.ReadProvisionedByRecord(ctx)
+	if record == nil || record.Attests() || record.InvalidatedFor != "u-late-workload" {
+		t.Fatalf("record after the unmarked account = %+v", record)
+	}
+	if len(logged) != 1 || !strings.Contains(logged[0], "user=u-late-workload") || !strings.Contains(logged[0], "-backfill-platform-update-provisioned-by") ||
+		strings.Contains(logged[0], "@example.com") {
+		t.Fatalf("log lines = %q", logged)
+	}
+	// Every later check fails closed, a human included.
+	if _, err := reader.WorkloadAccount(ctx, mustFind(t, store, "u-human")); !errors.Is(err, domain.ErrPlatformUpdateProvisionedByUnverified) {
+		t.Fatalf("human after invalidation error = %v", err)
+	}
+
+	// Re-running the backfill marks the account and records again.
+	if result, err := BackfillPlatformUpdateProvisionedBy(ctx, store, classifier); err != nil || !slices.Equal(result.Marked, []string{"u-late-workload"}) {
+		t.Fatalf("re-run = %+v, %v", result, err)
+	}
+	if workload, err := reader.WorkloadAccount(ctx, mustFind(t, store, "u-late-workload")); err != nil || !workload {
+		t.Fatalf("late workload after re-run = %t, %v", workload, err)
+	}
+	if workload, err := reader.WorkloadAccount(ctx, mustFind(t, store, "u-human")); err != nil || workload {
+		t.Fatalf("human after re-run = %t, %v", workload, err)
+	}
+
+	// A record that cannot be read is unavailable; missing collaborators fail closed.
+	if _, err := NewPlatformUpdateAttestedWorkloadAccountReader(classifier, nil).WorkloadAccount(ctx, mustFind(t, store, "u-human")); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+		t.Fatalf("no records error = %v", err)
+	}
+	if _, err := NewPlatformUpdateAttestedWorkloadAccountReader(nil, store).WorkloadAccount(ctx, mustFind(t, store, "u-human")); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+		t.Fatalf("no classifier error = %v", err)
+	}
+}
+
+// Wired with the attested reader, as the application wires it, the grant
+// service grants nothing without a verified backfill, and an unmarked
+// workload account found later fails every grant and lookup closed.
+func TestPlatformUpdateGrantsFailClosedOnTheBackfillRecord(t *testing.T) {
+	f := newPUGFixture(t)
+	ctx := context.Background()
+	records := repository.NewPlatformUpdateProvisionedByStore(f.client)
+	WithPlatformUpdateWorkloadAccounts(NewPlatformUpdateAttestedWorkloadAccountReader(f.auth, records))(f.service)
+
+	if _, err := f.service.Bootstrap(ctx, pugInstallationCaller(), pugBootstrap()); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+		t.Fatalf("bootstrap without the record error = %v", err)
+	}
+	if _, err := records.WriteProvisionedByRecord(ctx, 0, domain.PlatformUpdateProvisionedByRecord{VerifiedAt: pugNow}); err != nil {
+		t.Fatal(err)
+	}
+	f.mustBootstrap(t, pugBootstrap())
+	if got := f.lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation); !got.Granted {
+		t.Fatalf("lookup with a verified record = %+v", got)
+	}
+
+	// A grantee check meets an unmarked account the classifier calls a
+	// workload account.
+	f.auth.workloadAccounts = map[string]bool{"late-workload": true}
+	if _, _, err := f.service.Grant(ctx, pugDelegated("late-workload")); err == nil {
+		t.Fatal("a grant to an unmarked workload account succeeded")
+	}
+	if record, _ := records.ReadProvisionedByRecord(ctx); record == nil || record.Attests() || record.InvalidatedFor != "late-workload" {
+		t.Fatalf("record = %+v", record)
+	}
+	if got := f.lookup("operator", domain.PlatformUpdateRoleMasterAdmin, pugInstallation); got.Granted {
+		t.Fatalf("lookup after invalidation = %+v", got)
+	}
+	if _, _, err := f.service.Grant(ctx, pugDelegated("someone")); !errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable) {
+		t.Fatalf("grant after invalidation error = %v", err)
 	}
 }

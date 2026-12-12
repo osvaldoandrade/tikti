@@ -43,7 +43,8 @@ func TestRunPlatformUpdateProvisionedByBackfill(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "scanned=2 alreadyMarked=0 marked=1") || !strings.Contains(out.String(), "marked user u-legacy-workload\n") ||
 		strings.Contains(out.String(), "u-human") || strings.Contains(out.String(), "@example.com") || strings.Contains(out.String(), "hash-") ||
-		!strings.Contains(out.String(), "verified") {
+		!strings.Contains(out.String(), "verified") || !strings.Contains(out.String(), "recorded schemaVersion=1 generation=1 ") ||
+		!strings.Contains(out.String(), " marked=1 verified=1 scanned=2\n") {
 		t.Fatalf("first run output:\n%s", out.String())
 	}
 	marked, _ := repository.NewPlatformUpdateProvisionedByStore(seed).FindByID(ctx, "u-legacy-workload")
@@ -52,7 +53,8 @@ func TestRunPlatformUpdateProvisionedByBackfill(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := RunPlatformUpdateProvisionedByBackfill(ctx, cfg, &out); err != nil || !strings.Contains(out.String(), "scanned=2 alreadyMarked=1 marked=0") {
+	if err := RunPlatformUpdateProvisionedByBackfill(ctx, cfg, &out); err != nil || !strings.Contains(out.String(), "scanned=2 alreadyMarked=1 marked=0") ||
+		!strings.Contains(out.String(), "recorded schemaVersion=1 generation=2 ") {
 		t.Fatalf("second run = %v, output %s", err, out.String())
 	}
 

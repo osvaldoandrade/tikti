@@ -3,12 +3,14 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	miniredis "github.com/alicebob/miniredis/v2"
 	"github.com/gin-contrib/cors"
@@ -59,6 +61,18 @@ func platformUpdateGrantsAppConfig(t *testing.T, redisAddr, jwksURL string, enab
 	return cfg
 }
 
+// seedPlatformUpdateProvisionedByRecord stores the record a verified
+// ProvisionedBy backfill leaves, which the enabled service requires.
+func seedPlatformUpdateProvisionedByRecord(t *testing.T, addr string) {
+	t.Helper()
+	client := redis.NewClient(&redis.Options{Addr: addr})
+	defer func() { _ = client.Close() }()
+	if _, err := repository.NewPlatformUpdateProvisionedByStore(client).WriteProvisionedByRecord(context.Background(), 0,
+		domain.PlatformUpdateProvisionedByRecord{VerifiedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}); err != nil {
+		t.Fatalf("seed the provisionedBy backfill record: %v", err)
+	}
+}
+
 func pugAppRequest(engine http.Handler, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(method, path, strings.NewReader(body))
 	if body != "" {
@@ -106,6 +120,8 @@ func TestPlatformUpdateGrantsMountNothingWhenDisabled(t *testing.T) {
 func TestPlatformUpdateGrantsRefuseAnIncompleteEnablement(t *testing.T) {
 	issuer := newProjectedIssuer(t, pugAppProjectedIssuer)
 	server := miniredis.RunT(t)
+	// Each case fails for its own reason, not for a missing backfill.
+	seedPlatformUpdateProvisionedByRecord(t, server.Addr())
 	for name, mutate := range map[string]func(*config.Config){
 		"no audit chain":          func(c *config.Config) { c.IAM.Audit.Enabled = false },
 		"no session registry":     func(c *config.Config) { c.IAM.Sessions.Enabled = false },
@@ -126,6 +142,54 @@ func TestPlatformUpdateGrantsRefuseAnIncompleteEnablement(t *testing.T) {
 	}
 }
 
+// Enabled, the feature refuses to start until the ProvisionedBy backfill has
+// stored its verified record; a malformed record refuses too. An invalidated
+// record starts Tikti, and every grant fails closed on it in the service.
+func TestPlatformUpdateGrantsRequireAVerifiedProvisionedByBackfill(t *testing.T) {
+	issuer := newProjectedIssuer(t, pugAppProjectedIssuer)
+	server := miniredis.RunT(t)
+	cfg := platformUpdateGrantsAppConfig(t, server.Addr(), issuer.server.URL+"/jwks", true)
+	start := func() (*Application, error) {
+		application, err := NewApplication(cfg)
+		if application != nil {
+			t.Cleanup(func() { _ = application.Redis.Close() })
+		}
+		return application, err
+	}
+	if application, err := start(); !errors.Is(err, domain.ErrPlatformUpdateProvisionedByBackfillRequired) || application != nil {
+		t.Fatalf("enabled without the record = %v, %v", application, err)
+	}
+	// The disabled flag starts unchanged without a record.
+	cfg.PlatformUpdateGrants.Enabled = false
+	if _, err := start(); err != nil {
+		t.Fatalf("disabled without the record error = %v", err)
+	}
+	cfg.PlatformUpdateGrants.Enabled = true
+
+	var out strings.Builder
+	if err := RunPlatformUpdateProvisionedByBackfill(context.Background(), cfg, &out); err != nil {
+		t.Fatalf("backfill error = %v, output %s", err, out.String())
+	}
+	if _, err := start(); err != nil {
+		t.Fatalf("enabled after the backfill error = %v", err)
+	}
+
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	records := repository.NewPlatformUpdateProvisionedByStore(client)
+	if wrote, err := records.InvalidateProvisionedByRecord(context.Background(), "u-late-workload", time.Now()); err != nil || !wrote {
+		t.Fatalf("invalidate = %t, %v", wrote, err)
+	}
+	if _, err := start(); err != nil {
+		t.Fatalf("enabled with an invalidated record error = %v", err)
+	}
+
+	client.Set(context.Background(), repository.PlatformUpdateProvisionedByRecordKey, `{"schemaVersion":2}`, 0)
+	if application, err := start(); !errors.Is(err, domain.ErrPlatformUpdateProvisionedByBackfillRequired) || application != nil {
+		t.Fatalf("enabled with a malformed record = %v, %v", application, err)
+	}
+}
+
 // Enabled, exactly the grant routes are mounted. The API's routes take the
 // installation service key and never a browser session; bootstrap takes only
 // the installation workload's projected token.
@@ -135,6 +199,7 @@ func TestPlatformUpdateGrantsRoutesAndTheirAuthentication(t *testing.T) {
 	server := miniredis.RunT(t)
 	seed := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = seed.Close() })
+	seedPlatformUpdateProvisionedByRecord(t, server.Addr())
 	hash, _ := bcrypt.GenerateFromPassword([]byte("correct horse battery"), bcrypt.MinCost)
 	tenant := pugAppOperatorTenant
 	if err := repository.NewRedisRepo(seed).CreateUser(context.Background(), &domain.User{Id: "u-operator", Email: "operator@example.com",
