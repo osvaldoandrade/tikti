@@ -25,6 +25,14 @@ func (f *fakePlatformUpdateGrantService) Bootstrap(context.Context, domain.Platf
 	return nil, domain.ErrPlatformUpdateGrantDenied
 }
 
+func (f *fakePlatformUpdateGrantService) Revoke(context.Context, domain.PlatformUpdateGrantRevocationRequest) (*domain.PlatformUpdateGrant, error) {
+	return nil, domain.ErrPlatformUpdateGrantDenied
+}
+
+func (f *fakePlatformUpdateGrantService) RevokeRetired(context.Context, string, string) (*domain.PlatformUpdateGrant, error) {
+	return nil, domain.ErrPlatformUpdateGrantDenied
+}
+
 func (f *fakePlatformUpdateGrantService) Lookup(_ context.Context, req domain.PlatformUpdateGrantLookupRequest) domain.PlatformUpdateGrantLookupResponse {
 	f.seen = append(f.seen, req)
 	if req.Principal == "operator" {

@@ -27,6 +27,12 @@ const (
 	// PlatformUpdateGrantAuditCreate records the outcome of a grant write,
 	// including refusals.
 	PlatformUpdateGrantAuditCreate = "platform_update_grant.create"
+	// PlatformUpdateGrantAuditRevokeIntent is appended before a grant is
+	// removed. If it cannot be appended, the grant is not revoked.
+	PlatformUpdateGrantAuditRevokeIntent = "platform_update_grant.revoke.intent"
+	// PlatformUpdateGrantAuditRevoke records the outcome of a revocation,
+	// including refusals.
+	PlatformUpdateGrantAuditRevoke = "platform_update_grant.revoke"
 )
 
 // PlatformUpdateGrantService owns the CFP-121 platform update grants. Phase 1
@@ -43,6 +49,13 @@ type PlatformUpdateGrantService interface {
 	Bootstrap(ctx context.Context, caller domain.PlatformUpdateGrantCaller, req domain.PlatformUpdateGrantRequest) (*domain.PlatformUpdateGrant, error)
 	// Lookup answers the v1 lookup contract. Every error is "not granted".
 	Lookup(ctx context.Context, req domain.PlatformUpdateGrantLookupRequest) domain.PlatformUpdateGrantLookupResponse
+	// Revoke removes one grant by its ID on the request of a role holder in a
+	// session (domain.AuthorizePlatformUpdateRevocation). It returns the
+	// revoked record.
+	Revoke(ctx context.Context, req domain.PlatformUpdateGrantRevocationRequest) (*domain.PlatformUpdateGrant, error)
+	// RevokeRetired removes one WORKLOAD_ADMIN grant of the retired cluster
+	// clusterUID, on the call of the API's retire path, a machine principal.
+	RevokeRetired(ctx context.Context, grantID, clusterUID string) (*domain.PlatformUpdateGrant, error)
 }
 
 // SessionAuthentication is the authentication evidence of one live session
@@ -347,22 +360,31 @@ func (s *platformUpdateGrantService) loadPrincipal(ctx context.Context, principa
 // delegate even while it still holds the entitling grant. For the attach
 // basis the grantor is the grantee, held to the requested role.
 func (s *platformUpdateGrantService) checkGrantor(ctx context.Context, req domain.PlatformUpdateGrantRequest, requirement domain.PlatformUpdateGrantRequirement) error {
-	user, err := s.loadPrincipal(ctx, req.Grantor)
-	if err != nil {
-		return err
-	}
-	if tenant := domain.PlatformUpdateUserTenant(user); tenant == "" || tenant != req.Session.PrincipalTenantID {
-		return domain.ErrPlatformUpdateGrantDenied
-	}
 	role := req.Role
 	if requirement.GrantorGrant != nil {
 		role = requirement.GrantorGrant.Role
 	}
-	var cluster *domain.PlatformUpdateClusterOwner
-	if role == domain.PlatformUpdateRoleWorkloadAdmin {
-		cluster = req.Cluster
+	return s.checkSessionHolder(ctx, req.Grantor, req.Session, role, req.Cluster)
+}
+
+// checkSessionHolder binds a session principal (a grantor or a revoker) to
+// its home tenant, the token's principal_tid, and applies the grantee rules to
+// it for the role it acts from; cluster counts only for WORKLOAD_ADMIN.
+func (s *platformUpdateGrantService) checkSessionHolder(ctx context.Context, principal string, session *domain.PlatformUpdateGrantSession, role domain.PlatformUpdateRole, cluster *domain.PlatformUpdateClusterOwner) error {
+	if session == nil {
+		return domain.ErrPlatformUpdateGrantDenied
 	}
-	return s.granteeEligible(ctx, user, req.Grantor, role, cluster)
+	user, err := s.loadPrincipal(ctx, principal)
+	if err != nil {
+		return err
+	}
+	if tenant := domain.PlatformUpdateUserTenant(user); tenant == "" || tenant != session.PrincipalTenantID {
+		return domain.ErrPlatformUpdateGrantDenied
+	}
+	if role != domain.PlatformUpdateRoleWorkloadAdmin {
+		cluster = nil
+	}
+	return s.granteeEligible(ctx, user, principal, role, cluster)
 }
 
 // checkGrantee applies ADR-0031 §1 "The grantee" to the current user record,
@@ -542,6 +564,10 @@ func platformUpdateGrantAuditOutcome(cause error) (string, string) {
 		return audit.OutcomeDenied, "denied"
 	case errors.Is(cause, domain.ErrPlatformUpdateGrantExists):
 		return audit.OutcomeDenied, "exists"
+	case errors.Is(cause, domain.ErrPlatformUpdateGrantNotFound):
+		return audit.OutcomeDenied, "not_found"
+	case errors.Is(cause, domain.ErrPlatformUpdateGrantLastHolder):
+		return audit.OutcomeDenied, "last_holder"
 	case errors.Is(cause, domain.ErrInvalidArgument):
 		return audit.OutcomeError, "invalid_argument"
 	case errors.Is(cause, domain.ErrPlatformUpdateGrantInvariant):
@@ -559,6 +585,160 @@ func sameClusterOwner(requested, recorded *domain.PlatformUpdateClusterOwner, gr
 		return recorded == nil
 	}
 	return requested != nil && recorded != nil && *requested == *recorded
+}
+
+// Revoke removes one grant by its ID for a role holder (ADR-0031 §1 and
+// revision 8, Phase 2a). The checks are those of a delegated grant write, for
+// the revoker: an entitling grant, unchanged at write time; the grantee rules
+// at the moment it revokes; a direct session in the scope's tenant without
+// platform authority; recent authentication and a current tver. The trail
+// records the intent before the store write, fail closed.
+func (s *platformUpdateGrantService) Revoke(ctx context.Context, req domain.PlatformUpdateGrantRevocationRequest) (*domain.PlatformUpdateGrant, error) {
+	if s == nil || s.repo == nil || !s.trailReady() {
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	actor := req.Revoker
+	if !domain.ValidPlatformUpdatePrincipal(actor) {
+		actor = ""
+	}
+	stored, err := s.revocationTarget(ctx, req.GrantID)
+	if err != nil {
+		s.recordRevocation(ctx, actor, req.GrantID, nil, false, err)
+		return nil, err
+	}
+	target := stored.Grant
+	requirement, err := domain.AuthorizePlatformUpdateRevocation(s.policy, req, *target)
+	if err != nil {
+		s.recordRevocation(ctx, actor, req.GrantID, target, false, err)
+		return nil, err
+	}
+	// Refusals come before the recent-authentication proof, as for grants.
+	if err := s.checkSessionHolder(ctx, req.Revoker, req.Session, requirement.RevokerGrant.Role, target.Cluster); err != nil {
+		s.recordRevocation(ctx, actor, req.GrantID, target, true, err)
+		return nil, err
+	}
+	if _, err := s.freshAuthentication(ctx, req.Revoker, req.Session.Authentication); err != nil {
+		s.recordRevocation(ctx, actor, req.GrantID, target, true, err)
+		return nil, err
+	}
+	var presented int64
+	if req.Session.TenantVersion != nil {
+		presented = *req.Session.TenantVersion
+	}
+	if err := s.tenantVersionCurrent(ctx, req.Revoker, req.Session.SessionTenantID, presented); err != nil {
+		s.recordRevocation(ctx, actor, req.GrantID, target, true, err)
+		return nil, err
+	}
+	revoker, err := s.repo.Get(ctx, requirement.RevokerGrant)
+	if err != nil && !errors.Is(err, domain.ErrPlatformUpdateGrantInvariant) {
+		s.recordRevocation(ctx, actor, req.GrantID, target, true, domain.ErrPlatformUpdateGrantUnavailable)
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	// Only a present, currently valid grant entitles; for a tenant's cluster
+	// it must have recorded the target's owner.
+	if err != nil || revoker == nil ||
+		domain.ValidatePlatformUpdateGrantRecord(s.policy, requirement.RevokerGrant, revoker.Grant) != nil ||
+		!sameClusterOwner(target.Cluster, revoker.Grant.Cluster, requirement.RevokerGrant.Role) {
+		s.recordRevocation(ctx, actor, req.GrantID, target, true, domain.ErrPlatformUpdateGrantDenied)
+		return nil, domain.ErrPlatformUpdateGrantDenied
+	}
+	return s.revoke(ctx, actor, stored, revoker, requirement.KeepOne)
+}
+
+// RevokeRetired removes a WORKLOAD_ADMIN grant of a cluster the API retired.
+// The API's retire path is a machine principal: it is authenticated by the
+// delivery layer and carries no session. It never reaches another cluster's
+// grant, MASTER_ADMIN or LICENSE_ADMIN.
+func (s *platformUpdateGrantService) RevokeRetired(ctx context.Context, grantID, clusterUID string) (*domain.PlatformUpdateGrant, error) {
+	if s == nil || s.repo == nil || !s.trailReady() {
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	actor := domain.PlatformUpdateRetireRevoker
+	if !domain.ValidPlatformUpdateClusterUID(clusterUID) {
+		s.recordRevocation(ctx, actor, grantID, nil, false, domain.ErrInvalidArgument)
+		return nil, domain.ErrInvalidArgument
+	}
+	stored, err := s.revocationTarget(ctx, grantID)
+	if err != nil {
+		s.recordRevocation(ctx, actor, grantID, nil, false, err)
+		return nil, err
+	}
+	if err := domain.AuthorizePlatformUpdateRetireRevocation(s.policy, grantID, clusterUID, *stored.Grant); err != nil {
+		s.recordRevocation(ctx, actor, grantID, stored.Grant, false, err)
+		return nil, err
+	}
+	return s.revoke(ctx, actor, stored, nil, false)
+}
+
+// revocationTarget reads the grant an ID names. An unknown ID is not found;
+// a broken index or record is refused, and a store failure is unavailable.
+func (s *platformUpdateGrantService) revocationTarget(ctx context.Context, grantID string) (*repository.StoredPlatformUpdateGrant, error) {
+	if !domain.ValidPlatformUpdateGrantID(grantID) {
+		return nil, domain.ErrInvalidArgument
+	}
+	stored, err := s.repo.GetByID(ctx, grantID)
+	switch {
+	case errors.Is(err, domain.ErrPlatformUpdateGrantInvariant):
+		return nil, domain.ErrPlatformUpdateGrantDenied
+	case err != nil:
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	case stored == nil || stored.Grant == nil:
+		return nil, domain.ErrPlatformUpdateGrantNotFound
+	}
+	return stored, nil
+}
+
+// revoke appends the intent, fail closed, then removes the grant atomically
+// and records the outcome.
+func (s *platformUpdateGrantService) revoke(ctx context.Context, actor string, target, revoker *repository.StoredPlatformUpdateGrant, keepOne bool) (*domain.PlatformUpdateGrant, error) {
+	grant := target.Grant
+	if err := s.record(ctx, s.revocationEvent(PlatformUpdateGrantAuditRevokeIntent, audit.OutcomeSuccess, actor, grant.ID, grant, true, "")); err != nil {
+		return nil, domain.ErrPlatformUpdateGrantUnavailable
+	}
+	err := s.repo.Revoke(ctx, target, revoker, keepOne)
+	switch {
+	case err == nil:
+	case errors.Is(err, domain.ErrPlatformUpdateGrantNotFound), errors.Is(err, domain.ErrPlatformUpdateGrantLastHolder):
+	case errors.Is(err, repository.ErrPlatformUpdateGrantChanged), errors.Is(err, repository.ErrPlatformUpdateRevokerChanged):
+		err = domain.ErrPlatformUpdateGrantDenied
+	default:
+		err = domain.ErrPlatformUpdateGrantUnavailable
+	}
+	s.recordRevocation(ctx, actor, grant.ID, grant, true, err)
+	if err != nil {
+		return nil, err
+	}
+	return grant, nil
+}
+
+// revocationEvent builds one trail entry of a revocation. Values are written
+// only when they validated; the session ID and token values never are. A
+// grant on a tenant's cluster is also copied to that tenant's stream once the
+// revocation is authorized.
+func (s *platformUpdateGrantService) revocationEvent(action, outcome, actor, grantID string, target *domain.PlatformUpdateGrant, authorized bool, reason string) audit.Event {
+	if actor == "" {
+		actor = "invalid"
+	}
+	details := map[string]string{"grant": "invalid"}
+	if domain.ValidPlatformUpdateGrantID(grantID) {
+		details["grant"] = grantID
+	}
+	event := audit.Event{Time: s.now().UTC(), Action: action, Outcome: outcome, Actor: actor, Target: "unknown", Reason: reason, Details: details}
+	if target != nil {
+		event.Target = target.Principal
+		details["role"], details["scope"], details["basis"] = string(target.Role), target.Scope, string(target.Basis)
+		if authorized && target.Cluster != nil && target.Cluster.Type == domain.PlatformUpdateClusterOwnerTenant {
+			event.TenantID = target.Cluster.TenantID
+		}
+	}
+	return event
+}
+
+// recordRevocation appends a revocation's outcome, best effort: the intent is
+// the fail-closed record.
+func (s *platformUpdateGrantService) recordRevocation(ctx context.Context, actor, grantID string, target *domain.PlatformUpdateGrant, authorized bool, cause error) {
+	outcome, reason := platformUpdateGrantAuditOutcome(cause)
+	_ = s.record(ctx, s.revocationEvent(PlatformUpdateGrantAuditRevoke, outcome, actor, grantID, target, authorized, reason))
 }
 
 func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.PlatformUpdateGrantLookupRequest) (response domain.PlatformUpdateGrantLookupResponse) {

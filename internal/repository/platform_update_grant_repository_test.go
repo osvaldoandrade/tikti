@@ -206,3 +206,116 @@ func sorted(values []string) []string {
 	slices.Sort(out)
 	return out
 }
+
+// CFP-121 Phase 2a: a grant is found by its ID and revoked atomically: the
+// record, the ID index and the scope membership go together, and only while
+// the target and the revoker's record are unchanged.
+func TestPlatformUpdateGrantRepositoryRevokeByID(t *testing.T) {
+	ctx := context.Background()
+	repo, client, _ := newPlatformUpdateGrantTestRepo(t)
+	vacant := domain.PlatformUpdateGrantRequirement{ScopeMustBeVacant: true}
+	first := repoTestGrant("user-a", domain.PlatformUpdateRoleMasterAdmin, "code", domain.PlatformUpdateGrantBasisBootstrap, domain.PlatformUpdateBootstrapGrantor)
+	if _, err := repo.Create(ctx, first, vacant, nil); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := repo.GetByID(ctx, first.ID)
+	if err != nil || stored == nil || stored.Grant.Principal != "user-a" || stored.Raw == "" {
+		t.Fatalf("GetByID() = %+v, %v", stored, err)
+	}
+	requirement := domain.PlatformUpdateGrantRequirement{GrantorGrant: &domain.PlatformUpdateGrantKey{Principal: "user-a", Role: domain.PlatformUpdateRoleMasterAdmin, Scope: "code"}}
+	second := repoTestGrant("user-b", domain.PlatformUpdateRoleMasterAdmin, "code", domain.PlatformUpdateGrantBasisDelegated, "user-a")
+	if _, err := repo.Create(ctx, second, requirement, stored); err != nil {
+		t.Fatal(err)
+	}
+	// A duplicate ID is never written.
+	clash := repoTestGrant("user-c", domain.PlatformUpdateRoleMasterAdmin, "code", domain.PlatformUpdateGrantBasisDelegated, "user-a")
+	clash.ID = second.ID
+	if _, err := repo.Create(ctx, clash, requirement, stored); !errors.Is(err, domain.ErrPlatformUpdateGrantInvariant) {
+		t.Fatalf("duplicate ID error = %v", err)
+	}
+	if missing, err := repo.GetByID(ctx, "pug_nobody"); err != nil || missing != nil {
+		t.Fatalf("unknown ID = %+v, %v", missing, err)
+	}
+	for _, bad := range []string{"", "a/b", strings.Repeat("x", 129)} {
+		if _, err := repo.GetByID(ctx, bad); !errors.Is(err, domain.ErrInvalidArgument) {
+			t.Fatalf("GetByID(%q) error = %v", bad, err)
+		}
+	}
+
+	target, _ := repo.GetByID(ctx, second.ID)
+	revoker, _ := repo.Get(ctx, first.Key())
+	// A changed target or revoker record refuses the revocation.
+	changedTarget := *target
+	changedTarget.Raw += " "
+	if err := repo.Revoke(ctx, &changedTarget, revoker, true); !errors.Is(err, ErrPlatformUpdateGrantChanged) {
+		t.Fatalf("changed target error = %v", err)
+	}
+	changedRevoker := *revoker
+	changedRevoker.Raw += " "
+	if err := repo.Revoke(ctx, target, &changedRevoker, true); !errors.Is(err, ErrPlatformUpdateRevokerChanged) {
+		t.Fatalf("changed revoker error = %v", err)
+	}
+	if err := repo.Revoke(ctx, target, revoker, true); err != nil {
+		t.Fatalf("Revoke() = %v", err)
+	}
+	if got, err := repo.Get(ctx, second.Key()); err != nil || got != nil {
+		t.Fatalf("revoked record = %+v, %v", got, err)
+	}
+	if got, err := repo.GetByID(ctx, second.ID); err != nil || got != nil {
+		t.Fatalf("revoked ID = %+v, %v", got, err)
+	}
+	if members, _ := client.SMembers(ctx, platformUpdateGrantScopeKey(domain.PlatformUpdateRoleMasterAdmin, "code")).Result(); !slices.Equal(members, []string{"user-a"}) {
+		t.Fatalf("scope after revoke = %v", members)
+	}
+	// Revoking again finds nothing.
+	if err := repo.Revoke(ctx, target, revoker, true); !errors.Is(err, domain.ErrPlatformUpdateGrantNotFound) {
+		t.Fatalf("second revoke error = %v", err)
+	}
+	// The last holder is kept when required, and removable otherwise.
+	if err := repo.Revoke(ctx, revoker, revoker, true); !errors.Is(err, domain.ErrPlatformUpdateGrantLastHolder) {
+		t.Fatalf("last holder error = %v", err)
+	}
+	if err := repo.Revoke(ctx, revoker, nil, false); err != nil {
+		t.Fatalf("Revoke(last, no keep) = %v", err)
+	}
+	if n, _ := client.Exists(ctx, platformUpdateGrantScopeKey(domain.PlatformUpdateRoleMasterAdmin, "code")).Result(); n != 0 {
+		t.Fatal("empty scope set remains")
+	}
+	if n, _ := client.HLen(ctx, platformUpdateGrantIDsKey).Result(); n != 0 {
+		t.Fatalf("ID index holds %d entries", n)
+	}
+}
+
+// An ID index entry without its record, or naming a record with another ID,
+// is an invariant error, never a grant.
+func TestPlatformUpdateGrantRepositoryIDIndexInvariant(t *testing.T) {
+	ctx := context.Background()
+	repo, client, server := newPlatformUpdateGrantTestRepo(t)
+	first := repoTestGrant("user-a", domain.PlatformUpdateRoleMasterAdmin, "code", domain.PlatformUpdateGrantBasisBootstrap, domain.PlatformUpdateBootstrapGrantor)
+	if _, err := repo.Create(ctx, first, domain.PlatformUpdateGrantRequirement{ScopeMustBeVacant: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for name, field := range map[string]string{
+		"dangling":  "MASTER_ADMIN/code/user-z",
+		"other ID":  "MASTER_ADMIN/code/user-a",
+		"malformed": "MASTER_ADMIN/code",
+	} {
+		if err := client.HSet(ctx, platformUpdateGrantIDsKey, "pug_forged", field).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := repo.GetByID(ctx, "pug_forged"); !errors.Is(err, domain.ErrPlatformUpdateGrantInvariant) || got != nil {
+			t.Fatalf("%s: GetByID() = %+v, %v", name, got, err)
+		}
+	}
+	server.Close()
+	if _, err := repo.GetByID(ctx, first.ID); err == nil {
+		t.Fatal("unavailable store answered")
+	}
+	stored := &StoredPlatformUpdateGrant{Grant: first, Raw: "{}"}
+	if err := repo.Revoke(ctx, stored, nil, false); err == nil || errors.Is(err, domain.ErrPlatformUpdateGrantNotFound) {
+		t.Fatalf("unavailable revoke error = %v", err)
+	}
+	if err := repo.Revoke(ctx, nil, nil, false); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("nil target error = %v", err)
+	}
+}

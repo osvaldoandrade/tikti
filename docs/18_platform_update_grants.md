@@ -152,6 +152,7 @@ migration:
 ```text
 platformUpdateGrants:v1                       HASH  <role>/<scope>/<principal> -> grant JSON
 platformUpdateGrants:v1:scope:<role>/<scope>  SET   principals holding <role> on <scope>
+platformUpdateGrants:v1:id                    HASH  <grant ID> -> <role>/<scope>/<principal>
 ```
 
 A grant record has `id` (`pug_<uuid>`), `principal`, `role`, `scope`,
@@ -162,9 +163,15 @@ atomically, and only when all of these hold:
 - the scope is vacant, when the basis requires it;
 - the grantor's entitling record is byte-identical to the one the service
   validated;
-- the scope holds fewer than 64 holders.
+- the scope holds fewer than 64 holders;
+- no grant has the same ID.
 
-Grants are never overwritten. Revocation is not in Phase 1.
+The same script writes the record, the scope membership and the ID index.
+Grants are never overwritten. They are removed only by revocation (below),
+whose script removes all three together. An ID index entry without its
+record, or naming a record with another ID, is never a grant. Phase 1 wrote no
+grant in any installation (no route and no wiring existed), so no record lacks
+its ID entry.
 
 ## Audit
 
@@ -182,8 +189,10 @@ effort; they never refuse a write. `enabled: true` already requires
 |---|---|---|
 | `platform_update_grant.intent` | `success` | after authorization, the grantor and grantee checks, recent authentication and the grantor's grant check pass, **before** the store write |
 | `platform_update_grant.create` | `success`, `denied` or `error` | after the write, and for every refusal |
+| `platform_update_grant.revoke.intent` | `success` | after every revocation check passes, **before** the store removes the grant |
+| `platform_update_grant.revoke` | `success`, `denied` or `error` | after the removal, and for every refusal |
 
-- **Fail closed.** If the intent cannot be appended (chain contention after
+- **Fail closed.** If an intent (grant or revocation) cannot be appended (chain contention after
   16 tries, a corrupt head, Redis unavailable), the grant is not written and
   the service answers unavailable. No grant can exist without a chained record
   that precedes it. The `create` outcome is best effort: when it is missing
@@ -198,13 +207,59 @@ effort; they never refuse a write. `enabled: true` already requires
 - **Content.** `actor` is the grantor (or `@installation-bootstrap`),
   `target` the grantee, `details` the `grant` ID, `role`, `scope` and `basis`,
   `reason` the refusal class (`denied`, `step_up_required`, `exists`,
-  `invalid_argument`, `invariant`, `unavailable`). A request value that did not
+  `not_found`, `last_holder`, `invalid_argument`, `invariant`,
+  `unavailable`). For a revocation, `actor` is the revoker (or
+  `@cluster-retire` for the API's retire path), `target` the grant's
+  principal, and `details` the grant ID, `role`, `scope` and `basis`. A request value that did not
   validate is written as `invalid`. The session ID and token values are never
   written.
 - **Streams.** A WORKLOAD_ADMIN grant on a tenant's cluster is also copied to
   that tenant's stream, so its identity administrators read it with
   `GET /v1/admin/tenants/{tid}/audit-events`. Installation-scoped grants are in
   the global chain only, read by platform operators.
+
+## Revocation
+
+ADR-0031 revision 8, Phase 2a: grants can be revoked, revocation is part of
+the delete path, and its revokers are named. A grant is revoked by its ID.
+
+**Who may revoke** (ADR-0031 §1: who may grant a grant may revoke it):
+
+| Grant | Revoker | Last holder |
+|---|---|---|
+| `MASTER_ADMIN` | a current MASTER_ADMIN of the installation | kept |
+| `LICENSE_ADMIN` | a current LICENSE_ADMIN | kept |
+| `WORKLOAD_ADMIN`, an installation cluster | a current MASTER_ADMIN of the installation | may be revoked |
+| `WORKLOAD_ADMIN`, a tenant's cluster | a current WORKLOAD_ADMIN of that cluster, whose grant recorded the same owner, from a session in that tenant | kept |
+| `WORKLOAD_ADMIN`, any cluster the API retired | the API's retire path (`@cluster-retire`) | may be revoked |
+
+- **A role holder** revokes through the same checks as a delegated grant
+  write, applied to the revoker: a direct session in the scope's tenant, not
+  rewritten and without either platform-admin marker; the grantee rules for
+  the role it revokes from; recent authentication and a current `tver`; and
+  an entitling grant that is still present, valid and byte-identical when the
+  store removes the target. A WORKLOAD_ADMIN revocation carries the
+  cluster's current owner, which must equal the owner the grant recorded.
+  A holder may revoke its own grant.
+- **The last holder is kept** where a vacant scope would reopen a first grant:
+  a holder never removes the last MASTER_ADMIN or LICENSE_ADMIN (bootstrap is
+  written only while the scope is vacant) or the last WORKLOAD_ADMIN of a
+  tenant's cluster (attach is too). The answer is `last_holder`.
+- **The retire path** is a machine principal. It carries no session and may
+  revoke only a WORKLOAD_ADMIN grant whose scope is the retired cluster's UID,
+  including the last one. It never reaches MASTER_ADMIN, LICENSE_ADMIN or
+  another cluster's grant. The API calls it for every grant a retired cluster
+  holds; how the API enumerates them is part of Phase 2b's retire design.
+- **Atomic.** One Lua script removes the record, its ID and its scope
+  membership, only while the ID still names the record, the record is
+  byte-identical to the one validated, the revoker's record is unchanged and,
+  when required, another holder remains.
+- **Audited, fail closed.** `platform_update_grant.revoke.intent` precedes the
+  removal; if it cannot be appended, nothing is removed.
+- **Effect.** A revoked grant never answers granted: the lookup reads the
+  record, which no longer exists. An operation already admitted loses its
+  grant at its next stage re-check. A revoked principal can be granted again
+  only by a new delegated grant, with a new ID.
 
 ## Recent authentication
 
@@ -381,8 +436,7 @@ these grants, so they are not a reviewable entitlement in Phase 1:
 - reviewers need `code-admin:identity:write` on the tenant (or platform
   provenance), and completing a review removes assignments. That would let a
   tenant identity administrator, or platform-admin authority, revoke a grant,
-  which ADR-0031 §1 reserves to the dedicated endpoints and the role holders;
-- grants have no revocation in Phase 1.
+  which ADR-0031 §1 reserves to the dedicated endpoints and the role holders.
 
 ## Phase 2
 
@@ -398,7 +452,6 @@ these grants, so they are not a reviewable entitlement in Phase 1:
   live Tenant object's UID, on every grant and WORKLOAD_ADMIN lookup; send
   `authentication` on apply, rollback and license changes; map
   `stepUpRequired` to a step-up prompt in the CLI and Console.
-- Grant revocation, audited write-ahead like creation.
 - Platform update grants as a reviewable entitlement: a review catalog over
   grant records, reviewed by the role's holders (WORKLOAD_ADMINs for a
   tenant's cluster, MASTER_ADMINs or LICENSE_ADMINs for installation scopes),

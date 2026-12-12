@@ -599,8 +599,8 @@ type PlatformUpdateGrantLookupRequest struct {
 	// Purpose is required: admission (with authentication) or recheck.
 	Purpose   PlatformUpdateGrantLookupPurpose `json:"purpose"`
 	Principal string                           `json:"principal"`
-	Role      PlatformUpdateRole `json:"role"`
-	Scope     string             `json:"scope"`
+	Role      PlatformUpdateRole               `json:"role"`
+	Scope     string                           `json:"scope"`
 	// Cluster is the cluster's current owner as the API reads it from the
 	// Cluster's spec.owner. It is required for WORKLOAD_ADMIN, where it must
 	// equal the owner snapshot recorded on the grant, and forbidden otherwise.
