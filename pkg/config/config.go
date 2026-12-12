@@ -22,6 +22,7 @@ type Config struct {
 	CodeAdminCLIAllowedTenants              []string                   `yaml:"codeAdminCLIAllowedTenants"`
 	CodeAdminCLIRolloutPercent              *int                       `yaml:"codeAdminCLIRolloutPercent"`
 	CodeAdminCLIEnabled                     bool                       `yaml:"codeAdminCLIEnabled"`
+	CodeAdminCLISessionBinding              bool                       `yaml:"codeAdminCLISessionBinding"`
 	Port                                    int                        `yaml:"port"`
 	RedisAddr                               string                     `yaml:"redisAddr"`
 	RedisHost                               string                     `yaml:"redisHost"`

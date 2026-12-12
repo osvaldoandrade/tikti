@@ -145,3 +145,22 @@ func TestCLIBackchannelRequiresFeatureServiceKeyAndPKCE(t *testing.T) {
 		t.Fatal(res.Code)
 	}
 }
+
+// codeAdminCLISessionBinding (CFP-121) refuses to start without the CLI login
+// and the IAM session registry it proves sid and tver against.
+func TestCLISessionBindingStartupRequiresTheLoginAndTheRegistry(t *testing.T) {
+	server := miniredis.RunT(t)
+	for name, cfg := range map[string]*config.Config{
+		"no CLI login":        {CodeAdminCLISessionBinding: true},
+		"no session registry": {CodeAdminCLISessionBinding: true, CodeAdminCLIEnabled: true},
+	} {
+		cfg.RedisAddr, cfg.ApiKey, cfg.JwtSecret = server.Addr(), strings.Repeat("a", 32), strings.Repeat("k", 32)
+		app, err := NewApplication(cfg)
+		if app != nil {
+			app.Redis.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "codeAdminCLISessionBinding") {
+			t.Fatalf("%s: started with an unprovable binding: %v", name, err)
+		}
+	}
+}

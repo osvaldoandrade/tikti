@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -22,6 +25,16 @@ func WithCodeAdminCLI(enabled bool, percent int) UserServiceOption {
 
 func WithCLITenantEnrollment(targets nativeauth.CLITenantEnrollment) UserServiceOption {
 	return func(s *userService) { s.cliTenantEnrollment = targets }
+}
+
+// WithCLISessionBinding binds every CLI bearer to the Console session it was
+// derived from (codeAdminCLISessionBinding, CFP-121 ADR-0031 revisions 10-12,
+// H1). Enabled, a source token must carry sid, and tver for its tid; the
+// issued bearers keep both, so a session revocation or a tenant-version bump
+// reaches them on their next validation; and Tikti's own MFA method lists are
+// accepted. Disabled, the projection is exactly the one without it.
+func WithCLISessionBinding(enabled bool) UserServiceOption {
+	return func(s *userService) { s.codeAdminCLISessionBinding = enabled }
 }
 
 // The stable, domain-separated bucket keeps a principal in all later rollout stages.
@@ -50,12 +63,21 @@ func (s *userService) cliSource(ctx context.Context, raw, tenant string) (jwt.Ma
 	for k := range c {
 		switch k {
 		case "iss", "aud", "sub", "email", "role", "roles", "tid", "principal_tid", "ver", "exp", "iat", "jti", "scope", "amr", domain.PlatformPrivilegeClaim, platformAuthorityOriginClaim:
+		case "sid", "tver":
+			// Session claims belong to the projection only when it is bound
+			// to its session; otherwise they stay refused as before.
+			if !s.codeAdminCLISessionBinding {
+				return nil, deny
+			}
 		default:
 			return nil, deny
 		}
 	}
+	if s.codeAdminCLISessionBinding && !s.cliSessionClaims(c) {
+		return nil, deny
+	}
 	methods, valid := canonicalAuthenticationMethods(c)
-	if !valid || !cliLoginMethods(methods) || claimStringValue(c, "scope") == "" {
+	if !valid || !s.cliLoginMethods(methods) || claimStringValue(c, "scope") == "" {
 		return nil, deny
 	}
 	if _, isWorkload := domain.ParseWorkloadSubject(claimStringValue(c, "sub")); isWorkload {
@@ -183,8 +205,52 @@ func (s *userService) RedeemCLISession(ctx context.Context, a nativeauth.CLIAppr
 
 // Password and OOB Console sessions historically omit AMR. Preserve the
 // original claim and bind its use to a current local directory principal.
-func cliLoginMethods(methods []string) bool {
-	return len(methods) == 0 || slices.Equal(methods, []string{"pwd"}) || slices.Equal(methods, []string{"saml"})
+// With session binding, the exact lists Tikti's own MFA finalization writes
+// (internal/iam/mfa) are also accepted, and nothing broader: no federated or
+// partial MFA list.
+func (s *userService) cliLoginMethods(methods []string) bool {
+	if len(methods) == 0 || slices.Equal(methods, []string{"pwd"}) || slices.Equal(methods, []string{"saml"}) {
+		return true
+	}
+	if !s.codeAdminCLISessionBinding {
+		return false
+	}
+	for _, written := range mfa.AuthenticationMethodLists() {
+		if slices.Equal(methods, written) {
+			return true
+		}
+	}
+	return false
+}
+
+// cliSessionClaims reports whether a session-bound CLI token (source or
+// projection) names its session: a sid, which only a configured registry can
+// prove, and, when it has a tid, that tenant's tver. ValidateAccessToken
+// proves both against the registry before the CLI branch runs, so a revoked
+// session or a bumped tenant version refuses the CLI bearer as it refuses the
+// Console bearer.
+func (s *userService) cliSessionClaims(c jwt.MapClaims) bool {
+	if s.sessions == nil || claimStringValue(c, "sid") == "" {
+		return false
+	}
+	if claimStringValue(c, "tid") == "" {
+		return true
+	}
+	return cliTenantVersionClaim(c["tver"])
+}
+
+// cliTenantVersionClaim accepts a tver as Tikti signs it: a non-negative
+// integer number.
+func cliTenantVersionClaim(raw any) bool {
+	switch value := raw.(type) {
+	case float64:
+		return value >= 0 && value <= 1<<53 && value == math.Trunc(value)
+	case json.Number:
+		version, err := value.Int64()
+		return err == nil && version >= 0
+	default:
+		return false
+	}
 }
 
 func (s *userService) validateCLIProjection(ctx context.Context, u *domain.User, c jwt.MapClaims) error {
@@ -193,7 +259,13 @@ func (s *userService) validateCLIProjection(ctx context.Context, u *domain.User,
 		return domain.ErrInvalidToken
 	}
 	methods, valid := canonicalAuthenticationMethods(c)
-	if !valid || !cliLoginMethods(methods) || (u.AuthSource == domain.AuthSourceSAML) != slices.Equal(methods, []string{"saml"}) {
+	if !valid || !s.cliLoginMethods(methods) || (u.AuthSource == domain.AuthSourceSAML) != slices.Equal(methods, []string{"saml"}) {
+		return domain.ErrInvalidToken
+	}
+	// A bearer issued before binding was enabled has no session to revoke:
+	// it is refused, and the CLI signs in again (its lifetime is at most one
+	// hour).
+	if s.codeAdminCLISessionBinding && !s.cliSessionClaims(c) {
 		return domain.ErrInvalidToken
 	}
 	if _, tenantScoped := c["roles"]; tenantScoped {

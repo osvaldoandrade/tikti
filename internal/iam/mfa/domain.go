@@ -4,6 +4,7 @@ package mfa
 
 import (
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
@@ -28,6 +29,14 @@ var (
 	amrRecovery = []string{"mfa", "pwd"}
 	amrWebAuthn = []string{"hwk", "mfa", "pwd"}
 )
+
+// AuthenticationMethodLists returns copies of the exact amr lists a
+// completed second factor writes on a session, sorted as Tikti's token
+// validation canonicalizes them. A consumer that must accept "a Tikti MFA
+// session" compares against these and nothing broader.
+func AuthenticationMethodLists() [][]string {
+	return [][]string{slices.Clone(amrWebAuthn), slices.Clone(amrTOTP), slices.Clone(amrRecovery)}
+}
 
 // Errors returned by the use cases.
 var (

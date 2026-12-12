@@ -137,6 +137,7 @@ type userService struct {
 	cliTenantEnrollment               nativeauth.CLITenantEnrollment
 	codeAdminCLIRolloutPercent        int
 	codeAdminCLIEnabled               bool
+	codeAdminCLISessionBinding        bool
 	trinoAuthority                    TrinoIdentityAuthority
 	aiGateway                         *aiGatewayExchange
 	nativeClients                     *nativepolicy.Registry

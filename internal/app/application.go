@@ -76,6 +76,9 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	if err := cfg.ValidateNativeSAML(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateCodeAdminCLISessionBinding(); err != nil {
+		return nil, err
+	}
 	var nativeClients *nativepolicy.Registry
 	if cfg.NativeSAML.Enabled {
 		var err error
@@ -215,6 +218,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		services.WithNativeSAMLClients(nativeClients),
 		services.WithCodeAdminCLI(cfg.CodeAdminCLIEnabled, cliRolloutPercent),
 		services.WithCLITenantEnrollment(cliEnrollment),
+		services.WithCLISessionBinding(cfg.CodeAdminCLISessionBinding),
 		services.WithAIGateway(cfg.AIGateway, aiAuthority, retainedTenants),
 		// IAM roadmap features (docs/iam); each is a no-op when disabled.
 		keyringOption(tokenKeyring),
