@@ -219,7 +219,7 @@ func (s *platformUpdateGrantService) Bootstrap(ctx context.Context, caller domai
 		s.recordRefusal(ctx, req, false, domain.ErrPlatformUpdateGrantDenied)
 		return nil, domain.ErrPlatformUpdateGrantDenied
 	}
-	if err := domain.AuthorizePlatformUpdateBootstrapCaller(s.policy, caller); err != nil {
+	if err := domain.AuthorizePlatformUpdateBootstrapCaller(s.policy, caller, s.now()); err != nil {
 		s.recordRefusal(ctx, req, false, err)
 		return nil, err
 	}

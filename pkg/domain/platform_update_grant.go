@@ -155,9 +155,10 @@ type PlatformUpdateGrantCaller struct {
 
 // AuthorizePlatformUpdateBootstrapCaller admits only the installation's
 // configured workload identity, pinned by ServiceAccount UID, with a bound
-// (non-legacy) token: a ServiceAccount UID, a Pod UID and a verified expiry.
-// A user session, any other workload or an unset policy is refused.
-func AuthorizePlatformUpdateBootstrapCaller(policy PlatformUpdateGrantPolicy, caller PlatformUpdateGrantCaller) error {
+// (non-legacy) token: a ServiceAccount UID, a well-formed Pod UID and a
+// verified expiry still after now. A user session, any other workload, an
+// expired token or an unset policy is refused.
+func AuthorizePlatformUpdateBootstrapCaller(policy PlatformUpdateGrantPolicy, caller PlatformUpdateGrantCaller, now time.Time) error {
 	expected := policy.BootstrapWorkload
 	if !policy.Valid() || !expected.Valid() || caller.Kind != PlatformUpdateGrantCallerInstallationWorkload || caller.Workload == nil {
 		return ErrPlatformUpdateGrantDenied
@@ -166,7 +167,7 @@ func AuthorizePlatformUpdateBootstrapCaller(policy PlatformUpdateGrantPolicy, ca
 	if workload.Subject != expected.Subject() || workload.Namespace != expected.Namespace ||
 		workload.ServiceAccount != expected.ServiceAccount || workload.ClusterRef != expected.ClusterRef ||
 		workload.ServiceAccountUID != expected.ServiceAccountUID ||
-		strings.TrimSpace(workload.PodUID) == "" || workload.ExpiresAt.IsZero() {
+		!ValidWorkloadObjectUID(workload.PodUID) || now.IsZero() || !workload.ExpiresAt.After(now) {
 		return ErrPlatformUpdateGrantDenied
 	}
 	return nil

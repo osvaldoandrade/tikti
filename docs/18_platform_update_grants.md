@@ -116,8 +116,11 @@ the composition-root wiring and the delivery of notifications (see
   namespace, ServiceAccount and subject), pinned to the configured
   ServiceAccount UID (`serviceAccountUid`), so a deleted and recreated
   ServiceAccount of the same name does not inherit it. The token must be
-  bound: the verifier reported a ServiceAccount UID, a Pod UID and an expiry.
-  A caller of kind `user-session`, any other workload, a legacy token, or an
+  bound: the verifier reported a ServiceAccount UID, a well-formed Pod UID
+  (the workload object UID grammar) and an expiry, and that expiry is still
+  after the service's clock at the call.
+  A caller of kind `user-session`, any other workload, a legacy or expired
+  token, or an
   installation without `bootstrapWorkload` is refused. A bootstrap request
   still carries no session and only the reserved grantor
   `@installation-bootstrap`, which is outside the principal grammar, names an

@@ -539,6 +539,9 @@ func TestPlatformUpdateBootstrapOnlyByTheInstallationWorkload(t *testing.T) {
 		}),
 		"token without a Pod":        caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.PodUID = "" }),
 		"token without an expiry":    caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ExpiresAt = time.Time{} }),
+		"malformed Pod UID":          caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.PodUID = "pod/uid" }),
+		"expired token":              caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ExpiresAt = pugNow.Add(-time.Second) }),
+		"token expiring now":         caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ExpiresAt = pugNow }),
 		"tenant workload, same name": caller(func(c *domain.PlatformUpdateGrantCaller) { c.Workload.ClusterRef = "tenant-cluster" }),
 	} {
 		f.audit.events = nil

@@ -24,6 +24,9 @@ const (
 	testPlatformTenantHome = "codecompany"
 )
 
+// testBootstrapNow is one hour before testBootstrapCaller's token expiry.
+var testBootstrapNow = time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
 func testGrantPolicy() PlatformUpdateGrantPolicy {
 	return PlatformUpdateGrantPolicy{InstallationID: testCodeInstallation, LicenseInstallationID: testCodeInstallation}
 }
@@ -292,7 +295,7 @@ func TestPlatformUpdateBootstrapWorkloadIdentity(t *testing.T) {
 			t.Fatalf("%s: accepted %+v", name, identity)
 		}
 		policy := PlatformUpdateGrantPolicy{InstallationID: "code", BootstrapWorkload: identity}
-		if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(identity)); err == nil {
+		if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(identity), testBootstrapNow); err == nil {
 			t.Fatalf("%s: bootstrap caller admitted", name)
 		}
 	}
@@ -300,7 +303,7 @@ func TestPlatformUpdateBootstrapWorkloadIdentity(t *testing.T) {
 	// The caller must be the pinned ServiceAccount object with a bound token:
 	// ServiceAccount UID, Pod UID and a verified expiry.
 	policy := PlatformUpdateGrantPolicy{InstallationID: "code", BootstrapWorkload: valid}
-	if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(valid)); err != nil {
+	if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(valid), testBootstrapNow); err != nil {
 		t.Fatalf("pinned bound caller refused: %v", err)
 	}
 	for name, mutate := range map[string]func(*WorkloadSubject){
@@ -309,12 +312,28 @@ func TestPlatformUpdateBootstrapWorkloadIdentity(t *testing.T) {
 		"no Pod UID":               func(w *WorkloadSubject) { w.PodUID = "" },
 		"blank Pod UID":            func(w *WorkloadSubject) { w.PodUID = " " },
 		"no expiry":                func(w *WorkloadSubject) { w.ExpiresAt = time.Time{} },
+		"Pod UID with a slash":     func(w *WorkloadSubject) { w.PodUID = "5c0d7e2a/0000" },
+		"Pod UID with a space":     func(w *WorkloadSubject) { w.PodUID = "5c0d7e2a 0000" },
+		"Pod UID too long":         func(w *WorkloadSubject) { w.PodUID = strings.Repeat("a", 129) },
+		"expired token":            func(w *WorkloadSubject) { w.ExpiresAt = testBootstrapNow.Add(-time.Second) },
+		"token expiring now":       func(w *WorkloadSubject) { w.ExpiresAt = testBootstrapNow },
 	} {
 		caller := testBootstrapCaller(valid)
 		mutate(caller.Workload)
-		if err := AuthorizePlatformUpdateBootstrapCaller(policy, caller); !errors.Is(err, ErrPlatformUpdateGrantDenied) {
+		if err := AuthorizePlatformUpdateBootstrapCaller(policy, caller, testBootstrapNow); !errors.Is(err, ErrPlatformUpdateGrantDenied) {
 			t.Fatalf("%s: bootstrap caller error = %v", name, err)
 		}
+	}
+	// The expiry is judged against the caller's clock; without one, refused.
+	if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(valid), time.Time{}); !errors.Is(err, ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("no clock: bootstrap caller error = %v", err)
+	}
+	expiry := testBootstrapCaller(valid).Workload.ExpiresAt
+	if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(valid), expiry.Add(-time.Nanosecond)); err != nil {
+		t.Fatalf("token one instant before expiry refused: %v", err)
+	}
+	if err := AuthorizePlatformUpdateBootstrapCaller(policy, testBootstrapCaller(valid), expiry.Add(time.Minute)); !errors.Is(err, ErrPlatformUpdateGrantDenied) {
+		t.Fatalf("token after expiry: bootstrap caller error = %v", err)
 	}
 }
 
