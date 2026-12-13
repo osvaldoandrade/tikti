@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tikti platform update grants
-  version: 1.1.0
+  version: 1.2.0
   description: >-
     CFP-121, ADR-0031 §1 and revision 8 (Phase 2a). The grant writes, the
     revocations, the bootstrap grant and the live lookup the API calls at
@@ -192,6 +192,13 @@ paths:
         write. If the grant is valid and only that proof fails, the answer
         is granted=false with stepUpRequired=true: the principal signs in
         again and the caller retries with the new session.
+        A recheck may name the grant its admission recorded (grantId). It is
+        then granted only if that exact grant is still the active grant of
+        the principal, role and scope asked and passes every check above; a
+        grant revoked (and perhaps granted again under a new ID), or the ID
+        of any other grant, answers granted=false. Every refusal of a request
+        that named a grant carries a stable reason; a request without grantId
+        is answered exactly as before and never carries one.
       requestBody:
         required: true
         content:
@@ -353,6 +360,19 @@ components:
           $ref: '#/components/schemas/ClusterOwner'
         authentication:
           $ref: '#/components/schemas/Authentication'
+        grantId:
+          description: >-
+            Optional, recheck only: the grant ID the operation's admission
+            recorded (the admission answer's grantId). Present, the answer is
+            granted only if this exact grant is still the active grant of
+            (principal, role, scope) and still matches the request (for
+            WORKLOAD_ADMIN, the cluster owner it recorded; with
+            authentication, the role's tenant). Any other active grant of the
+            same role does not satisfy it. A grantId on an admission, or one
+            outside the grammar, answers granted=false with reason
+            PlatformUpdateGrantInvalid. Absent, the lookup is unchanged.
+          type: string
+          pattern: '^[A-Za-z0-9_.:-]{1,128}$'
     ClusterOwner:
       description: >-
         The typed Cluster spec.owner of ADR-0031 §2. tenantId, tenantUid and
@@ -495,6 +515,33 @@ components:
             other reason (inactive user, unavailable registry).
           type: boolean
           const: true
+        reason:
+          description: >-
+            Present only with granted=false and only when the request named a
+            grant (grantId). A closed vocabulary:
+            PlatformUpdateGrantNotActive, the named grant is not the active
+            grant of the principal, role and scope (revoked, replaced, or
+            another grant's ID);
+            PlatformUpdateGrantMismatch, the named grant is active but the
+            cluster's current owner differs from the owner it recorded (for
+            example another tenant or a recreated tenant), or the presented
+            session is not in the role's tenant;
+            PlatformUpdateStepUpRequired, with stepUpRequired=true;
+            PlatformUpdateGrantDenied, any other refusal (the principal is no
+            longer an eligible grantee, the record is not authority, the
+            authentication was refused);
+            PlatformUpdateGrantInvalid, a malformed request;
+            PlatformUpdateGrantsUnavailable, a store or deadline failure (the
+            caller may retry). Callers must treat an unknown value as
+            granted=false.
+          type: string
+          enum:
+            - PlatformUpdateGrantNotActive
+            - PlatformUpdateGrantMismatch
+            - PlatformUpdateStepUpRequired
+            - PlatformUpdateGrantDenied
+            - PlatformUpdateGrantInvalid
+            - PlatformUpdateGrantsUnavailable
     NotGranted:
       type: object
       additionalProperties: false

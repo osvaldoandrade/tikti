@@ -74,6 +74,17 @@ func TestPlatformUpdateGrantOpenAPIMatchesWireTypes(t *testing.T) {
 			t.Fatalf("Error.code does not document %s", code)
 		}
 	}
+	documentedReasons, _ := document.Components.Schemas["LookupResponse"].Properties["reason"]["enum"].([]any)
+	var reasons []any
+	for _, reason := range domain.PlatformUpdateGrantLookupReasons() {
+		reasons = append(reasons, string(reason))
+	}
+	if !slices.Equal(documentedReasons, reasons) {
+		t.Fatalf("LookupResponse.reason documents %v, Go %v", documentedReasons, reasons)
+	}
+	if got := document.Components.Schemas["LookupRequest"].Properties["grantId"]["pattern"]; got != "^[A-Za-z0-9_.:-]{1,128}$" {
+		t.Fatalf("LookupRequest.grantId pattern = %v", got)
+	}
 	for schema, field := range map[string]string{"LookupRequest": "version", "LookupResponse": "version", "NotGranted": "version",
 		"GrantRequest": "version", "RevocationRequest": "version", "RetiredRevocationRequest": "version", "BootstrapRequest": "version",
 		"GrantResponse": "version", "Error": "version"} {

@@ -610,6 +610,50 @@ type PlatformUpdateGrantLookupRequest struct {
 	// accepts an apply or a rollback and on every license change; stage
 	// re-checks of an accepted operation omit it.
 	Authentication *PlatformUpdateAuthentication `json:"authentication,omitempty"`
+	// GrantID, recheck only, binds the answer to the grant the operation's
+	// admission recorded: granted only if that exact grant is still the
+	// active grant of (Principal, Role, Scope) and still matches the request.
+	// A request that carries it gets a Reason with every refusal.
+	GrantID string `json:"grantId,omitempty"`
+}
+
+// PlatformUpdateGrantLookupReason is the stable reason of a refused lookup
+// that named a grant (GrantID). The vocabulary is closed.
+type PlatformUpdateGrantLookupReason string
+
+const (
+	// PlatformUpdateGrantLookupReasonNotActive: the named grant is not the
+	// active grant of the principal, role and scope asked. It was revoked,
+	// replaced by another grant, or names another grant.
+	PlatformUpdateGrantLookupReasonNotActive PlatformUpdateGrantLookupReason = "PlatformUpdateGrantNotActive"
+	// PlatformUpdateGrantLookupReasonMismatch: the named grant is active but
+	// no longer matches the request: the cluster's current owner (tenant,
+	// tenant UID, attaching principal or owner type) differs from the owner
+	// the grant recorded, or the presented session is not in the role's
+	// tenant.
+	PlatformUpdateGrantLookupReasonMismatch PlatformUpdateGrantLookupReason = "PlatformUpdateGrantMismatch"
+	// PlatformUpdateGrantLookupReasonStepUp: the named grant holds and the one
+	// unmet condition is recent authentication (stepUpRequired is also set).
+	PlatformUpdateGrantLookupReasonStepUp PlatformUpdateGrantLookupReason = "PlatformUpdateStepUpRequired"
+	// PlatformUpdateGrantLookupReasonDenied: any other refusal of a well-formed
+	// request: the principal is no longer an eligible grantee, the stored
+	// record is not authority, or the authentication was refused.
+	PlatformUpdateGrantLookupReasonDenied PlatformUpdateGrantLookupReason = "PlatformUpdateGrantDenied"
+	// PlatformUpdateGrantLookupReasonInvalid: a malformed request, including a
+	// grant ID outside the store's grammar or a grant ID on an admission.
+	PlatformUpdateGrantLookupReasonInvalid PlatformUpdateGrantLookupReason = "PlatformUpdateGrantInvalid"
+	// PlatformUpdateGrantLookupReasonUnavailable: the store, the user reader or
+	// the deadline failed; the caller may retry.
+	PlatformUpdateGrantLookupReasonUnavailable PlatformUpdateGrantLookupReason = "PlatformUpdateGrantsUnavailable"
+)
+
+// PlatformUpdateGrantLookupReasons is the closed vocabulary, in documentation
+// order.
+func PlatformUpdateGrantLookupReasons() []PlatformUpdateGrantLookupReason {
+	return []PlatformUpdateGrantLookupReason{
+		PlatformUpdateGrantLookupReasonNotActive, PlatformUpdateGrantLookupReasonMismatch, PlatformUpdateGrantLookupReasonStepUp,
+		PlatformUpdateGrantLookupReasonDenied, PlatformUpdateGrantLookupReasonInvalid, PlatformUpdateGrantLookupReasonUnavailable,
+	}
 }
 
 // PlatformUpdateGrantLookupResponse is the v1 lookup output. GrantID,
@@ -626,6 +670,9 @@ type PlatformUpdateGrantLookupResponse struct {
 	// valid and the one unmet condition is recent authentication: the
 	// principal must sign in again (with MFA when required) and retry.
 	StepUpRequired bool `json:"stepUpRequired,omitempty"`
+	// Reason is set, with Granted false, only when the request named a grant
+	// (GrantID). A request without GrantID never receives it.
+	Reason PlatformUpdateGrantLookupReason `json:"reason,omitempty"`
 }
 
 // NotGrantedPlatformUpdateLookup is the only failure answer.

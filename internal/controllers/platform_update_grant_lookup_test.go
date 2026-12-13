@@ -35,6 +35,11 @@ func (f *fakePlatformUpdateGrantService) RevokeRetired(context.Context, string, 
 
 func (f *fakePlatformUpdateGrantService) Lookup(_ context.Context, req domain.PlatformUpdateGrantLookupRequest) domain.PlatformUpdateGrantLookupResponse {
 	f.seen = append(f.seen, req)
+	if req.GrantID != "" && req.GrantID != "pug_1" {
+		refusal := domain.NotGrantedPlatformUpdateLookup()
+		refusal.Reason = domain.PlatformUpdateGrantLookupReasonNotActive
+		return refusal
+	}
 	if req.Principal == "operator" {
 		return domain.PlatformUpdateGrantLookupResponse{Version: domain.PlatformUpdateGrantLookupVersion, Granted: true, GrantID: "pug_1", Grantor: domain.PlatformUpdateBootstrapGrantor}
 	}
@@ -104,5 +109,36 @@ func TestPlatformUpdateGrantLookupWireContract(t *testing.T) {
 	unavailable.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusServiceUnavailable || strings.Contains(recorder.Body.String(), `"granted":true`) {
 		t.Fatalf("nil service: status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// A recheck may name its admitted grant; the field decodes, and a refusal of a
+// request that named a grant carries its reason on the wire.
+func TestPlatformUpdateGrantLookupWireAdmittedGrant(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fake := &fakePlatformUpdateGrantService{}
+	engine := gin.New()
+	engine.POST("/lookup", NewPlatformUpdateGrantLookupHandler(fake))
+	post := func(body string) (int, string) {
+		request := httptest.NewRequest(http.MethodPost, "/lookup", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, request)
+		return recorder.Code, recorder.Body.String()
+	}
+	base := `{"version":"platform-update-grants.tikti/v1","purpose":"recheck","principal":"operator","role":"MASTER_ADMIN","scope":"code"`
+	if status, body := post(base + `,"grantId":"pug_1"}`); status != http.StatusOK ||
+		body != `{"version":"platform-update-grants.tikti/v1","granted":true,"grantId":"pug_1","grantor":"@installation-bootstrap"}` {
+		t.Fatalf("same grant: status=%d body=%s", status, body)
+	}
+	if status, body := post(base + `,"grantId":"pug_2"}`); status != http.StatusOK ||
+		body != `{"version":"platform-update-grants.tikti/v1","granted":false,"reason":"PlatformUpdateGrantNotActive"}` {
+		t.Fatalf("another grant: status=%d body=%s", status, body)
+	}
+	if status, body := post(base + `,"grantId":7}`); status != http.StatusBadRequest || strings.Contains(body, `"granted":true`) {
+		t.Fatalf("non-string grantId: status=%d body=%s", status, body)
+	}
+	if len(fake.seen) != 2 || fake.seen[0].GrantID != "pug_1" || fake.seen[1].GrantID != "pug_2" {
+		t.Fatalf("service saw %+v", fake.seen)
 	}
 }

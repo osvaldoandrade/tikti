@@ -846,41 +846,86 @@ func (s *platformUpdateGrantService) recordRevocation(ctx context.Context, actor
 	_ = s.record(ctx, s.revocationEvent(PlatformUpdateGrantAuditRevoke, outcome, actor, grantID, target, authorized, reason))
 }
 
+// Lookup answers the v1 lookup. A request that names a grant (GrantID, recheck
+// only) is granted only if that exact grant is the active grant of the
+// principal, role and scope asked and passes every other check; each refusal
+// of such a request carries a stable reason. Without GrantID the answer is
+// exactly as before, and never carries a reason.
 func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.PlatformUpdateGrantLookupRequest) (response domain.PlatformUpdateGrantLookupResponse) {
-	response = domain.NotGrantedPlatformUpdateLookup()
+	named := req.GrantID != ""
 	defer func() {
 		if recover() != nil {
 			response = domain.NotGrantedPlatformUpdateLookup()
+			if named {
+				response.Reason = domain.PlatformUpdateGrantLookupReasonUnavailable
+			}
 		}
 	}()
+	response, reason := s.lookup(ctx, req)
+	if named && !response.Granted {
+		response.Reason = reason
+	}
+	return response
+}
+
+// lookup returns the answer and, for a refusal, its reason. Lookup passes the
+// reason on only to a request that named a grant.
+func (s *platformUpdateGrantService) lookup(ctx context.Context, req domain.PlatformUpdateGrantLookupRequest) (domain.PlatformUpdateGrantLookupResponse, domain.PlatformUpdateGrantLookupReason) {
+	response := domain.NotGrantedPlatformUpdateLookup()
+	if s == nil || s.repo == nil || s.users == nil || ctx == nil {
+		return response, domain.PlatformUpdateGrantLookupReasonUnavailable
+	}
 	// The purpose has no default, and an admission is never answered without
-	// the recent-authentication proof (ADR-0031 revision 8, Phase 2a).
-	if s == nil || s.repo == nil || s.users == nil || ctx == nil || req.Version != domain.PlatformUpdateGrantLookupVersion ||
+	// the recent-authentication proof (ADR-0031 revision 8, Phase 2a). A grant
+	// ID binds a re-check to its admitted grant: an admission has none yet.
+	if req.Version != domain.PlatformUpdateGrantLookupVersion ||
 		!req.Purpose.Valid() || (req.Purpose == domain.PlatformUpdateGrantLookupPurposeAdmission && req.Authentication == nil) ||
 		!domain.ValidPlatformUpdatePrincipal(req.Principal) || !domain.ValidPlatformUpdateRole(req.Role) ||
-		!domain.ValidPlatformUpdateScope(s.policy, req.Role, req.Scope) ||
-		(req.Role == domain.PlatformUpdateRoleWorkloadAdmin) != (req.Cluster != nil) {
-		return response
+		(req.Role == domain.PlatformUpdateRoleWorkloadAdmin) != (req.Cluster != nil) ||
+		(req.GrantID != "" && (req.Purpose != domain.PlatformUpdateGrantLookupPurposeRecheck || !domain.ValidPlatformUpdateGrantID(req.GrantID))) {
+		return response, domain.PlatformUpdateGrantLookupReasonInvalid
+	}
+	if !domain.ValidPlatformUpdateScope(s.policy, req.Role, req.Scope) {
+		// Well formed, but not a scope this installation holds.
+		return response, domain.PlatformUpdateGrantLookupReasonDenied
 	}
 	// The bearer's native client must be listed for the lookup, and a native
 	// bearer's approved target must be its session tenant; a refusal here
 	// never offers step-up.
-	if req.Authentication != nil && s.nativeClientAllowed(platformUpdateNativeActionLookup, req.Authentication, req.Authentication.SessionTenantID) != nil {
-		return response
+	if req.Authentication != nil {
+		if err := s.nativeClientAllowed(platformUpdateNativeActionLookup, req.Authentication, req.Authentication.SessionTenantID); err != nil {
+			return response, platformUpdateGrantLookupReason(err)
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, platformUpdateGrantLookupTimeout)
 	defer cancel()
 	key := domain.PlatformUpdateGrantKey{Principal: req.Principal, Role: req.Role, Scope: req.Scope}
 	stored, err := s.repo.Get(ctx, key)
-	if err != nil || stored == nil || ctx.Err() != nil ||
-		domain.ValidatePlatformUpdateGrantRecord(s.policy, key, stored.Grant) != nil {
-		return response
+	switch {
+	case ctx.Err() != nil:
+		return response, domain.PlatformUpdateGrantLookupReasonUnavailable
+	case errors.Is(err, domain.ErrPlatformUpdateGrantInvariant):
+		return response, domain.PlatformUpdateGrantLookupReasonDenied
+	case err != nil:
+		return response, domain.PlatformUpdateGrantLookupReasonUnavailable
+	case stored == nil || stored.Grant == nil:
+		// Never granted, or revoked: the admitted grant is not active.
+		return response, domain.PlatformUpdateGrantLookupReasonNotActive
+	}
+	if domain.ValidatePlatformUpdateGrantRecord(s.policy, key, stored.Grant) != nil {
+		return response, domain.PlatformUpdateGrantLookupReasonDenied
+	}
+	// A named grant must be the very grant in force for this key: a grant
+	// revoked and re-granted, or any other grant's ID, is not the authority
+	// the operation was admitted under.
+	if req.GrantID != "" && stored.Grant.ID != req.GrantID {
+		return response, domain.PlatformUpdateGrantLookupReasonNotActive
 	}
 	// The cluster's current owner must be the one the grant recorded: a
 	// recreated tenant (new UID), a re-attached cluster or a changed owner
 	// type leaves the grant without effect.
 	if req.Role == domain.PlatformUpdateRoleWorkloadAdmin && (stored.Grant.Cluster == nil || *req.Cluster != *stored.Grant.Cluster) {
-		return response
+		return response, domain.PlatformUpdateGrantLookupReasonMismatch
 	}
 	// The principal must still be an eligible grantee under the grant-time
 	// rules (ADR-0031 §1 "The grantee"), whether or not the request carries
@@ -889,28 +934,34 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 	// user of the operator tenant; on a tenant's cluster, a member of the
 	// tenant the grant recorded.
 	user, err := s.loadPrincipal(ctx, req.Principal)
-	if err != nil || s.granteeEligible(ctx, user, req.Principal, req.Role, stored.Grant.Cluster) != nil || ctx.Err() != nil {
-		return response
+	if err == nil {
+		err = s.granteeEligible(ctx, user, req.Principal, req.Role, stored.Grant.Cluster)
+	}
+	switch {
+	case ctx.Err() != nil:
+		return response, domain.PlatformUpdateGrantLookupReasonUnavailable
+	case err != nil:
+		return response, platformUpdateGrantLookupReason(err)
 	}
 	granted := domain.PlatformUpdateGrantLookupResponse{
 		Version: domain.PlatformUpdateGrantLookupVersion, Granted: true,
 		GrantID: stored.Grant.ID, Grantor: stored.Grant.Grantor,
 	}
 	if req.Authentication == nil {
-		return granted
+		return granted, ""
 	}
 	// The grant is valid; it is granted for this request only if the
 	// principal also authenticated recently in the presented session and the
 	// bearer's tver is current for its tenant, as for a grant write.
 	if !req.Authentication.ValidLookupTenant() {
-		return response
+		return response, domain.PlatformUpdateGrantLookupReasonInvalid
 	}
 	// The presented session must be in the tenant the role belongs to: the
 	// principal's home tenant, which the grantee rules above bound to the
 	// operator tenant or to the cluster's tenant. A session in any other
 	// tenant is not this role's session; no step-up can change that.
 	if req.Authentication.SessionTenantID != domain.PlatformUpdateUserTenant(user) {
-		return response
+		return response, domain.PlatformUpdateGrantLookupReasonMismatch
 	}
 	evidence, err := s.freshAuthentication(ctx, req.Principal, req.Authentication)
 	if err == nil {
@@ -918,15 +969,30 @@ func (s *platformUpdateGrantService) Lookup(ctx context.Context, req domain.Plat
 	}
 	switch {
 	case ctx.Err() != nil:
-		return response
+		return response, domain.PlatformUpdateGrantLookupReasonUnavailable
 	case err == nil:
 		authenticatedAt := evidence.AuthenticatedAt.UTC()
 		granted.AuthenticatedAt = &authenticatedAt
-		return granted
+		return granted, ""
 	case errors.Is(err, domain.ErrPlatformUpdateStepUpRequired):
 		response.StepUpRequired = true
-		return response
+		return response, domain.PlatformUpdateGrantLookupReasonStepUp
 	default:
-		return response
+		return response, platformUpdateGrantLookupReason(err)
+	}
+}
+
+// platformUpdateGrantLookupReason maps a service error to the closed lookup
+// reasons; anything unrecognized is a denial.
+func platformUpdateGrantLookupReason(err error) domain.PlatformUpdateGrantLookupReason {
+	switch {
+	case errors.Is(err, domain.ErrPlatformUpdateStepUpRequired):
+		return domain.PlatformUpdateGrantLookupReasonStepUp
+	case errors.Is(err, domain.ErrInvalidArgument):
+		return domain.PlatformUpdateGrantLookupReasonInvalid
+	case errors.Is(err, domain.ErrPlatformUpdateGrantUnavailable):
+		return domain.PlatformUpdateGrantLookupReasonUnavailable
+	default:
+		return domain.PlatformUpdateGrantLookupReasonDenied
 	}
 }

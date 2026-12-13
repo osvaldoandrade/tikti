@@ -582,6 +582,30 @@ The wire format is `docs/openapi/platform-update-grants.yaml`.
   nor when the proof failed for another reason (inactive user, unavailable
   registry, proof not configured). The field is additive and the route is
   first served in Phase 2a, so the version stays `v1`.
+- **The admitted grant** (CFP-121 Phase 3 follow-up). A `recheck` may carry
+  `grantId`, the grant ID its admission answered and the API recorded
+  (`spec.plan.stages[].admission.grantId`). It is then granted only if that
+  exact grant is still the active grant of (`principal`, `role`, `scope`) and
+  passes every check above (live owner, live principal, and with
+  `authentication` the role's tenant and the proof). A grant revoked and
+  granted again under a new ID, or the ID of any other grant, answers
+  `granted: false`. `grantId` on an `admission`, or outside the store's ID
+  grammar, answers `granted: false`. Every refusal of a request that named a
+  grant carries `reason`, from a closed list:
+  | `reason` | When |
+  |---|---|
+  | `PlatformUpdateGrantNotActive` | no grant of the key, or the grant in force has another ID |
+  | `PlatformUpdateGrantMismatch` | the grant is in force but the owner sent differs from the owner it recorded (another tenant, a recreated tenant, a re-attached cluster, another owner type), or the session is not in the role's tenant |
+  | `PlatformUpdateStepUpRequired` | as `stepUpRequired: true` |
+  | `PlatformUpdateGrantDenied` | the principal is no longer an eligible grantee, the record is not authority, the scope is outside the policy, or the authentication was refused |
+  | `PlatformUpdateGrantInvalid` | a malformed request |
+  | `PlatformUpdateGrantsUnavailable` | a store, user-store or deadline failure; the caller may retry |
+
+  A request without `grantId` is answered exactly as before and never carries
+  `reason`. Both fields are additive and served only while
+  `platformUpdateGrants.enabled` is true, so the version stays `v1`. Order:
+  Tikti first; an API that sends `grantId` to a Tikti without the field gets
+  400 (unknown field), which is "not granted", fail closed.
 
 The lookup fails closed. Every one of these answers `granted: false`, with no
 ID or grantor:
