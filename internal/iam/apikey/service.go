@@ -26,7 +26,7 @@ const (
 	auditRotate       = "apikey.rotate"
 	auditRevoke       = "apikey.revoke"
 	auditTokenIssue   = "apikey.token"
-	reasonCredential  = "invalid_credential"
+	reasonCredential  = "invalid_credential" // #nosec G101 -- audit denial-reason label, not a credential.
 	reasonSource      = "source_not_allowed"
 	reasonRateLimited = "rate_limited"
 	reasonScope       = "invalid_scope"

@@ -71,5 +71,13 @@ func provisioningURI(issuer, account string, secret []byte) string {
 }
 
 // TOTPForTest returns the current code for secret. It exists for black-box
-// tests in other packages and must not be used by production code.
-func TOTPForTest(secret []byte, now time.Time) string { return hotp(secret, uint64(step(now))) }
+// tests in other packages and must not be used by production code. A clock
+// before the Unix epoch has no RFC 6238 step and yields "", which matchTOTP
+// never accepts.
+func TOTPForTest(secret []byte, now time.Time) string {
+	counter := step(now)
+	if counter < 0 {
+		return ""
+	}
+	return hotp(secret, uint64(counter))
+}
