@@ -457,6 +457,7 @@ func newStorageSTSController(cfg *config.Config, workloadService services.Worklo
 		ServiceAssertionTTL: time.Duration(cfg.StorageSTS.ServiceAssertionTTLSeconds) * time.Second,
 		CredentialTTL:       time.Duration(cfg.StorageSTS.CredentialTTLSeconds) * time.Second,
 		ReadOnlyPolicy:      cfg.StorageSTS.ReadOnlyPolicy, ReadWritePolicy: cfg.StorageSTS.ReadWritePolicy,
+		RetainedBuckets: cfg.StorageSTS.RetainedBuckets,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize storage STS signer: %w", err)
