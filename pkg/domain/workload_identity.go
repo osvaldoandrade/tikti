@@ -163,6 +163,16 @@ type WorkloadTokenExchangeReq struct {
 	// an independently verified AI User token to the current projected workload.
 	AIGrant   string `json:"aiGrant,omitempty"`
 	UserToken string `json:"userToken,omitempty"`
+	// CommunicationsAccess selects the CFP-122 workload Communications grant
+	// (audience code-admin-communications). Binding, policy and scopes come
+	// only from the code-admin-api binding authority, never from the request.
+	CommunicationsAccess bool `json:"communicationsAccess,omitempty"`
+	// CommunicationsGrant (Publish|Subscribe) selects the pinned Communications
+	// service machine grant, with grantKind CommunicationsSettings, tenantId,
+	// settingsUID and settingsGeneration. Exactly one grant field may be set.
+	CommunicationsGrant string `json:"communicationsGrant,omitempty"`
+	SettingsUID         string `json:"settingsUID,omitempty"`
+	SettingsGeneration  int64  `json:"settingsGeneration,omitempty"`
 }
 
 // WorkloadExchangeError is a client-safe refusal with a stable code and the

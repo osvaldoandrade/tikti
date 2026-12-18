@@ -78,6 +78,9 @@ type workloadIdentityService struct {
 	codeqBindings          *codeqBindingExchange
 	managedLogs            *managedLogsExchange
 	aiGateway              *aiGatewayExchange
+	communicationsWorkload *communicationsWorkloadExchange
+	communicationsService  *communicationsServiceExchange
+	communicationsAuditf   func(string, ...any)
 
 	keyOnce sync.Once
 	key     *rsa.PrivateKey
@@ -110,6 +113,13 @@ func NewWorkloadIdentityService(
 }
 
 func (s *workloadIdentityService) Exchange(ctx context.Context, req domain.WorkloadTokenExchangeReq) (*domain.WorkloadTokenExchangeResp, error) {
+	// CFP-122: any Communications field, the reserved audience or a reserved
+	// scope is decided by the Communications branches before every other
+	// branch, so code-admin-communications is never issued anywhere else and
+	// a combination with another grant field is refused there.
+	if communicationsRequested(req) {
+		return s.exchangeCommunications(ctx, req)
+	}
 	if req.AIGrant != "" || req.UserToken != "" || reservedAIAudience(s.aiGateway, req.Audience) || slices.Contains(req.Scopes, "code-admin:ai:runtime") {
 		return s.exchangeAIWorkload(ctx, req)
 	}
