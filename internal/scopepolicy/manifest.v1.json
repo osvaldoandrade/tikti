@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "policyVersion": "2026-12-02.1",
+  "policyVersion": "2026-12-18.1",
   "scopes": [
     {
       "scope": "code-admin:ai:platform",
@@ -51,6 +51,34 @@
       "scope": "code-admin:clusters:read",
       "boundary": "global",
       "tenantAssignable": false
+    },
+    {
+      "scope": "code-admin:communications:platform",
+      "boundary": "global",
+      "tenantAssignable": false,
+      "reason": "Communications providers, credentials and platform limits are restricted to explicit home platform authority."
+    },
+    {
+      "scope": "code-admin:communications:read",
+      "boundary": "tenant",
+      "tenantAssignable": true
+    },
+    {
+      "scope": "code-admin:communications:send",
+      "boundary": "tenant",
+      "tenantAssignable": false,
+      "reason": "Workload-only: issued by the Tikti communicationsAccess exchange from a ResourceBinding policy; never a role or audience scope."
+    },
+    {
+      "scope": "code-admin:communications:templates:write",
+      "boundary": "tenant",
+      "tenantAssignable": false,
+      "reason": "Workload-only: issued by the Tikti communicationsAccess exchange from a ResourceBinding policy; never a role or audience scope."
+    },
+    {
+      "scope": "code-admin:communications:write",
+      "boundary": "tenant",
+      "tenantAssignable": true
     },
     {
       "scope": "code-admin:deployments:approve",

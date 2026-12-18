@@ -13,7 +13,7 @@ func TestCompiledPolicyVersionDigestAndNamespaceBoundary(t *testing.T) {
 		t.Fatalf("compiled policy: %v", err)
 	}
 	digest := sha256.Sum256(manifestJSON)
-	if PolicyVersion != "2026-12-02.1" || hex.EncodeToString(digest[:]) != ManifestSHA256 {
+	if PolicyVersion != "2026-12-18.1" || hex.EncodeToString(digest[:]) != ManifestSHA256 {
 		t.Fatalf("unexpected policy identity: %s %x", PolicyVersion, digest)
 	}
 	tests := []struct {
@@ -142,5 +142,47 @@ func TestPlatformDataAccessQueryScopeContract(t *testing.T) {
 	}
 	if _, ok := CanonicalAudienceScopes([]string{"code-admin:trino:*"}); ok {
 		t.Fatal("wildcard granted")
+	}
+}
+
+// CFP-122 (platform ADR-0032 section 6, contract section 6): read and write
+// are tenant role scopes (Tenant Administrator), platform is home platform
+// authority only, and the workload scopes send and templates:write can never
+// enter a role or an audience ceiling.
+func TestCommunicationsScopeReservations(t *testing.T) {
+	for _, assignable := range []string{"code-admin:communications:read", "code-admin:communications:write"} {
+		if got, ok := CanonicalPermissions([]string{assignable}); !ok || !reflect.DeepEqual(got, []string{assignable}) {
+			t.Fatalf("tenant role refused %q", assignable)
+		}
+		if !TenantRoleAssignable(assignable) || RequiresHomeAuthority(assignable) {
+			t.Fatalf("misclassified tenant scope %q", assignable)
+		}
+		if got, ok := CanonicalAudienceScopes([]string{assignable}); !ok || !reflect.DeepEqual(got, []string{assignable}) {
+			t.Fatalf("audience refused %q", assignable)
+		}
+	}
+	platform := "code-admin:communications:platform"
+	if _, ok := CanonicalPermissions([]string{platform}); ok || TenantRoleAssignable(platform) || !RequiresHomeAuthority(platform) {
+		t.Fatal("platform scope assignable to a tenant role")
+	}
+	if _, ok := CanonicalAudienceScopes([]string{platform}); !ok {
+		t.Fatal("platform scope refused in the home platform audience ceiling")
+	}
+	for _, workloadOnly := range []string{"code-admin:communications:send", "code-admin:communications:templates:write"} {
+		if _, ok := CanonicalPermissions([]string{workloadOnly}); ok {
+			t.Fatalf("role accepted workload-only %q", workloadOnly)
+		}
+		if _, ok := CanonicalPermissions([]string{"code-admin:communications:write", workloadOnly}); ok {
+			t.Fatalf("role accepted workload-only %q beside an assignable scope", workloadOnly)
+		}
+		if _, ok := CanonicalAudienceScopes([]string{workloadOnly}); ok {
+			t.Fatalf("audience accepted workload-only %q", workloadOnly)
+		}
+		if TenantRoleAssignable(workloadOnly) || RequiresHomeAuthority(workloadOnly) {
+			t.Fatalf("workload-only %q reachable through a role or home authority", workloadOnly)
+		}
+	}
+	if _, ok := CanonicalPermissions([]string{"code-admin:communications:admin"}); ok {
+		t.Fatal("unknown communications scope accepted")
 	}
 }
