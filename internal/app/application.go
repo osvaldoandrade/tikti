@@ -265,6 +265,12 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		return nil, err
 	}
 	workloadOptions = append(workloadOptions, logsOption)
+	communicationsOptions, err := newCommunicationsOptions(cfg, retainedTenants)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
+	workloadOptions = append(workloadOptions, communicationsOptions...)
 	workloadService := services.NewWorkloadIdentityService(
 		workloadRepo,
 		workloadVerifier,

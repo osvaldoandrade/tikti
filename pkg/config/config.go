@@ -135,6 +135,8 @@ type WorkloadIdentityConfig struct {
 	// CodeQBindings is the default-off ADR-0022 C3 binding-scoped CodeQ grant.
 	CodeQBindings CodeQBindingsConfig `yaml:"codeqBindings"`
 	ManagedLogs   ManagedLogsConfig   `yaml:"managedLogs"`
+	// Communications is the default-off CFP-122 Communications grant pair.
+	Communications CommunicationsConfig `yaml:"communications"`
 }
 
 // LegacyCodeQAdminGrantEnabled resolves the default-true legacy grant flag.
@@ -798,6 +800,7 @@ func LoadConfig(filePath string) (*Config, error) {
 	}
 	c.WorkloadIdentity.CodeQBindings.applyDefaults()
 	c.WorkloadIdentity.ManagedLogs.applyDefaults()
+	c.WorkloadIdentity.Communications.applyDefaults()
 	c.AIGateway.applyDefaults()
 	if err := c.ValidateAIGateway(); err != nil {
 		return nil, err
@@ -806,6 +809,9 @@ func LoadConfig(filePath string) (*Config, error) {
 		return nil, err
 	}
 	if err := c.ValidateCodeQBindings(); err != nil {
+		return nil, err
+	}
+	if err := c.ValidateCommunications(); err != nil {
 		return nil, err
 	}
 	if err := c.ValidatePlatformUpdateGrants(); err != nil {
