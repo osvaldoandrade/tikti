@@ -1,0 +1,1 @@
+{"subjectToken":"projected-subject-token","subjectTokenType":"urn:ietf:params:oauth:token-type:jwt","audience":"codeq-producer","scopes":["codeq:publish"],"communicationsGrant":"Publish","grantKind":"CommunicationsSettings","tenantId":"acme","settingsUID":"settings-1","settingsGeneration":3}

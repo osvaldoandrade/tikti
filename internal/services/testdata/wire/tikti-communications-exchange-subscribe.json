@@ -1,0 +1,1 @@
+{"subjectToken":"projected-subject-token","subjectTokenType":"urn:ietf:params:oauth:token-type:jwt","audience":"codeq-worker","scopes":["codeq:abandon","codeq:claim","codeq:heartbeat","codeq:nack","codeq:result"],"communicationsGrant":"Subscribe","grantKind":"CommunicationsSettings","tenantId":"acme","settingsUID":"settings-1","settingsGeneration":3}
