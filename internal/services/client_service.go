@@ -11,6 +11,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/osvaldoandrade/tikti/internal/aigateway"
+	"github.com/osvaldoandrade/tikti/internal/communications"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/scopepolicy"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -76,6 +77,12 @@ func (s *clientService) Create(ctx context.Context, tenantID string, req domain.
 	// The AI audience is Tikti-managed and credential-free. A secret-bearing
 	// look-alike would otherwise satisfy or block the managed contract.
 	if aigateway.ReservedAudience(req.ClientId) {
+		return nil, domain.ErrInvalidArgument
+	}
+	// The Communications audience is issued only by the communicationsAccess
+	// workload exchange (CFP-122). A tenant client with that ID would let a
+	// tenant mint or block tokens the Communications service accepts.
+	if communications.ReservedAudience(req.ClientId) {
 		return nil, domain.ErrInvalidArgument
 	}
 	var defaultScopes []string

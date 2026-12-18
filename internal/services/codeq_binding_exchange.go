@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/osvaldoandrade/tikti/internal/codeqbinding"
+	"github.com/osvaldoandrade/tikti/internal/communications"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
@@ -411,13 +412,15 @@ func codeqBindingPolicy(audience string, scopes []string) (string, []string, boo
 }
 
 // codeqBindingTopicName returns name when topicID == tenantID + "." + name and
-// name is a DNS label of at most 63 characters.
+// name is a DNS label of at most 63 characters. A reserved platform command
+// ("cf-*", CFP-122) is never a tenant topic: its tokens come only from the
+// pinned platform branches.
 func codeqBindingTopicName(tenantID, topicID string) (string, bool) {
 	if !tenantIDPattern.MatchString(tenantID) {
 		return "", false
 	}
 	name, found := strings.CutPrefix(topicID, tenantID+".")
-	if !found || !codeqbinding.ValidTopicName(name) {
+	if !found || !codeqbinding.ValidTopicName(name) || communications.ReservedTopicName(name) {
 		return "", false
 	}
 	return name, true

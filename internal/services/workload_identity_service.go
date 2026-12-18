@@ -14,6 +14,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 
+	"github.com/osvaldoandrade/tikti/internal/communications"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/utils"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -329,7 +330,10 @@ func workloadEventTypesAllowed(audience string, eventTypes []string) bool {
 		return false
 	}
 	for _, eventType := range normalized {
-		if len(eventType) > 128 || strings.ContainsAny(eventType, "\r\n\t") {
+		// "cf-*" commands are reserved platform commands (CFP-122). A tenant
+		// WorkloadBinding never names one, and a stored legacy record that
+		// does is never a grant.
+		if len(eventType) > 128 || strings.ContainsAny(eventType, "\r\n\t") || communications.ReservedTopicName(eventType) {
 			return false
 		}
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/osvaldoandrade/tikti/internal/communications"
 	"github.com/osvaldoandrade/tikti/internal/managedlogs"
 	"github.com/osvaldoandrade/tikti/internal/nativeauth"
 	"github.com/osvaldoandrade/tikti/internal/nativepolicy"
@@ -491,7 +492,8 @@ func (s *userService) TokenExchange(ctx context.Context, req domain.TokenExchang
 	if strings.TrimSpace(req.IdToken) == "" {
 		return nil, domain.ErrInvalidToken
 	}
-	if strings.TrimSpace(req.Audience) == "" || req.Audience == managedlogs.StoreAudience {
+	if strings.TrimSpace(req.Audience) == "" || req.Audience == managedlogs.StoreAudience ||
+		communications.ReservedAudience(req.Audience) {
 		return nil, domain.ErrInvalidAudience
 	}
 
