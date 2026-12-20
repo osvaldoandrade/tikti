@@ -3,6 +3,7 @@ package storagests
 import (
 	"crypto/rsa"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/osvaldoandrade/tikti/internal/utils"
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 type SigningConfig struct {
@@ -21,6 +23,7 @@ type SigningConfig struct {
 	CredentialTTL       time.Duration
 	ReadOnlyPolicy      string
 	ReadWritePolicy     string
+	RetainedBuckets     []domain.StorageRetainedBucket
 }
 
 type Signer struct {
@@ -28,6 +31,7 @@ type Signer struct {
 	key                             *rsa.PrivateKey
 	serviceTTL, credentialTTL       time.Duration
 	readOnlyPolicy, readWritePolicy string
+	retainedBuckets                 []domain.StorageRetainedBucket
 }
 
 func NewSigner(cfg SigningConfig) (*Signer, error) {
@@ -40,10 +44,14 @@ func NewSigner(cfg SigningConfig) (*Signer, error) {
 		cfg.ReadOnlyPolicy != "code-admin-object-readonly-v1" || cfg.ReadWritePolicy != "code-admin-object-readwrite-v1" {
 		return nil, fmt.Errorf("invalid storage STS signing configuration")
 	}
+	if err := domain.ValidateStorageRetainedBuckets(cfg.RetainedBuckets); err != nil {
+		return nil, err
+	}
 	return &Signer{
 		issuer: strings.TrimSuffix(strings.TrimSpace(cfg.Issuer), "/"), serviceSubject: strings.TrimSpace(cfg.ServiceSubject),
 		keyID: strings.TrimSpace(cfg.KeyID), key: key, serviceTTL: cfg.ServiceAssertionTTL,
 		credentialTTL: cfg.CredentialTTL, readOnlyPolicy: cfg.ReadOnlyPolicy, readWritePolicy: cfg.ReadWritePolicy,
+		retainedBuckets: slices.Clone(cfg.RetainedBuckets),
 	}, nil
 }
 
@@ -65,16 +73,14 @@ func (s *Signer) SignMinIOAssertion(now time.Time, approval Approval) (string, e
 		approval.Identity.Namespace != approval.Role.Namespace || approval.Role.TenantID == "" {
 		return "", fmt.Errorf("invalid storage STS approval")
 	}
-	policy := s.readOnlyPolicy
-	if approval.Decision.Binding.Policy == ReadWriteAccess {
-		policy = s.readWritePolicy
-	} else if approval.Decision.Binding.Policy != ReadOnlyAccess {
-		return "", fmt.Errorf("invalid storage STS policy")
+	policy, subject, err := s.minIOPolicySubject(approval)
+	if err != nil {
+		return "", err
 	}
 	now = now.UTC().Truncate(time.Second)
-	return s.sign(jwt.MapClaims{
+	claims := jwt.MapClaims{
 		"iss": s.issuer, "aud": MinIOAudience, "client_id": MinIOAudience,
-		"sub": approval.Identity.Subject, "tid": approval.Role.TenantID,
+		"sub": subject, "tid": approval.Role.TenantID,
 		"cluster_ref": approval.Identity.ClusterRef, "namespace": approval.Identity.Namespace,
 		"service_account": approval.Identity.ServiceAccount,
 		"binding_uid":     approval.Decision.Binding.UID, "binding_generation": approval.Decision.Binding.Generation,
@@ -82,7 +88,11 @@ func (s *Signer) SignMinIOAssertion(now time.Time, approval Approval) (string, e
 		"preferred_username": approval.Decision.Bucket.ProviderBucketName, "policy": policy,
 		"jti": uuid.NewString(), "iat": now.Unix(), "nbf": now.Add(-5 * time.Second).Unix(),
 		"exp": now.Add(s.credentialTTL).Unix(),
-	})
+	}
+	if subject != approval.Identity.Subject {
+		claims["workload_subject"] = approval.Identity.Subject
+	}
+	return s.sign(claims)
 }
 
 // SignAdminMinIOAssertion creates the short-lived assertion used only inside

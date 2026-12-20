@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/osvaldoandrade/tikti/internal/scopepolicy"
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 	"gopkg.in/yaml.v3"
 )
 
@@ -147,18 +148,19 @@ func (c WorkloadIdentityConfig) LegacyCodeQAdminGrantEnabled() bool {
 // StorageSTSConfig defines the independent, default-off S3 web-identity
 // broker. Every authority-bearing value is fixed by trusted configuration.
 type StorageSTSConfig struct {
-	Enabled                    bool   `yaml:"enabled"`
-	SyntheticAccountID         string `yaml:"syntheticAccountId"`
-	AuthorizerURL              string `yaml:"authorizerUrl"`
-	MinIOSTSEndpoint           string `yaml:"minioStsEndpoint"`
-	OIDCJWKSURL                string `yaml:"oidcJwksUrl"`
-	ServiceSubject             string `yaml:"serviceSubject"`
-	CredentialTTLSeconds       int    `yaml:"credentialTtlSeconds"`
-	ServiceAssertionTTLSeconds int    `yaml:"serviceAssertionTtlSeconds"`
-	DependencyTimeoutSeconds   int    `yaml:"dependencyTimeoutSeconds"`
-	MaximumConcurrent          int    `yaml:"maximumConcurrent"`
-	ReadOnlyPolicy             string `yaml:"readOnlyPolicy"`
-	ReadWritePolicy            string `yaml:"readWritePolicy"`
+	Enabled                    bool                           `yaml:"enabled"`
+	SyntheticAccountID         string                         `yaml:"syntheticAccountId"`
+	AuthorizerURL              string                         `yaml:"authorizerUrl"`
+	MinIOSTSEndpoint           string                         `yaml:"minioStsEndpoint"`
+	OIDCJWKSURL                string                         `yaml:"oidcJwksUrl"`
+	ServiceSubject             string                         `yaml:"serviceSubject"`
+	CredentialTTLSeconds       int                            `yaml:"credentialTtlSeconds"`
+	ServiceAssertionTTLSeconds int                            `yaml:"serviceAssertionTtlSeconds"`
+	DependencyTimeoutSeconds   int                            `yaml:"dependencyTimeoutSeconds"`
+	MaximumConcurrent          int                            `yaml:"maximumConcurrent"`
+	ReadOnlyPolicy             string                         `yaml:"readOnlyPolicy"`
+	ReadWritePolicy            string                         `yaml:"readWritePolicy"`
+	RetainedBuckets            []domain.StorageRetainedBucket `yaml:"retainedBuckets"`
 }
 
 // ObjectStorageBrowserConfig gates the administrative list/upload/download
@@ -860,6 +862,12 @@ func validateStorageSTS(c *Config) error {
 	broker.ServiceSubject = strings.TrimSpace(broker.ServiceSubject)
 	broker.ReadOnlyPolicy = strings.TrimSpace(broker.ReadOnlyPolicy)
 	broker.ReadWritePolicy = strings.TrimSpace(broker.ReadWritePolicy)
+	if len(broker.RetainedBuckets) != 0 && !broker.Enabled {
+		return fmt.Errorf("storageSTS.retainedBuckets requires storageSTS.enabled")
+	}
+	if err := domain.ValidateStorageRetainedBuckets(broker.RetainedBuckets); err != nil {
+		return err
+	}
 	if !broker.Enabled {
 		return nil
 	}
