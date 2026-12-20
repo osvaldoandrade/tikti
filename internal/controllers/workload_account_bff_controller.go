@@ -59,6 +59,35 @@ func (c *workloadAccountBFFController) Session(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, result)
 }
 
+// Refresh rotates the client's bound refresh token into a new session.
+func (c *workloadAccountBFFController) Refresh(ctx *gin.Context) {
+	prepareWorkloadAccountResponse(ctx)
+	token, request, ok := workloadAccountRefreshRequest(ctx)
+	if !ok {
+		return
+	}
+	result, err := c.service.Refresh(ctx.Request.Context(), token, request)
+	if err != nil {
+		writeWorkloadAccountError(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusOK, result)
+}
+
+// Revoke ends the client's bound refresh family; unknown tokens are accepted.
+func (c *workloadAccountBFFController) Revoke(ctx *gin.Context) {
+	prepareWorkloadAccountResponse(ctx)
+	token, request, ok := workloadAccountRefreshRequest(ctx)
+	if !ok {
+		return
+	}
+	if err := c.service.Revoke(ctx.Request.Context(), token, request); err != nil {
+		writeWorkloadAccountError(ctx, err)
+		return
+	}
+	ctx.Status(http.StatusNoContent)
+}
+
 func (c *workloadAccountBFFController) Delete(ctx *gin.Context) {
 	prepareWorkloadAccountResponse(ctx)
 	token, credentials, ok := workloadAccountRequest(ctx)
@@ -99,6 +128,27 @@ func workloadAccountRequest(ctx *gin.Context) (string, domain.WorkloadAccountCre
 	return token, credentials, true
 }
 
+func workloadAccountRefreshRequest(ctx *gin.Context) (string, domain.WorkloadAccountRefreshReq, bool) {
+	token, valid := workloadAccountBearer(ctx.Request.Header.Values("Authorization"))
+	if !valid {
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid workload authentication"})
+		return "", domain.WorkloadAccountRefreshReq{}, false
+	}
+	var request domain.WorkloadAccountRefreshReq
+	ctx.Request.Body = http.MaxBytesReader(ctx.Writer, ctx.Request.Body, maxWorkloadAccountRequestBytes)
+	decoder := json.NewDecoder(ctx.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil {
+		writeWorkloadAccountDecodeError(ctx, err)
+		return "", domain.WorkloadAccountRefreshReq{}, false
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
+		return "", domain.WorkloadAccountRefreshReq{}, false
+	}
+	return token, request, true
+}
+
 func workloadAccountBearer(values []string) (string, bool) {
 	if len(values) != 1 || len(values[0]) < 8 || !strings.EqualFold(values[0][:7], "Bearer ") {
 		return "", false
@@ -124,6 +174,17 @@ func writeWorkloadAccountError(ctx *gin.Context, err error) {
 	switch {
 	case errors.Is(err, domain.ErrInvalidArgument):
 		ctx.JSON(http.StatusBadRequest, gin.H{"error": "invalid account request"})
+	// Refresh outcomes carry stable codes so the BFF ends a browser session
+	// only when the refresh token itself is refused, never on a workload
+	// authentication or infrastructure failure with the same status.
+	case errors.Is(err, domain.ErrWorkloadRefreshInvalid):
+		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "invalid_grant"})
+	case errors.Is(err, domain.ErrWorkloadRefreshDisabled):
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "refresh_not_enabled"})
+	case errors.Is(err, domain.ErrWorkloadRefreshDenied):
+		ctx.JSON(http.StatusForbidden, gin.H{"error": "access_denied"})
+	case errors.Is(err, domain.ErrWorkloadRefreshConflict):
+		ctx.JSON(http.StatusConflict, gin.H{"error": "concurrent_refresh"})
 	case errors.Is(err, domain.ErrWorkloadTokenInvalid), errors.Is(err, domain.ErrInvalidCreds):
 		ctx.JSON(http.StatusUnauthorized, gin.H{"error": "authentication failed"})
 	case errors.Is(err, domain.ErrWorkloadBindingDenied), errors.Is(err, domain.ErrUnauthorizedScope),

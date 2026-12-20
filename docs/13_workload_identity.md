@@ -75,7 +75,15 @@ workloadAccountBFF:
       role: bereia-user
       scopes: [bereia-api:read, bereia-api:write]
       ttlSeconds: 900
+      refreshTokens: true   # optional, default false
 ```
+
+`refreshTokens` opts the client into rotating refresh tokens bound to it:
+`/session` also returns `refreshToken`/`refreshExpiresIn`, and the client may
+call `/session/refresh` and `/session/revoke` (see `04_api_spec.md` and the
+2026-12-19 amendment of [ADR 0005](adr/0005-secretless-workload-account-broker.md)).
+Family lifetimes come from `iam.refreshTokens`; the flag does not enable
+refresh tokens for interactive sign-ins.
 
 The namespace must be exactly `workload-<tenantId>` and the audience must be
 exactly the ServiceAccount name. Each projected subject may appear once. Roles

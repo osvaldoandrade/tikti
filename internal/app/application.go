@@ -317,6 +317,14 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 			cfg.WorkloadAccountBFF.Clients,
 			directoryRepo,
 		)
+		if refreshService != nil {
+			binder, ok := workloadAccountService.(services.WorkloadAccountRefreshBinder)
+			if !ok {
+				_ = redisClient.Close()
+				return nil, fmt.Errorf("workload account broker cannot rotate refresh tokens")
+			}
+			binder.BindRefreshFamilies(refreshService)
+		}
 	}
 
 	var nativeHandler http.Handler

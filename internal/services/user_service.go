@@ -115,6 +115,18 @@ func WithRefreshTokens(issuer RefreshTokenIssuer) UserServiceOption {
 	return func(s *userService) { s.refresh = issuer }
 }
 
+// BoundRefreshTokenIssuer starts a family that only the in-process caller
+// named by binding can rotate, for example one workload account broker client.
+type BoundRefreshTokenIssuer interface {
+	IssueBoundFamily(ctx context.Context, binding, userID string, tokenVersion int, amr []string, sessionID string) (token string, expiresIn int, err error)
+}
+
+// WithBoundRefreshTokens lets in-process callers request bound families on
+// SignIn (SignInReq.RefreshBinding). It is independent of WithRefreshTokens.
+func WithBoundRefreshTokens(issuer BoundRefreshTokenIssuer) UserServiceOption {
+	return func(s *userService) { s.boundRefresh = issuer }
+}
+
 // WithTokenLifetimes shortens idTokens and caps exchanged access tokens.
 // Zero keeps the defaults (1 h idToken, exchange limits).
 func WithTokenLifetimes(idTokenTTL, accessTokenMaxTTL time.Duration) UserServiceOption {
@@ -142,6 +154,7 @@ type userService struct {
 	sessions                          SessionRegistry
 	requireSessionID                  bool
 	refresh                           RefreshTokenIssuer
+	boundRefresh                      BoundRefreshTokenIssuer
 	credentialGuard                   CredentialGuard
 	passwordUpgrader                  PasswordUpgrader
 	passwordPolicy                    PasswordPolicy
@@ -323,12 +336,20 @@ func (s *userService) SignIn(ctx context.Context, req domain.SignInReq) (*domain
 	if e2 != nil {
 		return nil, e2
 	}
-	return s.withRefreshToken(ctx, u, nil, &domain.SignInResp{
+	resp := &domain.SignInResp{
 		IdToken:   signed,
 		Email:     u.Email,
 		LocalId:   u.Id,
 		ExpiresIn: expiresIn,
-	})
+	}
+	switch {
+	case req.RefreshBinding != "":
+		return s.withBoundRefreshToken(ctx, u, nil, req.RefreshBinding, resp)
+	case req.WithoutRefreshToken:
+		return resp, nil
+	default:
+		return s.withRefreshToken(ctx, u, nil, resp)
+	}
 }
 
 // IssueMFASession issues an idToken after a completed second factor. The
@@ -370,6 +391,25 @@ func (s *userService) withRefreshToken(ctx context.Context, u *domain.User, amr 
 	return resp, nil
 }
 
+// withBoundRefreshToken starts a family bound to the caller's binding and to
+// the idToken's session. A caller that asks for a binding without a
+// configured issuer gets an unavailable error, never an unbound family.
+func (s *userService) withBoundRefreshToken(ctx context.Context, u *domain.User, amr []string, binding string, resp *domain.SignInResp) (*domain.SignInResp, error) {
+	if s.boundRefresh == nil || resp == nil {
+		return nil, domain.ErrAuthenticationUnavailable
+	}
+	sid := ""
+	if claims, err := s.parseIDToken(resp.IdToken); err == nil {
+		sid = claimStringValue(claims, "sid")
+	}
+	token, expiresIn, err := s.boundRefresh.IssueBoundFamily(ctx, binding, u.Id, u.TokenVersion, amr, sid)
+	if err != nil {
+		return nil, domain.ErrAuthenticationUnavailable
+	}
+	resp.RefreshToken, resp.RefreshExpiresIn = token, expiresIn
+	return resp, nil
+}
+
 // unknownAuthentication stands for a refresh family whose sign-in instant is
 // unknown: far in the past, so it never proves recent authentication.
 var unknownAuthentication = time.Unix(0, 0).UTC()
@@ -387,6 +427,11 @@ func (s *userService) IssueRefreshedSession(ctx context.Context, userID string, 
 		return nil, domain.ErrAuthenticationUnavailable
 	}
 	u, err := byID.FindByID(ctx, userID)
+	if err != nil && !errors.Is(err, domain.ErrInvalidArgument) {
+		// A store failure must not end the family: the refresh service
+		// deletes it on any error other than unavailability.
+		return nil, domain.ErrAuthenticationUnavailable
+	}
 	if err != nil || u == nil || u.Status != domain.UserStatusActive || u.TokenVersion != tokenVersion || u.AuthSource == domain.AuthSourceSAML {
 		return nil, domain.ErrInvalidToken
 	}

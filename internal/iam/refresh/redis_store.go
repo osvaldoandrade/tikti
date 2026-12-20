@@ -72,7 +72,10 @@ func (r *RedisStore) Save(ctx context.Context, family *Family) error {
 	if ttl <= 0 {
 		return ErrInvalidGrant
 	}
-	result, err := saveScript.Run(ctx, r.client, []string{familyKey(family.ID)}, strconv.Itoa(family.Revision), raw, ttl).Int()
+	// Use EVAL directly: Kvrocks 2.7 prefixes EVALSHA cache misses with
+	// "ERR NOSCRIPT", which go-redis v8 does not recognise, so Script.Run
+	// never falls back and every rotation would fail as unavailable.
+	result, err := saveScript.Eval(ctx, r.client, []string{familyKey(family.ID)}, strconv.Itoa(family.Revision), raw, ttl).Int()
 	if err != nil {
 		return ErrUnavailable
 	}

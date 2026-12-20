@@ -28,13 +28,17 @@ func SetupMappings(engine *gin.Engine, cfg *config.Config, userService services.
 		accountCtrl := controllers.NewWorkloadAccountBFFController(workloadAccountService)
 		v1.POST("/workloads/accounts/register", accountCtrl.Register)
 		v1.POST("/workloads/accounts/session", accountCtrl.Session)
+		v1.POST("/workloads/accounts/session/refresh", accountCtrl.Refresh)
+		v1.POST("/workloads/accounts/session/revoke", accountCtrl.Revoke)
 		v1.POST("/workloads/accounts/delete", accountCtrl.Delete)
 		// The production identity edge preserves its externally namespaced path
-		// when proxying these two exact operations. Keep the aliases POST-only
+		// when proxying these exact operations. Keep the aliases POST-only
 		// and bound to the same workload-authenticated controllers as the
 		// canonical internal endpoints.
 		engine.POST("/identity/v1/workloads/accounts/register", accountCtrl.Register)
 		engine.POST("/identity/v1/workloads/accounts/session", accountCtrl.Session)
+		engine.POST("/identity/v1/workloads/accounts/session/refresh", accountCtrl.Refresh)
+		engine.POST("/identity/v1/workloads/accounts/session/revoke", accountCtrl.Revoke)
 		engine.POST("/identity/v1/workloads/accounts/delete", accountCtrl.Delete)
 	}
 	workloadAdmin := v1.Group("/workloads")

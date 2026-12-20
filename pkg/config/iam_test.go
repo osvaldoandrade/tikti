@@ -61,3 +61,26 @@ func TestValidateIAMWebAuthnContract(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateIAMRefreshLifetimesServeBrokerClients(t *testing.T) {
+	broker := WorkloadAccountBFFConfig{Enabled: true, Clients: []WorkloadAccountBFFClientConfig{{TenantID: "bereia", RefreshTokens: true}}}
+	if !broker.RefreshTokensRequested() {
+		t.Fatal("an opted-in client must request refresh tokens")
+	}
+	if (WorkloadAccountBFFConfig{Clients: broker.Clients}).RefreshTokensRequested() {
+		t.Fatal("a disabled broker requests nothing")
+	}
+	cfg := &Config{WorkloadAccountBFF: broker}
+	cfg.IAM.RefreshTokens.IdleTimeoutHours = 900
+	cfg.IAM.RefreshTokens.AbsoluteLifetimeHours = 720
+	if err := cfg.validateRefreshTokens(); err == nil {
+		t.Fatal("broker-only refresh tokens must still validate the family lifetimes")
+	}
+	cfg = &Config{WorkloadAccountBFF: broker}
+	if err := cfg.validateRefreshTokens(); err != nil || cfg.IAM.RefreshTokens.AbsoluteLifetimeHours != 720 || cfg.IAM.RefreshTokens.IdleTimeoutHours != 168 {
+		t.Fatalf("defaults: %+v %v", cfg.IAM.RefreshTokens, err)
+	}
+	if cfg.IAM.RefreshTokens.Enabled {
+		t.Fatal("a broker client must not enable interactive refresh tokens")
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/utils"
 	"github.com/osvaldoandrade/tikti/pkg/config"
@@ -45,8 +46,27 @@ type workloadAccountDeletionStore interface {
 type WorkloadAccountBFFService interface {
 	Register(context.Context, string, domain.WorkloadAccountCredentials) (*domain.WorkloadAccountRegistrationResp, bool, error)
 	Session(context.Context, string, domain.WorkloadAccountCredentials) (*domain.WorkloadAccountSessionResp, error)
+	Refresh(context.Context, string, domain.WorkloadAccountRefreshReq) (*domain.WorkloadAccountSessionResp, error)
+	Revoke(context.Context, string, domain.WorkloadAccountRefreshReq) error
 	Delete(context.Context, string, domain.WorkloadAccountCredentials) error
 }
+
+// WorkloadAccountRefreshFamilies rotates and revokes refresh-token families
+// bound to one broker client (docs/iam/05). *refresh.Service implements it.
+type WorkloadAccountRefreshFamilies interface {
+	RefreshBound(ctx context.Context, binding, token string, mint refresh.Mint) (*domain.SignInResp, error)
+	RevokeBound(ctx context.Context, binding, token string) error
+}
+
+// WorkloadAccountRefreshBinder attaches the refresh authority once it exists.
+// Without it, clients that opted into refresh tokens fail as unavailable.
+type WorkloadAccountRefreshBinder interface {
+	BindRefreshFamilies(WorkloadAccountRefreshFamilies)
+}
+
+// maxWorkloadAccountRefreshTokenBytes bounds the opaque token; Tikti issues
+// rt_<22>.<43>, far below it.
+const maxWorkloadAccountRefreshTokenBytes = 512
 
 type workloadAccountBFFService struct {
 	verifier    workloadAccountProjectedTokenVerifier
@@ -57,7 +77,13 @@ type workloadAccountBFFService struct {
 	tokens      workloadAccountTokenService
 	deletion    workloadAccountDeletionStore
 	clients     map[string]config.WorkloadAccountBFFClientConfig
+	refresh     WorkloadAccountRefreshFamilies
 	now         func() time.Time
+}
+
+// BindRefreshFamilies implements WorkloadAccountRefreshBinder.
+func (s *workloadAccountBFFService) BindRefreshFamilies(families WorkloadAccountRefreshFamilies) {
+	s.refresh = families
 }
 
 func NewWorkloadAccountBFFService(
@@ -204,7 +230,8 @@ func (s *workloadAccountBFFService) Session(
 	if err != nil {
 		return nil, err
 	}
-	if s.users == nil || s.tokens == nil || s.access == nil && s.memberships == nil {
+	if s.users == nil || s.tokens == nil || s.access == nil && s.memberships == nil ||
+		client.RefreshTokens && s.refresh == nil {
 		return nil, domain.ErrWorkloadAccountUnavailable
 	}
 	user, err := s.users.FindByEmail(ctx, credentials.Email)
@@ -215,29 +242,18 @@ func (s *workloadAccountBFFService) Session(
 		!utils.VerifyPassword(user.Password, credentials.Password) {
 		return nil, domain.ErrInvalidCreds
 	}
-	sessionScopes := append(append([]string(nil), client.Scopes...), client.MemberScopes...)
-	slices.Sort(sessionScopes)
-	if s.access != nil {
-		roles, _, accessErr := s.access.GetEffectiveTenantRoles(ctx, user.Id, client.TenantID)
-		if accessErr != nil {
-			return nil, domain.ErrWorkloadAccountUnavailable
-		}
-		sessionScopes = workloadAccountSessionScopes(client, roles)
-		if len(sessionScopes) == 0 {
-			return nil, domain.ErrWorkloadBindingDenied
-		}
-	} else {
-		membership, membershipErr := s.memberships.Get(ctx, client.TenantID, user.Id)
-		if membershipErr != nil {
-			return nil, domain.ErrWorkloadAccountUnavailable
-		}
-		if !validWorkloadAccountMembership(membership, client, user.Id) {
-			return nil, domain.ErrWorkloadBindingDenied
-		}
+	sessionScopes, err := s.sessionScopes(ctx, client, user.Id)
+	if err != nil {
+		return nil, err
 	}
-	identity, err := s.tokens.SignIn(ctx, domain.SignInReq{
+	signIn := domain.SignInReq{
 		Email: credentials.Email, Password: credentials.Password, ReturnSecureToken: true,
-	})
+		WithoutRefreshToken: !client.RefreshTokens,
+	}
+	if client.RefreshTokens {
+		signIn.RefreshBinding = workloadAccountRefreshBinding(client)
+	}
+	identity, err := s.tokens.SignIn(ctx, signIn)
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidCreds) {
 			return nil, domain.ErrInvalidCreds
@@ -245,10 +261,164 @@ func (s *workloadAccountBFFService) Session(
 		return nil, domain.ErrWorkloadAccountUnavailable
 	}
 	if identity == nil || identity.IdToken == "" || identity.LocalId != user.Id || identity.Email != user.Email {
+		s.discardRefreshToken(ctx, client, identity)
 		return nil, domain.ErrWorkloadAccountUnavailable
 	}
+	if client.RefreshTokens && (!validWorkloadAccountRefreshToken(identity.RefreshToken) || identity.RefreshExpiresIn < 1) {
+		s.discardRefreshToken(ctx, client, identity)
+		return nil, domain.ErrWorkloadAccountUnavailable
+	}
+	exchanged, err := s.exchange(ctx, client, identity.IdToken, sessionScopes)
+	if err != nil {
+		s.discardRefreshToken(ctx, client, identity)
+		return nil, err
+	}
+	result := &domain.WorkloadAccountSessionResp{
+		AccessToken: exchanged.AccessToken, TokenType: exchanged.TokenType,
+		LocalId: user.Id, Email: user.Email, ExpiresIn: exchanged.ExpiresIn,
+	}
+	if client.RefreshTokens {
+		result.RefreshToken, result.RefreshExpiresIn = identity.RefreshToken, identity.RefreshExpiresIn
+	}
+	return result, nil
+}
+
+// Refresh rotates the client's bound refresh token and exchanges the new
+// idToken for a fresh access token, re-checking the user's tenant roles. The
+// rotation is stored only after the access token exists, so a failed exchange
+// never consumes the token the BFF still holds.
+func (s *workloadAccountBFFService) Refresh(
+	ctx context.Context,
+	projectedToken string,
+	request domain.WorkloadAccountRefreshReq,
+) (*domain.WorkloadAccountSessionResp, error) {
+	client, err := s.authorize(ctx, projectedToken)
+	if err != nil {
+		return nil, err
+	}
+	if !client.RefreshTokens {
+		return nil, domain.ErrWorkloadRefreshDisabled
+	}
+	if !validWorkloadAccountRefreshToken(request.RefreshToken) {
+		return nil, domain.ErrInvalidArgument
+	}
+	if s.refresh == nil || s.tokens == nil || s.access == nil && s.memberships == nil {
+		return nil, domain.ErrWorkloadAccountUnavailable
+	}
+	binding := workloadAccountRefreshBinding(client)
+	var exchanged *domain.TokenExchangeResp
+	identity, err := s.refresh.RefreshBound(ctx, binding, request.RefreshToken, func(ctx context.Context, identity *domain.SignInResp) error {
+		if identity == nil || identity.IdToken == "" || !validWorkloadAccountIdentity(identity.LocalId, identity.Email) {
+			return domain.ErrWorkloadAccountUnavailable
+		}
+		scopes, scopeErr := s.sessionScopes(ctx, client, identity.LocalId)
+		if errors.Is(scopeErr, domain.ErrWorkloadBindingDenied) {
+			return domain.ErrWorkloadRefreshDenied
+		}
+		if scopeErr != nil {
+			return scopeErr
+		}
+		result, exchangeErr := s.exchange(ctx, client, identity.IdToken, scopes)
+		if exchangeErr != nil {
+			// The exchange reports store failures as authorization errors,
+			// and the roles were just confirmed above: never end the family
+			// on it. The rotation is not stored, so the BFF can retry.
+			return domain.ErrWorkloadAccountUnavailable
+		}
+		exchanged = result
+		return nil
+	})
+	switch {
+	case err == nil:
+	case errors.Is(err, refresh.ErrInvalidGrant):
+		return nil, domain.ErrWorkloadRefreshInvalid
+	case errors.Is(err, refresh.ErrConcurrentRefresh):
+		return nil, domain.ErrWorkloadRefreshConflict
+	case errors.Is(err, domain.ErrWorkloadRefreshDenied):
+		// The directory says the user lost the tenant role: end the family
+		// instead of letting the BFF retry a session that cannot be authorized.
+		_ = s.refresh.RevokeBound(ctx, binding, request.RefreshToken)
+		return nil, domain.ErrWorkloadRefreshDenied
+	default:
+		return nil, domain.ErrWorkloadAccountUnavailable
+	}
+	if identity == nil || exchanged == nil || !validWorkloadAccountRefreshToken(identity.RefreshToken) ||
+		identity.RefreshExpiresIn < 1 || !validWorkloadAccountIdentity(identity.LocalId, identity.Email) {
+		return nil, domain.ErrWorkloadAccountUnavailable
+	}
+	return &domain.WorkloadAccountSessionResp{
+		AccessToken: exchanged.AccessToken, TokenType: exchanged.TokenType,
+		LocalId: identity.LocalId, Email: identity.Email, ExpiresIn: exchanged.ExpiresIn,
+		RefreshToken: identity.RefreshToken, RefreshExpiresIn: identity.RefreshExpiresIn,
+	}, nil
+}
+
+// Revoke ends the client's bound family (logout). Like RFC 7009, a token that
+// is unknown, expired or bound to another client is silently accepted.
+func (s *workloadAccountBFFService) Revoke(
+	ctx context.Context,
+	projectedToken string,
+	request domain.WorkloadAccountRefreshReq,
+) error {
+	client, err := s.authorize(ctx, projectedToken)
+	if err != nil {
+		return err
+	}
+	if request.RefreshToken == "" || len(request.RefreshToken) > maxWorkloadAccountRefreshTokenBytes {
+		return domain.ErrInvalidArgument
+	}
+	if s.refresh == nil {
+		// No refresh authority means no family can exist for this broker.
+		return nil
+	}
+	if err := s.refresh.RevokeBound(ctx, workloadAccountRefreshBinding(client), request.RefreshToken); err != nil {
+		return domain.ErrWorkloadAccountUnavailable
+	}
+	return nil
+}
+
+// sessionScopes resolves the scopes the user's effective tenant roles allow
+// for this client; no matching role is a denial.
+func (s *workloadAccountBFFService) sessionScopes(
+	ctx context.Context,
+	client config.WorkloadAccountBFFClientConfig,
+	userID string,
+) ([]string, error) {
+	if s.access != nil {
+		roles, _, err := s.access.GetEffectiveTenantRoles(ctx, userID, client.TenantID)
+		if err != nil {
+			return nil, domain.ErrWorkloadAccountUnavailable
+		}
+		scopes := workloadAccountSessionScopes(client, roles)
+		if len(scopes) == 0 {
+			return nil, domain.ErrWorkloadBindingDenied
+		}
+		return scopes, nil
+	}
+	if s.memberships == nil {
+		return nil, domain.ErrWorkloadAccountUnavailable
+	}
+	membership, err := s.memberships.Get(ctx, client.TenantID, userID)
+	if err != nil {
+		return nil, domain.ErrWorkloadAccountUnavailable
+	}
+	if !validWorkloadAccountMembership(membership, client, userID) {
+		return nil, domain.ErrWorkloadBindingDenied
+	}
+	scopes := append(append([]string(nil), client.Scopes...), client.MemberScopes...)
+	slices.Sort(scopes)
+	return scopes, nil
+}
+
+// exchange turns an idToken into the client's tenant-scoped access token.
+func (s *workloadAccountBFFService) exchange(
+	ctx context.Context,
+	client config.WorkloadAccountBFFClientConfig,
+	idToken string,
+	scopes []string,
+) (*domain.TokenExchangeResp, error) {
 	exchanged, err := s.tokens.TokenExchange(ctx, domain.TokenExchangeReq{
-		IdToken: identity.IdToken, Audience: client.Audience, Scopes: sessionScopes,
+		IdToken: idToken, Audience: client.Audience, Scopes: scopes,
 		TenantID: client.TenantID, TTLSeconds: client.TTLSeconds,
 	})
 	if err != nil {
@@ -262,10 +432,27 @@ func (s *workloadAccountBFFService) Session(
 		exchanged.ExpiresIn < 1 || exchanged.ExpiresIn > client.TTLSeconds {
 		return nil, domain.ErrWorkloadAccountUnavailable
 	}
-	return &domain.WorkloadAccountSessionResp{
-		AccessToken: exchanged.AccessToken, TokenType: exchanged.TokenType,
-		LocalId: user.Id, Email: user.Email, ExpiresIn: exchanged.ExpiresIn,
-	}, nil
+	return exchanged, nil
+}
+
+// discardRefreshToken revokes a family started for a session that failed
+// afterwards, so no unused family outlives the failed request.
+func (s *workloadAccountBFFService) discardRefreshToken(
+	ctx context.Context,
+	client config.WorkloadAccountBFFClientConfig,
+	identity *domain.SignInResp,
+) {
+	if !client.RefreshTokens || s.refresh == nil || identity == nil || identity.RefreshToken == "" {
+		return
+	}
+	_ = s.refresh.RevokeBound(ctx, workloadAccountRefreshBinding(client), identity.RefreshToken)
+}
+
+// workloadAccountRefreshBinding names the one broker client that may rotate a
+// family. Changing any of these fields ends every family the client issued.
+func workloadAccountRefreshBinding(client config.WorkloadAccountBFFClientConfig) string {
+	return "workload-account-bff:v1:" + client.TenantID + ":" + client.Namespace + ":" +
+		client.ServiceAccount + ":" + client.Audience
 }
 
 func workloadAccountSessionScopes(client config.WorkloadAccountBFFClientConfig, roles []string) []string {
@@ -370,4 +557,23 @@ func validWorkloadAccountMembership(
 
 func validWorkloadAccountToken(value string) bool {
 	return value != "" && len(value) <= 16<<10 && !strings.ContainsAny(value, " \r\n\t;,")
+}
+
+// validWorkloadAccountRefreshToken accepts only a bounded, cookie-safe value;
+// the refresh service parses the exact rt_<family>.<secret> form.
+func validWorkloadAccountRefreshToken(value string) bool {
+	if value == "" || len(value) > maxWorkloadAccountRefreshTokenBytes {
+		return false
+	}
+	for _, character := range []byte(value) {
+		if character <= ' ' || character >= 0x7f || strings.IndexByte("\";,\\", character) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func validWorkloadAccountIdentity(userID, email string) bool {
+	return userID != "" && len(userID) <= 256 && !strings.ContainsAny(userID, "\r\n\t") &&
+		email != "" && len(email) <= 254
 }

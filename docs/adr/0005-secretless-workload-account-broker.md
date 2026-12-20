@@ -132,6 +132,71 @@ errors rise; do not delete accounts or assignments. A failed registration may
 already have created a user, so account state must be checked before any manual
 replay or repair.
 
+## 2026-12-19 bound session refresh amendment
+
+Bereia readers had to sign in again every 15 minutes: the broker issued only
+an access token (`ttlSeconds: 900`), and the BFF had no credential to renew it.
+IAM-05 already rotates refresh tokens with reuse detection, but only for
+interactive clients and only when `iam.refreshTokens.enabled` is on, which
+would change every interactive sign-in of the installation.
+
+A broker client may now set `refreshTokens: true`. For that client only:
+
+- `/session` starts a refresh family **bound** to the client (tenant,
+  namespace, ServiceAccount, audience) and returns `refreshToken` and
+  `refreshExpiresIn` next to the access token;
+- `/session/refresh` rotates the bound token, re-validates the user and the
+  tenant roles, and exchanges the new idToken for a new access token, so the
+  BFF obtains a new pair on every renewal without the password;
+- `/session/revoke` ends the family on logout.
+
+A bound family cannot be rotated by another client or by the public
+`/v1/accounts/token/refresh`. The refresh authority is built when interactive
+refresh tokens are enabled or a broker client opts in; interactive sign-ins
+receive refresh tokens, and the public endpoints exist, only with
+`iam.refreshTokens.enabled`. Family lifetimes always come from
+`iam.refreshTokens` (defaults: 168 h idle, 720 h absolute). Clients without
+the flag keep the exact five-field session response, and their sign-ins start
+no family even when interactive refresh tokens are on.
+
+The rotation is stored only after the exchange succeeds, so a transient
+exchange failure does not consume the token the BFF holds. The refresh store
+now runs its compare-and-swap through direct `EVAL`: Kvrocks 2.7 answers
+EVALSHA cache misses with `ERR NOSCRIPT`, which go-redis v8 does not retry, so
+every rotation would have failed as unavailable on the production store.
+
+Robustness rules, from an independent review of this change:
+
+- A bound family's successor is derived with a server key (HMAC of the
+  replaced secret, family and generation, under a label-separated key derived
+  from the JWT secret). Presenting the previous token again within 60 seconds
+  returns the same successor with fresh credentials and changes nothing, so a
+  BFF timeout, a dropped connection or a reload in the middle of a renewal
+  recovers instead of tripping reuse detection. A parallel refresh that loses
+  the compare-and-swap also receives the stored successor. Older tokens, or
+  the previous one after 60 seconds, are still reuse. Interactive families
+  keep random successors and the 10-second `409`.
+- Store failures never end a family: the exchange reports some of them as
+  authorization errors, so a refresh revokes only when the directory itself
+  denies the tenant role; `FindByID` no longer reports a store failure as an
+  absent user; both answer `503` and leave the token current.
+- Refresh outcomes carry stable codes: `401 invalid_grant`, `403
+  refresh_not_enabled`, `403 access_denied`, `409 concurrent_refresh`. A BFF
+  ends a browser session only on these, never on a projected-token failure or
+  an edge answer with the same status.
+- Known limitation: with `iam.sessions.enabled`, the family's Tikti session
+  is extended only to the idToken lifetime on each refresh, so the idle limit
+  becomes one hour instead of `idleTimeoutHours`. Production runs without
+  sessions; extending the session to the family's idle expiry is follow-up
+  work for IAM-04/05.
+
+Rollout: deploy this image (no client opts in, nothing changes); expose the
+two exact edge aliases with sanitize-identity and a rate limit; deploy a BFF
+that accepts the optional fields; only then set `refreshTokens: true` on its
+client. Rollback is the reverse: clear the flag (new sessions stop carrying
+refresh tokens and refresh answers 403), then remove the edge rules. Existing
+families expire on their own or can be ended with `RevokeUser`.
+
 ## Rollout
 
 1. Deploy the compatible image with the feature disabled and run the full

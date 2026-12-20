@@ -146,11 +146,16 @@ func (r *redisRepo) FindByID(ctx context.Context, userID string) (*domain.User, 
 	}
 	for _, key := range []string{usersHashV2, federatedUsersHash} {
 		raw, err := r.client.HGet(ctx, key, userID).Result()
-		if err == redis.Nil || raw == "" {
+		if errors.Is(err, redis.Nil) {
 			continue
 		}
 		if err != nil {
+			// A store failure is not an absent user: callers such as refresh
+			// would otherwise end sessions during an outage.
 			return nil, err
+		}
+		if raw == "" {
+			continue
 		}
 		var user domain.User
 		if json.Unmarshal([]byte(raw), &user) != nil || user.Id != userID {

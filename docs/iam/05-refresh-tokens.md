@@ -90,6 +90,30 @@ iam:
     accessTokenMaxTTLSeconds: 0  # 0 = keep exchange limits; 300..86400
 ```
 
+## 7a. Bound families (workload account broker)
+
+`Family.Binding` names the one in-process caller allowed to rotate or revoke
+a family. Interactive sign-ins leave it empty. The workload account broker
+starts families bound to one client (`SignInReq.RefreshBinding`, set only in
+process) and rotates them with `RefreshBound`, whose `Mint` callback
+exchanges the new idToken before the rotation is stored. The public endpoint
+answers `401 invalid_grant` for a bound family and does not revoke it. A
+broker client opts in with `workloadAccountBFF.clients[].refreshTokens`; that
+alone builds the refresh service (with the lifetimes above) without enabling
+interactive refresh tokens. See ADR-0005 (2026-12-19 amendment).
+
+The store's compare-and-swap runs through direct `EVAL`, as the other
+Kvrocks scripts do, because Kvrocks 2.7 answers EVALSHA cache misses with
+`ERR NOSCRIPT` and go-redis v8 does not fall back.
+
+With `WithSuccessorKey` (always set by the application, derived from the JWT
+secret), a bound family's successor is `HMAC(key, family, generation,
+replaced secret)`. Presenting the previous token within 60 s returns that same
+successor (`refresh.replay` audit event) without changing the family; a
+parallel rotation that loses the compare-and-swap returns it as well. Only the
+server can derive successors, so an old token never reveals a later one.
+Interactive families keep random successors and the 10 s `409` grace.
+
 ## 8. Test plan
 
 * Token format round-trip and rejection of malformed tokens.
