@@ -2,7 +2,7 @@
 
 Status: Implemented (flags `iam.oidc.enabled` and `iam.introspection.enabled`,
 both default **off**)
-Extended by: IAM-11 (`11-social-login.md`) — several providers per tenant, social presets, account linking.
+Extended by: IAM-11 (`11-social-login.md`) — several providers per tenant, social presets, account linking. IAM-11 also binds every IAM-08 login to the browser that started it (`__Host-tikti_fed`) and hardens `returnTo`.
 Related: `docs/12_saml_federation_hld.md` (OIDC was "v2 roadmap"), IAM-00, IAM-04
 
 ## 1. Problem

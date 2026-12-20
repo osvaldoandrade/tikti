@@ -1,5 +1,5 @@
-// Package notify publishes identity notification events (spec:
-// docs/iam/10-account-recovery.md). Tikti never sends e-mail itself; a
+// Package notify publishes identity notification events (specs:
+// docs/iam/10-account-recovery.md, 11-social-login.md). Tikti never sends e-mail itself; a
 // notification worker consumes the events.
 package notify
 
@@ -14,6 +14,9 @@ const (
 	TypePasswordResetRequested     = "identity.password_reset.requested"
 	TypePasswordChanged            = "identity.password_changed"
 	TypeEmailVerificationRequested = "identity.email_verification.requested"
+	// TypeFederationLinked warns that an external identity can now sign in
+	// to the account ("was this you?").
+	TypeFederationLinked = "identity.federation_linked"
 )
 
 // Event is one notification. ActionURL is the only field that may carry a
@@ -27,6 +30,8 @@ type Event struct {
 	Email      string    `json:"email"`
 	ActionURL  string    `json:"actionUrl,omitempty"`
 	ExpiresAt  time.Time `json:"expiresAt,omitzero"`
+	// Provider names the identity provider of federation events.
+	Provider string `json:"provider,omitempty"`
 }
 
 // Publisher delivers events. Implementations must be safe for concurrent use

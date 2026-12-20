@@ -329,3 +329,42 @@ func TestAuditEventsCarryHomeTenant(t *testing.T) {
 		}
 	}
 }
+
+// A second factor completed after a federated first factor yields an amr
+// naming that factor, never "pwd" (docs/iam/11-social-login.md §2.6).
+func TestFirstFactorIsRecordedInTheSessionAMR(t *testing.T) {
+	f := newMFAFixture(t, true)
+	secret, codes := f.enroll(t, f.alice)
+	challenge, err := f.svc.BeginSignInAfter(context.Background(), f.alice, []string{"fed", "github"})
+	if err != nil || challenge == nil {
+		t.Fatalf("challenge: %v", err)
+	}
+	if _, err := f.svc.Finalize(context.Background(), challenge.Credential, MethodTOTP, f.code(secret)); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.sessions.last, ","); got != "fed,github,mfa,otp" {
+		t.Fatalf("amr after federated sign-in: %s", got)
+	}
+	f.now = f.now.Add(30 * time.Second)
+	challenge, _ = f.svc.BeginSignInAfter(context.Background(), f.alice, []string{"fed", "google"})
+	if _, err := f.svc.Finalize(context.Background(), challenge.Credential, MethodRecoveryCode, codes[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.sessions.last, ","); got != "fed,google,mfa" {
+		t.Fatalf("amr after a recovery code: %s", got)
+	}
+	// Forced enrolment of an administrator who arrived through federation.
+	ticket, _ := f.svc.BeginSignInAfter(context.Background(), f.admin, []string{"fed", "github"})
+	user, _, _ := f.svc.EnrollmentTicketUser(context.Background(), ticket.Credential)
+	start, _ := f.svc.StartEnrollment(context.Background(), user)
+	if _, _, err := f.svc.ActivateWithTicket(context.Background(), ticket.Credential, f.code(secretOf(t, start))); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(f.sessions.last, ","); got != "fed,github,mfa,otp" {
+		t.Fatalf("amr after forced enrolment: %s", got)
+	}
+	// The password path is unchanged.
+	if got := strings.Join(withFirstFactor(amrTOTP, nil), ","); got != "mfa,otp,pwd" {
+		t.Fatalf("password amr: %s", got)
+	}
+}

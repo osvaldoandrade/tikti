@@ -15,6 +15,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/controllers"
 	"github.com/osvaldoandrade/tikti/internal/iam/credential"
 	"github.com/osvaldoandrade/tikti/internal/iam/notify"
+	"github.com/osvaldoandrade/tikti/internal/iam/oidc"
 	"github.com/osvaldoandrade/tikti/internal/iam/recovery"
 	"github.com/osvaldoandrade/tikti/internal/iam/session"
 	"github.com/osvaldoandrade/tikti/internal/repository"
@@ -174,6 +175,10 @@ func setupAccountRecovery(engine *gin.Engine, cfg *config.Config, deps iamDepend
 	}
 	if deps.credentialGuard != nil {
 		recoveryDeps.Lockout = deps.credentialGuard
+	}
+	if cfg.IAM.OIDC.Enabled {
+		// A recovered account loses the identities linked to it (IAM-11).
+		recoveryDeps.Revoker = federatedLinkRevoker{store: oidc.NewRedisStore(deps.redis)}
 	}
 	svc, err := recovery.NewService(recoveryDeps, recovery.Policy{
 		ResetURL: cfg.IAM.AccountRecovery.ResetURL, VerifyEmailURL: cfg.IAM.AccountRecovery.VerifyEmailURL,

@@ -11,20 +11,31 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
+	"github.com/osvaldoandrade/tikti/internal/iam/notify"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 const (
 	stateTTL     = 10 * time.Minute
 	loginCodeTTL = 60 * time.Second
-	// loginCodeAAD cannot equal a tenant id (tenant ids never hold NUL).
-	loginCodeAAD = "\x00tikti/login-code"
+	linkCodeTTL  = 5 * time.Minute
+	loginCodeAAD = "tikti/oidc/login-code"
+)
+
+// Rate-limit buckets of the public routes (per client IP, IPv6 per /64).
+const (
+	bucketLoginIP    = "iam:federation:login-ip"
+	bucketCallbackIP = "iam:federation:callback-ip"
+	bucketRedeemIP   = "iam:federation:redeem-ip"
 )
 
 // PrincipalProvisioner creates/updates the tenant-local federated principal.
@@ -43,9 +54,8 @@ type SessionIssuer interface {
 	IssueIDTokenWithAMR(user *domain.User, amr []string, platformPrivilege string) (string, int, error)
 }
 
-// AccountDeps enables account linking (IAM-11 §2.4). Sessions issues the
-// full session (idToken, refresh, sid) of a linked password account;
-// SecondFactor is optional.
+// AccountDeps enables account linking (IAM-11 §2.4). SecondFactor and
+// Notifier are optional.
 type AccountDeps struct {
 	Principals interface {
 		FromIDToken(ctx context.Context, idToken string) (*domain.User, error)
@@ -59,9 +69,29 @@ type AccountDeps struct {
 	Verification interface {
 		EmailVerified(ctx context.Context, user *domain.User) (bool, error)
 	}
-	SecondFactor interface {
-		BeginSignIn(ctx context.Context, user *domain.User) (*domain.MFAChallengeError, error)
+	Membership interface {
+		HasTenantAccess(ctx context.Context, userID, tenantID string) (bool, error)
 	}
+	Reauthentication interface {
+		ReauthenticatePassword(ctx context.Context, user *domain.User, password, clientIP string) error
+	}
+	SecondFactor interface {
+		BeginSignInAfter(ctx context.Context, user *domain.User, firstFactor []string) (*domain.MFAChallengeError, error)
+	}
+	Notifier notify.Publisher
+}
+
+// GuardDeps protects the public routes. Every field is optional.
+type GuardDeps struct {
+	Limiter interface {
+		AllowAuthenticationAttempt(ctx context.Context, bucket, subject string, limit int, window time.Duration) (bool, error)
+	}
+	Tenants interface {
+		TenantActive(ctx context.Context, tenantID string) (bool, error)
+	}
+	// PerIP bounds each public route per client and Window (300 per 5 min).
+	PerIP  int
+	Window time.Duration
 }
 
 // Options configures the service.
@@ -81,11 +111,22 @@ type Service struct {
 	principal PrincipalProvisioner
 	sessions  SessionIssuer
 	accounts  *AccountDeps
+	guards    GuardDeps
 	audit     audit.Sink
-	aead      cipher.AEAD
+	secrets   cipher.AEAD
+	codes     cipher.AEAD
 	options   Options
 	presets   map[string]Preset
 	random    io.Reader
+}
+
+func newAEAD(key []byte, label string) (cipher.AEAD, error) {
+	digest := sha256.Sum256(append([]byte(label+"\x00"), key...))
+	block, err := aes.NewCipher(digest[:])
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
 }
 
 // NewService wires the use cases.
@@ -93,12 +134,11 @@ func NewService(store Store, provider *ProviderClient, principal PrincipalProvis
 	if store == nil || provider == nil || principal == nil || sessions == nil || options.BaseURL == "" || len(options.EncryptionKey) < 32 {
 		return nil, errors.New("oidc: store, provider, provisioner, sessions, base URL and a 32-byte key are required")
 	}
-	digest := sha256.Sum256(append([]byte("tikti/oidc/client-secret/v1\x00"), options.EncryptionKey...))
-	block, err := aes.NewCipher(digest[:])
+	secrets, err := newAEAD(options.EncryptionKey, "tikti/oidc/client-secret/v1")
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
+	codes, err := newAEAD(options.EncryptionKey, "tikti/oidc/login-code/v1")
 	if err != nil {
 		return nil, err
 	}
@@ -110,16 +150,33 @@ func NewService(store Store, provider *ProviderClient, principal PrincipalProvis
 		presets = DefaultPresets()
 	}
 	options.BaseURL = strings.TrimRight(options.BaseURL, "/")
-	return &Service{store: store, provider: provider, principal: principal, sessions: sessions, audit: sink, aead: aead, options: options, presets: presets, random: rand.Reader}, nil
+	origins := make([]string, 0, len(options.AllowedReturnOrigins))
+	for _, origin := range options.AllowedReturnOrigins {
+		origins = append(origins, strings.TrimRight(strings.TrimSpace(origin), "/"))
+	}
+	options.AllowedReturnOrigins = origins
+	return &Service{store: store, provider: provider, principal: principal, sessions: sessions, audit: sink,
+		secrets: secrets, codes: codes, options: options, presets: presets, random: rand.Reader}, nil
 }
 
 // EnableAccounts turns on account linking and linked-account sign-in.
 func (s *Service) EnableAccounts(deps AccountDeps) error {
-	if deps.Principals == nil || deps.Accounts == nil || deps.Sessions == nil || deps.Verification == nil {
-		return errors.New("oidc: account linking requires principals, accounts, sessions and e-mail verification")
+	if deps.Principals == nil || deps.Accounts == nil || deps.Sessions == nil || deps.Verification == nil || deps.Membership == nil || deps.Reauthentication == nil {
+		return errors.New("oidc: account linking requires principals, accounts, sessions, e-mail verification, membership and reauthentication")
 	}
 	s.accounts = &deps
 	return nil
+}
+
+// EnableGuards turns on rate limits and the tenant status check.
+func (s *Service) EnableGuards(deps GuardDeps) {
+	if deps.PerIP <= 0 {
+		deps.PerIP = 300
+	}
+	if deps.Window <= 0 {
+		deps.Window = 5 * time.Minute
+	}
+	s.guards = deps
 }
 
 // RedirectURI is the IAM-08 callback of the default provider.
@@ -155,6 +212,11 @@ func (s *Service) Configure(ctx context.Context, cmd ConfigureCommand) (*IdPView
 	if cmd.ProviderID == "" {
 		cmd.ProviderID = DefaultProvider
 	}
+	if cmd.ProviderID == DefaultProvider && (cmd.Preset != "" && cmd.Preset != PresetOIDC || cmd.Signup != "" || cmd.DirectoryTenant != "") {
+		// The IAM-08 provider keeps its contract: a generic OIDC IdP whose
+		// signup follows allowedDomains.
+		return nil, ErrInvalidConfig
+	}
 	if cmd.Preset == "" {
 		cmd.Preset = PresetOIDC
 	}
@@ -163,7 +225,7 @@ func (s *Service) Configure(ctx context.Context, cmd ConfigureCommand) (*IdPView
 		cmd.ClientSecret == "" || len(cmd.ClientSecret) > 1024 {
 		return nil, ErrInvalidConfig
 	}
-	issuer := ""
+	issuer, directory := "", ""
 	switch {
 	case cmd.Preset == PresetOIDC:
 		if !s.provider.ValidIssuer(cmd.Issuer) {
@@ -174,7 +236,10 @@ func (s *Service) Configure(ctx context.Context, cmd ConfigureCommand) (*IdPView
 		if !validDirectoryTenant(cmd.DirectoryTenant) {
 			return nil, ErrInvalidConfig
 		}
-		issuer = strings.ReplaceAll(preset.Issuer, "{tenant}", cmd.DirectoryTenant)
+		var err error
+		if issuer, directory, err = s.microsoftIssuer(ctx, preset, cmd.DirectoryTenant); err != nil {
+			return nil, ErrInvalidConfig
+		}
 	case preset.Protocol == ProtocolOIDC:
 		issuer = preset.Issuer
 	default:
@@ -197,48 +262,95 @@ func (s *Service) Configure(ctx context.Context, cmd ConfigureCommand) (*IdPView
 		}
 		domains = append(domains, d)
 	}
-	switch cmd.Signup {
-	case "", SignupOpen, SignupExisting:
-	case SignupDomains:
-		if len(domains) == 0 {
-			return nil, ErrInvalidConfig
-		}
-	default:
+	if !s.validSignup(cmd.Preset, cmd.Signup, domains) {
 		return nil, ErrInvalidConfig
-	}
-	if cmd.Signup == SignupExisting {
-		if _, ok := s.principal.(FederatedLookup); !ok {
-			return nil, ErrInvalidConfig
-		}
 	}
 	if preset.Protocol == ProtocolOIDC {
 		if _, err := s.provider.Metadata(ctx, issuer); err != nil {
 			return nil, ErrInvalidConfig
 		}
 	}
-	sealed, err := s.seal(cmd.TenantID, cmd.ClientSecret)
+	sealed, err := s.seal(s.secrets, cmd.TenantID, cmd.ClientSecret)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	providerID := cmd.ProviderID
+	providerID, presetID := cmd.ProviderID, cmd.Preset
 	if providerID == DefaultProvider {
 		providerID = "" // keep IAM-08 records byte-compatible
 	}
-	preset0 := cmd.Preset
-	if preset0 == PresetOIDC {
-		preset0 = ""
+	if presetID == PresetOIDC {
+		presetID = ""
 	}
 	config := &IdPConfig{
-		TenantID: cmd.TenantID, ProviderID: providerID, Preset: preset0, DirectoryTenant: cmd.DirectoryTenant,
+		TenantID: cmd.TenantID, ProviderID: providerID, Preset: presetID, DirectoryTenant: directory,
 		Issuer: issuer, ClientID: cmd.ClientID, SealedSecret: sealed, AllowedDomains: domains, Signup: cmd.Signup,
 		Scopes: scopes, UpdatedAt: time.Now().UTC(), UpdatedBy: cmd.Actor,
+	}
+	previous, err := s.store.GetProvider(ctx, cmd.TenantID, cmd.ProviderID)
+	if err != nil {
+		return nil, ErrUnavailable
 	}
 	if err := s.store.PutProvider(ctx, config); err != nil {
 		return nil, ErrUnavailable
 	}
-	_ = s.audit.Record(ctx, audit.Event{Action: "oidc.idp.configure", Outcome: audit.OutcomeSuccess, TenantID: cmd.TenantID, Actor: cmd.Actor, Target: cmd.ProviderID, Details: map[string]string{"preset": cmd.Preset}})
+	if previous != nil && (previous.PresetID() != config.PresetID() || previous.Issuer != config.Issuer) {
+		// Another identity provider: identities linked through the old one
+		// must not keep signing in.
+		s.revokeProviderLinks(ctx, cmd.TenantID, cmd.ProviderID, cmd.Actor)
+	}
+	if cmd.ProviderID == DefaultProvider {
+		_ = s.audit.Record(ctx, audit.Event{Action: "oidc.idp.configure", Outcome: audit.OutcomeSuccess, TenantID: cmd.TenantID, Actor: cmd.Actor, Target: issuer})
+	} else {
+		_ = s.audit.Record(ctx, audit.Event{Action: "oidc.idp.configure", Outcome: audit.OutcomeSuccess, TenantID: cmd.TenantID, Actor: cmd.Actor, Target: cmd.ProviderID, Details: map[string]string{"preset": cmd.Preset}})
+	}
 	view := s.view(config)
 	return &view, nil
+}
+
+// validSignup applies docs/iam/11-social-login.md §2.3: social presets never
+// sign up the open internet, e-mail domains are a gate only where the
+// provider proves domain ownership, and domains are never silently ignored.
+func (s *Service) validSignup(presetID, signup string, domains []string) bool {
+	effective := (&IdPConfig{Preset: presetID, Signup: signup, AllowedDomains: domains}).SignupPolicy()
+	switch signup {
+	case "", SignupOpen, SignupDomains, SignupExisting:
+	default:
+		return false
+	}
+	switch effective {
+	case SignupOpen:
+		return !socialPreset(presetID) && len(domains) == 0
+	case SignupDomains:
+		return len(domains) > 0 && presetID != PresetGitHub && presetID != PresetFacebook
+	case SignupExisting:
+		_, ok := s.principal.(FederatedLookup)
+		return ok
+	}
+	return false
+}
+
+// microsoftIssuer returns the GUID issuer of an Entra directory and its
+// GUID. A domain is resolved through its discovery document, which names the
+// directory's GUID issuer.
+func (s *Service) microsoftIssuer(ctx context.Context, preset Preset, directory string) (string, string, error) {
+	prefix, suffix, ok := strings.Cut(preset.Issuer, "{tenant}")
+	if !ok {
+		return "", "", ErrInvalidConfig
+	}
+	if guid := directoryGUID(directory); guid != "" {
+		return prefix + guid + suffix, guid, nil
+	}
+	discovered, err := s.provider.DiscoverIssuer(ctx, prefix+strings.ToLower(directory)+suffix)
+	if err != nil {
+		return "", "", ErrInvalidConfig
+	}
+	middle, hasPrefix := strings.CutPrefix(discovered, prefix)
+	middle, hasSuffix := strings.CutSuffix(middle, suffix)
+	guid := directoryGUID(middle)
+	if !hasPrefix || !hasSuffix || guid == "" {
+		return "", "", ErrInvalidConfig
+	}
+	return prefix + guid + suffix, guid, nil
 }
 
 // Get returns the default provider without its secret.
@@ -280,7 +392,7 @@ func (s *Service) Remove(ctx context.Context, tenantID, actor string) error {
 	return s.RemoveProvider(ctx, tenantID, DefaultProvider, actor)
 }
 
-// RemoveProvider deletes one provider.
+// RemoveProvider deletes one provider and every link made through it.
 func (s *Service) RemoveProvider(ctx context.Context, tenantID, providerID, actor string) error {
 	if !ValidProviderID(providerID) {
 		return ErrNotConfigured
@@ -288,8 +400,23 @@ func (s *Service) RemoveProvider(ctx context.Context, tenantID, providerID, acto
 	if err := s.store.DeleteProvider(ctx, tenantID, providerID); err != nil {
 		return ErrUnavailable
 	}
-	_ = s.audit.Record(ctx, audit.Event{Action: "oidc.idp.remove", Outcome: audit.OutcomeSuccess, TenantID: tenantID, Actor: actor, Target: providerID})
+	s.revokeProviderLinks(ctx, tenantID, providerID, actor)
+	event := audit.Event{Action: "oidc.idp.remove", Outcome: audit.OutcomeSuccess, TenantID: tenantID, Actor: actor}
+	if providerID != DefaultProvider {
+		event.Target = providerID
+	}
+	_ = s.audit.Record(ctx, event)
 	return nil
+}
+
+func (s *Service) revokeProviderLinks(ctx context.Context, tenantID, providerID, actor string) {
+	removed, err := s.store.DeleteProviderLinks(ctx, tenantID, providerID)
+	switch {
+	case err != nil:
+		_ = s.audit.Record(ctx, audit.Event{Action: "federation.links_revoked", Outcome: audit.OutcomeError, TenantID: tenantID, Actor: actor, Target: providerID, Reason: "unavailable"})
+	case removed > 0:
+		_ = s.audit.Record(ctx, audit.Event{Action: "federation.links_revoked", Outcome: audit.OutcomeSuccess, TenantID: tenantID, Actor: actor, Target: providerID})
+	}
 }
 
 func (s *Service) view(config *IdPConfig) IdPView {
@@ -300,7 +427,8 @@ func (s *Service) view(config *IdPConfig) IdPView {
 	}
 }
 
-// LoginRequest starts a login (or a link when LinkUserID is set).
+// LoginRequest starts a login (or a link when LinkUserID is set). Binding is
+// the hash of the browser-binding cookie, required for logins.
 type LoginRequest struct {
 	TenantID     string
 	ProviderID   string
@@ -308,11 +436,13 @@ type LoginRequest struct {
 	Response     string
 	AppChallenge string
 	LinkUserID   string
+	Binding      string
+	ClientIP     string
 }
 
 // BeginLogin returns the default provider's authorization URL (IAM-08).
-func (s *Service) BeginLogin(ctx context.Context, tenantID, returnTo string) (string, error) {
-	return s.Begin(ctx, LoginRequest{TenantID: tenantID, ProviderID: DefaultProvider, ReturnTo: returnTo})
+func (s *Service) BeginLogin(ctx context.Context, tenantID, returnTo, binding string) (string, error) {
+	return s.Begin(ctx, LoginRequest{TenantID: tenantID, ProviderID: DefaultProvider, ReturnTo: returnTo, Binding: binding})
 }
 
 // Begin returns the provider authorization URL.
@@ -323,9 +453,24 @@ func (s *Service) Begin(ctx context.Context, req LoginRequest) (string, error) {
 	if req.Response == "" {
 		req.Response = ResponseCookie
 	}
-	if !s.validReturnTo(req.ReturnTo) || !ValidProviderID(req.ProviderID) || (req.Response != ResponseCookie && req.Response != ResponseCode) ||
-		(req.AppChallenge != "" && !validChallenge(req.AppChallenge)) {
-		return "", ErrDenied
+	if !ValidProviderID(req.ProviderID) || (req.Response != ResponseCookie && req.Response != ResponseCode) {
+		return "", ErrInvalidRequest
+	}
+	returnTo, ok := s.cleanReturnTo(req.ReturnTo, req.Response == ResponseCode)
+	if !ok {
+		return "", ErrInvalidRequest
+	}
+	// Login codes always travel to an app that proves possession (PKCE), and
+	// logins always come back to the browser that started them.
+	if req.Response == ResponseCode && !validChallenge(req.AppChallenge) || req.AppChallenge != "" && !validChallenge(req.AppChallenge) ||
+		req.LinkUserID == "" && req.Binding == "" {
+		return "", ErrInvalidRequest
+	}
+	if err := s.allow(ctx, bucketLoginIP, req.ClientIP); err != nil {
+		return "", err
+	}
+	if err := s.tenantActive(ctx, req.TenantID); err != nil {
+		return "", err
 	}
 	config, err := s.store.GetProvider(ctx, req.TenantID, req.ProviderID)
 	if err != nil {
@@ -350,8 +495,8 @@ func (s *Service) Begin(ctx context.Context, req LoginRequest) (string, error) {
 	if state == "" || nonce == "" || verifier == "" {
 		return "", ErrUnavailable
 	}
-	login := LoginState{TenantID: req.TenantID, ProviderID: req.ProviderID, Nonce: nonce, Verifier: verifier, ReturnTo: req.ReturnTo,
-		Response: req.Response, AppChallenge: req.AppChallenge, LinkUserID: req.LinkUserID}
+	login := LoginState{TenantID: req.TenantID, ProviderID: req.ProviderID, Nonce: nonce, Verifier: verifier, ReturnTo: returnTo,
+		Response: req.Response, AppChallenge: req.AppChallenge, LinkUserID: req.LinkUserID, Binding: req.Binding}
 	if err := s.store.PutState(ctx, state, login, stateTTL); err != nil {
 		return "", ErrUnavailable
 	}
@@ -371,53 +516,79 @@ func (s *Service) Begin(ctx context.Context, req LoginRequest) (string, error) {
 	return authorize + separator + query.Encode(), nil
 }
 
-// Callback completes a default-provider login (IAM-08).
-func (s *Service) Callback(ctx context.Context, tenantID, state, code string) (*LoginResult, error) {
-	return s.ProviderCallback(ctx, tenantID, DefaultProvider, state, code)
+// CallbackRequest is a provider callback. Binding is the hash of the
+// browser-binding cookie the callback arrived with.
+type CallbackRequest struct {
+	TenantID   string
+	ProviderID string
+	State      string
+	Code       string
+	Binding    string
+	ClientIP   string
 }
 
-// ProviderCallback completes a login or a link.
-func (s *Service) ProviderCallback(ctx context.Context, tenantID, providerID, state, code string) (*LoginResult, error) {
-	if state == "" || code == "" {
+// Callback completes a default-provider login (IAM-08).
+func (s *Service) Callback(ctx context.Context, tenantID, state, code, binding string) (*LoginResult, error) {
+	return s.Complete(ctx, CallbackRequest{TenantID: tenantID, ProviderID: DefaultProvider, State: state, Code: code, Binding: binding})
+}
+
+// Complete finishes a login or the provider leg of a link.
+func (s *Service) Complete(ctx context.Context, req CallbackRequest) (*LoginResult, error) {
+	if req.ProviderID == "" {
+		req.ProviderID = DefaultProvider
+	}
+	if req.State == "" || req.Code == "" {
 		return nil, ErrInvalidState
 	}
-	login, err := s.store.ConsumeState(ctx, state)
+	if err := s.allow(ctx, bucketCallbackIP, req.ClientIP); err != nil {
+		return nil, err
+	}
+	login, err := s.store.ConsumeState(ctx, req.State)
 	if err != nil {
 		return nil, err
 	}
 	if login.ProviderID == "" {
 		login.ProviderID = DefaultProvider
 	}
-	if login.TenantID != tenantID || login.ProviderID != providerID {
+	if login.TenantID != req.TenantID || login.ProviderID != req.ProviderID {
 		return nil, ErrInvalidState
 	}
-	config, err := s.store.GetProvider(ctx, tenantID, providerID)
+	if login.LinkUserID == "" && (login.Binding == "" || subtle.ConstantTimeCompare([]byte(login.Binding), []byte(req.Binding)) != 1) {
+		// A login completed in another browser (login CSRF).
+		s.deny(ctx, req.TenantID, req.ProviderID, "browser_mismatch")
+		return nil, ErrInvalidState
+	}
+	if err := s.tenantActive(ctx, req.TenantID); err != nil {
+		return nil, err
+	}
+	config, err := s.store.GetProvider(ctx, req.TenantID, req.ProviderID)
 	if err != nil || config == nil {
 		return nil, ErrNotConfigured
 	}
-	identity, err := s.identify(ctx, config, login, code)
+	identity, err := s.identify(ctx, config, login, req.Code)
 	if err != nil {
 		return nil, err
 	}
+	subject := subjectFor(config, identity.Subject)
+	result := &LoginResult{ReturnTo: login.ReturnTo, Response: login.Response, Provider: config.Provider()}
+	if login.LinkUserID != "" {
+		return s.prepareLink(ctx, config, login, identity, subject, result)
+	}
+	if owner, linkProvider, err := s.store.GetLink(ctx, req.TenantID, subject); err != nil {
+		return nil, ErrUnavailable
+	} else if owner != "" {
+		return s.linkedSession(ctx, config, login, owner, linkProvider, subject, result)
+	}
+	// A tenant-local principal needs an e-mail its provider vouches for.
 	email := strings.ToLower(strings.TrimSpace(identity.Email))
 	if email == "" || !identity.EmailVerified {
-		s.deny(ctx, tenantID, providerID, "email_not_verified")
+		s.deny(ctx, req.TenantID, req.ProviderID, "email_not_verified")
 		return nil, ErrDenied
-	}
-	subject := subjectFor(config, identity.Subject)
-	result := &LoginResult{ReturnTo: login.ReturnTo, Response: login.Response}
-	if login.LinkUserID != "" {
-		return s.link(ctx, config, login, subject, result)
-	}
-	if linked, err := s.store.GetLink(ctx, tenantID, providerID, subject); err != nil {
-		return nil, ErrUnavailable
-	} else if linked != "" {
-		return s.linkedSession(ctx, config, login, linked, result)
 	}
 	switch config.SignupPolicy() {
 	case SignupDomains:
-		if !allowedDomain(email, config.AllowedDomains) {
-			s.deny(ctx, tenantID, providerID, "email_not_allowed")
+		if !s.domainAllowed(config, identity, email) {
+			s.deny(ctx, req.TenantID, req.ProviderID, "email_not_allowed")
 			return nil, ErrDenied
 		}
 	case SignupExisting:
@@ -425,27 +596,47 @@ func (s *Service) ProviderCallback(ctx context.Context, tenantID, providerID, st
 		if !ok {
 			return nil, ErrUnavailable
 		}
-		existing, err := lookup.FindFederated(ctx, tenantID, subject)
+		existing, err := lookup.FindFederated(ctx, req.TenantID, subject)
 		if err != nil {
 			return nil, ErrUnavailable
 		}
 		if existing == nil {
-			s.deny(ctx, tenantID, providerID, "signup_refused")
+			s.deny(ctx, req.TenantID, req.ProviderID, "signup_refused")
+			return nil, ErrDenied
+		}
+	case SignupOpen:
+		if socialPreset(config.PresetID()) {
+			// Stored before the rule existed: never admit the open internet.
+			s.deny(ctx, req.TenantID, req.ProviderID, "signup_refused")
 			return nil, ErrDenied
 		}
 	}
-	user, err := s.principal.ProvisionFederated(ctx, tenantID, subject, email, identity.Name)
+	user, err := s.principal.ProvisionFederated(ctx, req.TenantID, subject, email, identity.Name)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
 	idToken, expiresIn, err := s.sessions.IssueIDTokenWithAMR(user, amrFor(config), "")
 	if err != nil {
-		s.deny(ctx, tenantID, providerID, "session_refused")
+		s.deny(ctx, req.TenantID, req.ProviderID, "session_refused")
 		return nil, ErrDenied
 	}
-	_ = s.audit.Record(ctx, audit.Event{Action: "oidc.login", Outcome: audit.OutcomeSuccess, TenantID: tenantID, Actor: user.Id, Target: providerID})
+	if config.Provider() == DefaultProvider {
+		_ = s.audit.Record(ctx, audit.Event{Action: "oidc.login", Outcome: audit.OutcomeSuccess, TenantID: req.TenantID, Actor: user.Id, Target: config.Issuer})
+	} else {
+		_ = s.audit.Record(ctx, audit.Event{Action: "federation.login", Outcome: audit.OutcomeSuccess, TenantID: req.TenantID, Actor: user.Id, Target: config.Provider()})
+	}
 	result.IDToken, result.ExpiresIn = idToken, expiresIn
 	return s.deliver(ctx, login, result)
+}
+
+// domainAllowed gates signup=domains. For Google only a Workspace account
+// whose hosted domain is allowed qualifies: a consumer Google account can
+// carry a verified corporate address long after its owner left.
+func (s *Service) domainAllowed(config *IdPConfig, identity *Identity, email string) bool {
+	if config.PresetID() == PresetGoogle {
+		return identity.HostedDomain != "" && slices.Contains(config.AllowedDomains, identity.HostedDomain)
+	}
+	return allowedDomain(email, config.AllowedDomains)
 }
 
 func (s *Service) identify(ctx context.Context, config *IdPConfig, login *LoginState, code string) (*Identity, error) {
@@ -453,7 +644,7 @@ func (s *Service) identify(ctx context.Context, config *IdPConfig, login *LoginS
 	if !ok {
 		return nil, ErrUnavailable
 	}
-	secret, err := s.open(config.TenantID, config.SealedSecret)
+	secret, err := s.open(s.secrets, config.TenantID, config.SealedSecret)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -480,59 +671,90 @@ func (s *Service) identify(ctx context.Context, config *IdPConfig, login *LoginS
 		s.deny(ctx, config.TenantID, config.Provider(), "code_exchange_failed")
 		return nil, ErrDenied
 	}
-	claims, err := s.provider.VerifyIDToken(ctx, config.Issuer, config.ClientID, login.Nonce, rawIDToken, s.options.ClockSkew)
+	check := IDTokenCheck{Issuer: config.Issuer, ClientID: config.ClientID, Nonce: login.Nonce, Raw: rawIDToken, Skew: s.options.ClockSkew}
+	if config.PresetID() == PresetGoogle {
+		// Google documents both spellings of its issuer.
+		check.AlsoIssuers = []string{strings.TrimPrefix(strings.TrimPrefix(config.Issuer, "https://"), "http://")}
+	}
+	claims, err := s.provider.VerifyIDTokenFor(ctx, check)
 	if err != nil {
 		s.deny(ctx, config.TenantID, config.Provider(), "id_token_invalid")
 		return nil, ErrDenied
 	}
-	return &Identity{Subject: claims.Subject, Email: claims.Email, EmailVerified: claims.EmailVerified, Name: claims.Name}, nil
+	identity := &Identity{Subject: claims.Subject, Email: claims.Email, EmailVerified: claims.EmailVerified, Name: claims.Name}
+	switch config.PresetID() {
+	case PresetGoogle:
+		identity.HostedDomain = strings.ToLower(strings.TrimSpace(claims.HostedDomain))
+	case PresetMicrosoft:
+		if !strings.EqualFold(claims.TenantID, config.DirectoryTenant) {
+			s.deny(ctx, config.TenantID, config.Provider(), "directory_mismatch")
+			return nil, ErrDenied
+		}
+		// Entra emits no email_verified. The provider is pinned to one
+		// directory whose administrators vouch for its addresses; xms_edov
+		// (when requested) false marks an address in a domain the directory
+		// does not own. preferred_username and upn are never used.
+		owner := claims.EmailDomainOwnerVerified
+		identity.EmailVerified = claims.Email != "" && (owner == nil || *owner)
+	}
+	return identity, nil
 }
 
-// link binds the identity to the account that started the link flow.
-func (s *Service) link(ctx context.Context, config *IdPConfig, login *LoginState, subject string, result *LoginResult) (*LoginResult, error) {
+// prepareLink parks a completed provider round trip until the account holder
+// confirms it with their own session (§2.4): a link started or finished by
+// someone else is never written.
+func (s *Service) prepareLink(ctx context.Context, config *IdPConfig, login *LoginState, identity *Identity, subject string, result *LoginResult) (*LoginResult, error) {
 	if s.accounts == nil {
 		return nil, ErrLinkNotAllowed
 	}
-	user, err := s.accounts.Accounts.FindAccountByID(ctx, login.LinkUserID)
-	if err != nil || !linkable(user) {
+	if !linkablePreset(config.PresetID()) || identity.HostedDomain != "" {
+		s.deny(ctx, config.TenantID, config.Provider(), "managed_identity")
 		return nil, ErrLinkNotAllowed
 	}
-	if lookup, ok := s.principal.(FederatedLookup); ok {
-		if existing, err := lookup.FindFederated(ctx, config.TenantID, subject); err != nil {
-			return nil, ErrUnavailable
-		} else if existing != nil {
-			s.deny(ctx, config.TenantID, config.Provider(), "link_conflict")
-			return nil, ErrLinkConflict
-		}
-	}
-	created, err := s.store.PutLink(ctx, LinkedIdentity{TenantID: config.TenantID, Provider: config.Provider(), Subject: subject}, user.Id)
-	if err != nil {
+	code := s.token()
+	if code == "" {
 		return nil, ErrUnavailable
 	}
-	if !created {
-		if owner, _ := s.store.GetLink(ctx, config.TenantID, config.Provider(), subject); owner != user.Id {
-			s.deny(ctx, config.TenantID, config.Provider(), "link_conflict")
-			return nil, ErrLinkConflict
-		}
+	pending := PendingLink{TenantID: config.TenantID, Provider: config.Provider(), Subject: subject, UserID: login.LinkUserID}
+	if err := s.store.PutPendingLink(ctx, code, pending, linkCodeTTL); err != nil {
+		return nil, ErrUnavailable
 	}
-	_ = s.audit.Record(ctx, audit.Event{Action: "federation.link", Outcome: audit.OutcomeSuccess, TenantID: config.TenantID, Actor: user.Id, Target: config.Provider()})
-	result.Linked = config.Provider()
+	result.LinkCode = code
 	return result, nil
 }
 
 // linkedSession signs in the password account an identity is linked to,
 // never skipping its second factor.
-func (s *Service) linkedSession(ctx context.Context, config *IdPConfig, login *LoginState, userID string, result *LoginResult) (*LoginResult, error) {
+func (s *Service) linkedSession(ctx context.Context, config *IdPConfig, login *LoginState, userID, linkProvider, subject string, result *LoginResult) (*LoginResult, error) {
 	if s.accounts == nil {
 		return nil, ErrUnavailable
 	}
+	tenantID := config.TenantID
 	user, err := s.accounts.Accounts.FindAccountByID(ctx, userID)
-	if err != nil || user == nil || user.Status != domain.UserStatusActive {
-		s.deny(ctx, config.TenantID, config.Provider(), "linked_account_inactive")
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	if user == nil {
+		// The account is gone: free the identity for a new link.
+		_, _ = s.store.DeleteLink(ctx, LinkedIdentity{TenantID: tenantID, Provider: linkProvider, Subject: subject}, userID)
+		s.deny(ctx, tenantID, config.Provider(), "linked_account_missing")
 		return nil, ErrDenied
 	}
+	if user.Status != domain.UserStatusActive {
+		s.deny(ctx, tenantID, config.Provider(), "linked_account_inactive")
+		return nil, ErrDenied
+	}
+	member, err := s.accounts.Membership.HasTenantAccess(ctx, user.Id, tenantID)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	if !member {
+		s.deny(ctx, tenantID, config.Provider(), "not_a_member")
+		return nil, ErrDenied
+	}
+	amr := amrFor(config)
 	if s.accounts.SecondFactor != nil {
-		challenge, err := s.accounts.SecondFactor.BeginSignIn(ctx, user)
+		challenge, err := s.accounts.SecondFactor.BeginSignInAfter(ctx, user, amr)
 		if err != nil {
 			return nil, ErrUnavailable
 		}
@@ -541,13 +763,14 @@ func (s *Service) linkedSession(ctx context.Context, config *IdPConfig, login *L
 			return result, nil
 		}
 	}
-	session, err := s.accounts.Sessions.IssueMFASession(ctx, user.Id, user.TokenVersion, amrFor(config))
+	session, err := s.accounts.Sessions.IssueMFASession(ctx, user.Id, user.TokenVersion, amr)
 	if err != nil {
-		s.deny(ctx, config.TenantID, config.Provider(), "session_refused")
+		s.deny(ctx, tenantID, config.Provider(), "session_refused")
 		return nil, ErrDenied
 	}
-	_ = s.audit.Record(ctx, audit.Event{Action: "federation.login", Outcome: audit.OutcomeSuccess, TenantID: config.TenantID, Actor: user.Id, Target: config.Provider()})
-	result.IDToken, result.ExpiresIn, result.RefreshToken = session.IdToken, session.ExpiresIn, session.RefreshToken
+	_ = s.audit.Record(ctx, audit.Event{Action: "federation.login", Outcome: audit.OutcomeSuccess, TenantID: tenantID, Actor: user.Id, Target: config.Provider()})
+	result.IDToken, result.ExpiresIn = session.IdToken, session.ExpiresIn
+	result.RefreshToken, result.RefreshExpiresIn = session.RefreshToken, session.RefreshExpiresIn
 	return s.deliver(ctx, login, result)
 }
 
@@ -557,11 +780,12 @@ func (s *Service) deliver(ctx context.Context, login *LoginState, result *LoginR
 		return result, nil
 	}
 	code := s.token()
-	payload, err := json.Marshal(loginCodePayload{Tokens: SessionTokens{IDToken: result.IDToken, ExpiresIn: result.ExpiresIn, RefreshToken: result.RefreshToken}, Challenge: login.AppChallenge})
+	payload, err := json.Marshal(loginCodePayload{Tokens: SessionTokens{IDToken: result.IDToken, ExpiresIn: result.ExpiresIn,
+		RefreshToken: result.RefreshToken, RefreshExpiresIn: result.RefreshExpiresIn}, Challenge: login.AppChallenge})
 	if err != nil || code == "" {
 		return nil, ErrUnavailable
 	}
-	sealed, err := s.seal(loginCodeAAD, string(payload))
+	sealed, err := s.seal(s.codes, loginCodeAAD, string(payload))
 	if err != nil {
 		return nil, ErrUnavailable
 	}
@@ -575,12 +799,17 @@ func (s *Service) deliver(ctx context.Context, login *LoginState, result *LoginR
 
 type loginCodePayload struct {
 	Tokens    SessionTokens `json:"tokens"`
-	Challenge string        `json:"challenge,omitempty"`
+	Challenge string        `json:"challenge"`
 }
 
 // RedeemLoginCode exchanges a single-use login code for the session tokens.
-func (s *Service) RedeemLoginCode(ctx context.Context, code, verifier string) (*SessionTokens, error) {
-	if strings.TrimSpace(code) == "" {
+// Every code is bound to the PKCE challenge of the app that started the
+// login; the verifier is always required.
+func (s *Service) RedeemLoginCode(ctx context.Context, code, verifier, clientIP string) (*SessionTokens, error) {
+	if err := s.allow(ctx, bucketRedeemIP, clientIP); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(code) == "" || verifier == "" {
 		return nil, ErrInvalidLoginCode
 	}
 	sealed, err := s.store.ConsumeLoginCode(ctx, code)
@@ -590,25 +819,85 @@ func (s *Service) RedeemLoginCode(ctx context.Context, code, verifier string) (*
 	if sealed == nil {
 		return nil, ErrInvalidLoginCode
 	}
-	plain, err := s.open(loginCodeAAD, sealed)
+	plain, err := s.open(s.codes, loginCodeAAD, sealed)
 	if err != nil {
 		return nil, ErrInvalidLoginCode
 	}
 	var payload loginCodePayload
-	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
+	if err := json.Unmarshal([]byte(plain), &payload); err != nil || payload.Challenge == "" {
 		return nil, ErrInvalidLoginCode
 	}
-	if payload.Challenge != "" {
-		digest := sha256.Sum256([]byte(verifier))
-		if subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(digest[:])), []byte(payload.Challenge)) != 1 {
-			return nil, ErrInvalidLoginCode
-		}
+	digest := sha256.Sum256([]byte(verifier))
+	if subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(digest[:])), []byte(payload.Challenge)) != 1 {
+		return nil, ErrInvalidLoginCode
 	}
 	return &payload.Tokens, nil
 }
 
-// BeginLink starts linking an identity of (tenant, provider) to the caller.
-func (s *Service) BeginLink(ctx context.Context, idToken, tenantID, providerID, returnTo string) (string, error) {
+// LinkRequest starts linking an identity of (tenant, provider) to the
+// caller's account.
+type LinkRequest struct {
+	IDToken    string
+	Password   string
+	TenantID   string
+	ProviderID string
+	ReturnTo   string
+	ClientIP   string
+}
+
+// BeginLink checks the caller (an active password account with a verified
+// e-mail, a member of the tenant, who re-enters the password) and returns the
+// provider authorization URL.
+func (s *Service) BeginLink(ctx context.Context, req LinkRequest) (string, error) {
+	if s.accounts == nil {
+		return "", ErrLinkNotAllowed
+	}
+	user, err := s.accounts.Principals.FromIDToken(ctx, req.IDToken)
+	if err != nil || user == nil {
+		return "", ErrUnauthenticated
+	}
+	if !linkable(user) {
+		return "", ErrLinkNotAllowed
+	}
+	if err := s.accounts.Reauthentication.ReauthenticatePassword(ctx, user, req.Password, req.ClientIP); err != nil {
+		switch {
+		case errors.Is(err, domain.ErrRateLimited):
+			return "", ErrRateLimited
+		case errors.Is(err, domain.ErrInvalidCreds):
+			return "", ErrInvalidCredentials
+		}
+		return "", ErrUnavailable
+	}
+	verified, err := s.accounts.Verification.EmailVerified(ctx, user)
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	member, err := s.accounts.Membership.HasTenantAccess(ctx, user.Id, req.TenantID)
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	if !verified || !member {
+		return "", ErrLinkNotAllowed
+	}
+	if !ValidProviderID(req.ProviderID) {
+		return "", ErrNotConfigured
+	}
+	config, err := s.store.GetProvider(ctx, req.TenantID, req.ProviderID)
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	if config == nil {
+		return "", ErrNotConfigured
+	}
+	if !linkablePreset(config.PresetID()) {
+		return "", ErrLinkNotAllowed
+	}
+	return s.Begin(ctx, LoginRequest{TenantID: req.TenantID, ProviderID: req.ProviderID, ReturnTo: req.ReturnTo, LinkUserID: user.Id, ClientIP: req.ClientIP})
+}
+
+// ConfirmLink writes a pending link when the caller is the account that
+// started it, and returns the provider id.
+func (s *Service) ConfirmLink(ctx context.Context, idToken, linkCode string) (string, error) {
 	if s.accounts == nil {
 		return "", ErrLinkNotAllowed
 	}
@@ -616,17 +905,54 @@ func (s *Service) BeginLink(ctx context.Context, idToken, tenantID, providerID, 
 	if err != nil || user == nil {
 		return "", ErrUnauthenticated
 	}
-	if !linkable(user) {
-		return "", ErrLinkNotAllowed
+	if strings.TrimSpace(linkCode) == "" {
+		return "", ErrInvalidLinkCode
 	}
-	verified, err := s.accounts.Verification.EmailVerified(ctx, user)
+	pending, err := s.store.ConsumePendingLink(ctx, linkCode)
 	if err != nil {
 		return "", ErrUnavailable
 	}
-	if !verified {
+	if pending == nil {
+		return "", ErrInvalidLinkCode
+	}
+	if pending.UserID != user.Id {
+		s.deny(ctx, pending.TenantID, pending.Provider, "link_confirm_mismatch")
 		return "", ErrLinkNotAllowed
 	}
-	return s.Begin(ctx, LoginRequest{TenantID: tenantID, ProviderID: providerID, ReturnTo: returnTo, LinkUserID: user.Id})
+	if !linkable(user) {
+		return "", ErrLinkNotAllowed
+	}
+	if member, err := s.accounts.Membership.HasTenantAccess(ctx, user.Id, pending.TenantID); err != nil {
+		return "", ErrUnavailable
+	} else if !member {
+		return "", ErrLinkNotAllowed
+	}
+	if lookup, ok := s.principal.(FederatedLookup); ok {
+		// An identity provisioned as its own tenant principal stays with it.
+		if existing, err := lookup.FindFederated(ctx, pending.TenantID, pending.Subject); err != nil {
+			return "", ErrUnavailable
+		} else if existing != nil {
+			s.deny(ctx, pending.TenantID, pending.Provider, "link_conflict")
+			return "", ErrLinkConflict
+		}
+	}
+	owner, created, err := s.store.PutLink(ctx, LinkedIdentity{TenantID: pending.TenantID, Provider: pending.Provider, Subject: pending.Subject}, user.Id)
+	if err != nil {
+		return "", ErrUnavailable
+	}
+	if !created && owner != user.Id {
+		s.deny(ctx, pending.TenantID, pending.Provider, "link_conflict")
+		return "", ErrLinkConflict
+	}
+	_ = s.audit.Record(ctx, audit.Event{Action: "federation.link", Outcome: audit.OutcomeSuccess, TenantID: pending.TenantID, Actor: user.Id, Target: pending.Provider})
+	if s.accounts.Notifier != nil {
+		event := notify.Event{EventID: uuid.NewString(), Type: notify.TypeFederationLinked, OccurredAt: time.Now().UTC(),
+			TenantID: pending.TenantID, UserID: user.Id, Email: user.Email, Provider: pending.Provider}
+		if err := s.accounts.Notifier.Publish(ctx, event); err != nil {
+			_ = s.audit.Record(ctx, audit.Event{Action: "notification.publish", Outcome: audit.OutcomeError, TenantID: pending.TenantID, Target: user.Id, Reason: notify.TypeFederationLinked})
+		}
+	}
+	return pending.Provider, nil
 }
 
 // ListLinks returns the caller's linked identities.
@@ -644,11 +970,17 @@ func (s *Service) ListLinks(ctx context.Context, idToken string) ([]LinkedIdenti
 // Unlink removes the caller's identities of (tenant, provider). The password
 // stays, so the account always keeps a sign-in method.
 func (s *Service) Unlink(ctx context.Context, idToken, tenantID, providerID string) (int, error) {
-	links, err := s.ListLinks(ctx, idToken)
+	if s.accounts == nil {
+		return 0, ErrLinkNotAllowed
+	}
+	user, err := s.accounts.Principals.FromIDToken(ctx, idToken)
+	if err != nil || user == nil {
+		return 0, ErrUnauthenticated
+	}
+	links, err := s.store.ListLinks(ctx, user.Id)
 	if err != nil {
 		return 0, err
 	}
-	user, _ := s.accounts.Principals.FromIDToken(ctx, idToken)
 	removed := 0
 	for _, link := range links {
 		if link.TenantID == tenantID && link.Provider == providerID {
@@ -661,6 +993,19 @@ func (s *Service) Unlink(ctx context.Context, idToken, tenantID, providerID stri
 	}
 	if removed > 0 {
 		_ = s.audit.Record(ctx, audit.Event{Action: "federation.unlink", Outcome: audit.OutcomeSuccess, TenantID: tenantID, Actor: user.Id, Target: providerID})
+	}
+	return removed, nil
+}
+
+// RevokeAfterRecovery removes every linked identity of a recovered account
+// (IAM-10): whoever took the account over may have linked their own.
+func (s *Service) RevokeAfterRecovery(ctx context.Context, userID string) (int, error) {
+	removed, err := s.store.DeleteUserLinks(ctx, userID)
+	if err != nil {
+		return removed, ErrUnavailable
+	}
+	if removed > 0 {
+		_ = s.audit.Record(ctx, audit.Event{Action: "federation.unlink", Outcome: audit.OutcomeSuccess, Actor: userID, Target: userID, Reason: "account_recovered"})
 	}
 	return removed, nil
 }
@@ -698,18 +1043,88 @@ func allowedDomain(email string, domains []string) bool {
 	return slices.Contains(domains, domainPart)
 }
 
-func (s *Service) validReturnTo(returnTo string) bool {
-	if returnTo == "" {
-		return true
+// cleanReturnTo returns the canonical redirect target, or false. Relative
+// targets are same-origin paths; absolute targets (required for login codes)
+// must be on an allowed origin. Bytes outside printable ASCII, backslashes and
+// fragments are refused: browsers strip tabs and newlines, so "/\t/evil"
+// would otherwise leave the origin, and Go's redirect does not normalize a
+// target it cannot parse.
+func (s *Service) cleanReturnTo(raw string, absolute bool) (string, bool) {
+	if raw == "" {
+		return "", !absolute
 	}
-	if strings.HasPrefix(returnTo, "/") && !strings.HasPrefix(returnTo, "//") && !strings.ContainsAny(returnTo, "\\\r\n") {
-		return true
+	for i := 0; i < len(raw); i++ {
+		if c := raw[i]; c <= 0x20 || c >= 0x7f || c == '\\' || c == '#' {
+			return "", false
+		}
 	}
-	u, err := url.Parse(returnTo)
-	if err != nil || u.Scheme != "https" || u.User != nil {
-		return false
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Fragment != "" || u.Opaque != "" {
+		return "", false
 	}
-	return slices.Contains(s.options.AllowedReturnOrigins, u.Scheme+"://"+u.Host)
+	if u.Scheme == "" && u.Host == "" {
+		if absolute || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(u.Path, "//") {
+			return "", false
+		}
+		return u.String(), true
+	}
+	if u.Host == "" || (u.Scheme != "https" && !(u.Scheme == "http" && loopbackHost(u.Hostname()))) {
+		return "", false
+	}
+	if !slices.Contains(s.options.AllowedReturnOrigins, u.Scheme+"://"+u.Host) {
+		return "", false
+	}
+	return u.String(), true
+}
+
+func loopbackHost(host string) bool { return host == "localhost" || host == "127.0.0.1" }
+
+func (s *Service) allow(ctx context.Context, bucket, clientIP string) error {
+	if s.guards.Limiter == nil {
+		return nil
+	}
+	subject := clientBucket(clientIP)
+	if subject == "" {
+		subject = "unknown"
+	}
+	ok, err := s.guards.Limiter.AllowAuthenticationAttempt(ctx, bucket, subject, s.guards.PerIP, s.guards.Window)
+	if err != nil {
+		return ErrUnavailable
+	}
+	if !ok {
+		return ErrRateLimited
+	}
+	return nil
+}
+
+// clientBucket groups IPv6 clients by /64, the usual allocation to one host.
+func clientBucket(raw string) string {
+	raw = strings.TrimSpace(raw)
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if prefix, err := addr.Prefix(64); err == nil {
+			return prefix.String()
+		}
+	}
+	return addr.String()
+}
+
+func (s *Service) tenantActive(ctx context.Context, tenantID string) error {
+	if s.guards.Tenants == nil {
+		return nil
+	}
+	active, err := s.guards.Tenants.TenantActive(ctx, tenantID)
+	if err != nil {
+		return ErrUnavailable
+	}
+	if !active {
+		return ErrNotConfigured
+	}
+	return nil
 }
 
 func (s *Service) token() string {
@@ -720,23 +1135,32 @@ func (s *Service) token() string {
 	return base64.RawURLEncoding.EncodeToString(raw)
 }
 
-func (s *Service) seal(tenantID, secret string) ([]byte, error) {
-	nonce := make([]byte, s.aead.NonceSize())
+func (s *Service) seal(aead cipher.AEAD, aad, secret string) ([]byte, error) {
+	nonce := make([]byte, aead.NonceSize())
 	if _, err := io.ReadFull(s.random, nonce); err != nil {
 		return nil, err
 	}
-	return s.aead.Seal(nonce, nonce, []byte(secret), []byte(tenantID)), nil
+	return aead.Seal(nonce, nonce, []byte(secret), []byte(aad)), nil
 }
 
-func (s *Service) open(tenantID string, sealed []byte) (string, error) {
-	size := s.aead.NonceSize()
+func (s *Service) open(aead cipher.AEAD, aad string, sealed []byte) (string, error) {
+	size := aead.NonceSize()
 	if len(sealed) <= size {
-		return "", errors.New("oidc: malformed sealed secret")
+		return "", errors.New("oidc: malformed sealed value")
 	}
-	plain, err := s.aead.Open(nil, sealed[:size], sealed[size:], []byte(tenantID))
+	plain, err := aead.Open(nil, sealed[:size], sealed[size:], []byte(aad))
 	return string(plain), err
 }
 
+// deny audits a refused federation step. The IAM-08 provider keeps its
+// original action and reasons.
 func (s *Service) deny(ctx context.Context, tenantID, providerID, reason string) {
+	if providerID == DefaultProvider {
+		if reason == "email_not_verified" {
+			reason = "email_not_allowed"
+		}
+		_ = s.audit.Record(ctx, audit.Event{Action: "oidc.login", Outcome: audit.OutcomeDenied, TenantID: tenantID, Reason: reason})
+		return
+	}
 	_ = s.audit.Record(ctx, audit.Event{Action: "federation.denied", Outcome: audit.OutcomeDenied, TenantID: tenantID, Target: providerID, Reason: reason})
 }

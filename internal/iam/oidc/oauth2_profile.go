@@ -71,8 +71,10 @@ func (p *ProviderClient) FetchProfile(ctx context.Context, preset Preset, access
 		if err := p.bearerJSON(ctx, preset.ProfileURL, accessToken, &me); err != nil || me.ID == "" {
 			return nil, errors.New("oidc: facebook profile unavailable")
 		}
-		// Graph returns only confirmed addresses.
-		return &Identity{Subject: me.ID, Email: me.Email, EmailVerified: me.Email != "", Name: me.Name}, nil
+		// Graph does not attest that the address was verified, so it never
+		// counts as verified: Facebook identities only sign in to accounts
+		// they were explicitly linked to (docs/iam/11-social-login.md §2.2).
+		return &Identity{Subject: me.ID, Email: me.Email, EmailVerified: false, Name: me.Name}, nil
 	case PresetGitHub:
 		var user struct {
 			ID    int64  `json:"id"`

@@ -12,15 +12,19 @@ import (
 
 // Errors returned by the use cases.
 var (
-	ErrNotConfigured    = errors.New("oidc federation is not configured for this tenant")
-	ErrInvalidState     = errors.New("invalid or expired oidc login state")
-	ErrInvalidConfig    = errors.New("invalid oidc identity provider configuration")
-	ErrDenied           = errors.New("oidc identity is not allowed for this tenant")
-	ErrUnavailable      = errors.New("oidc identity provider unavailable")
-	ErrLinkNotAllowed   = errors.New("account linking requires an active password account with a verified e-mail")
-	ErrLinkConflict     = errors.New("this identity is already linked to another account")
-	ErrInvalidLoginCode = errors.New("invalid or expired login code")
-	ErrUnauthenticated  = errors.New("invalid token")
+	ErrNotConfigured      = errors.New("oidc federation is not configured for this tenant")
+	ErrInvalidState       = errors.New("invalid or expired oidc login state")
+	ErrInvalidConfig      = errors.New("invalid oidc identity provider configuration")
+	ErrInvalidRequest     = errors.New("invalid federation request")
+	ErrDenied             = errors.New("oidc identity is not allowed for this tenant")
+	ErrUnavailable        = errors.New("oidc identity provider unavailable")
+	ErrRateLimited        = errors.New("too many requests")
+	ErrLinkNotAllowed     = errors.New("account linking is not allowed for this account or provider")
+	ErrLinkConflict       = errors.New("this identity is already linked to another account")
+	ErrInvalidLoginCode   = errors.New("invalid or expired login code")
+	ErrInvalidLinkCode    = errors.New("invalid or expired link code")
+	ErrInvalidCredentials = errors.New("invalid credentials")
+	ErrUnauthenticated    = errors.New("invalid token")
 )
 
 // DefaultProvider is the IAM-08 single-IdP configuration of a tenant.
@@ -76,14 +80,17 @@ func (c *IdPConfig) PresetID() string {
 	return c.Preset
 }
 
-// SignupPolicy returns the effective policy; IAM-08 records keep their
-// behaviour (domains when set, otherwise open).
+// SignupPolicy returns the effective policy. IAM-08 records keep their
+// behaviour (domains when set, otherwise open); social presets default to
+// existing (docs/iam/11-social-login.md §2.3).
 func (c *IdPConfig) SignupPolicy() string {
 	switch {
 	case c.Signup != "":
 		return c.Signup
 	case len(c.AllowedDomains) > 0:
 		return SignupDomains
+	case socialPreset(c.PresetID()):
+		return SignupExisting
 	default:
 		return SignupOpen
 	}
@@ -106,6 +113,9 @@ type IdPView struct {
 }
 
 // LoginState is the single-use continuation between login and callback.
+// Binding is the hash of the browser-binding cookie set at login; a callback
+// from another browser is refused. Link flows are bound by their
+// confirmation step instead.
 type LoginState struct {
 	TenantID     string `json:"tenantId"`
 	ProviderID   string `json:"providerId,omitempty"`
@@ -115,14 +125,18 @@ type LoginState struct {
 	Response     string `json:"response,omitempty"`
 	AppChallenge string `json:"appChallenge,omitempty"`
 	LinkUserID   string `json:"linkUserId,omitempty"`
+	Binding      string `json:"binding,omitempty"`
 }
 
 // Identity is a verified external identity, whatever the protocol.
+// EmailVerified means the provider vouches for Email; HostedDomain is the
+// Google Workspace domain (hd) of a managed account.
 type Identity struct {
 	Subject       string
 	Email         string
 	EmailVerified bool
 	Name          string
+	HostedDomain  string
 }
 
 // LinkedIdentity is one identity attached to an account.
@@ -132,18 +146,29 @@ type LinkedIdentity struct {
 	Subject  string `json:"subject"`
 }
 
+// PendingLink is a completed provider round trip that waits for the account
+// holder to confirm it (docs/iam/11-social-login.md §2.4).
+type PendingLink struct {
+	TenantID string `json:"tenantId"`
+	Provider string `json:"provider"`
+	Subject  string `json:"subject"`
+	UserID   string `json:"userId"`
+}
+
 // LoginResult is a completed callback. Exactly one outcome is set: a session
 // (IDToken, optionally delivered through LoginCode), a pending second factor
-// (MFA) or a new link (Linked).
+// (MFA) or a link waiting for confirmation (LinkCode).
 type LoginResult struct {
-	IDToken      string
-	ExpiresIn    int
-	RefreshToken string
-	ReturnTo     string
-	Response     string
-	LoginCode    string
-	Linked       string
-	MFA          *domain.MFAChallengeError
+	IDToken          string
+	ExpiresIn        int
+	RefreshToken     string
+	RefreshExpiresIn int
+	ReturnTo         string
+	Response         string
+	LoginCode        string
+	LinkCode         string
+	Provider         string
+	MFA              *domain.MFAChallengeError
 }
 
 // SessionTokens is what a login code redeems for.

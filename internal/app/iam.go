@@ -58,6 +58,8 @@ type iamDependencies struct {
 	credentialGuard *credential.Guard
 	// notifications overrides the configured publisher (tests only).
 	notifications notify.Publisher
+	// tenants answers tenant status for federation (optional).
+	tenants repository.TenantRepository
 	// recoveryReady receives the recovery service (tests only: Drain).
 	recoveryReady func(*recovery.Service)
 	// emailObserver is bound to the verification store by account recovery.
@@ -256,6 +258,21 @@ func (g *lazyMFAGate) BeginSignIn(ctx context.Context, user *domain.User) (*doma
 		return nil, errors.New("mfa gate is not bound")
 	}
 	return g.target.BeginSignIn(ctx, user)
+}
+
+// BeginSignInAfter starts the second factor after a non-password first
+// factor, so the resulting session's amr names that factor.
+func (g *lazyMFAGate) BeginSignInAfter(ctx context.Context, user *domain.User, firstFactor []string) (*domain.MFAChallengeError, error) {
+	if g == nil || g.target == nil {
+		return nil, errors.New("mfa gate is not bound")
+	}
+	after, ok := g.target.(interface {
+		BeginSignInAfter(context.Context, *domain.User, []string) (*domain.MFAChallengeError, error)
+	})
+	if !ok {
+		return nil, errors.New("mfa gate cannot record the first factor")
+	}
+	return after.BeginSignInAfter(ctx, user, firstFactor)
 }
 
 // mfaGateOption returns the UserService option for an enabled MFA feature.
@@ -626,11 +643,20 @@ func setupOIDC(engine *gin.Engine, cfg *config.Config, deps iamDependencies) err
 	if err != nil {
 		return err
 	}
-	handler := oidc.NewHandler(svc, oidc.CookieOptions{Name: cfg.IAM.OIDC.CookieName, Domain: cfg.IAM.OIDC.CookieDomain}, controllers.CurrentAdminSubject)
-	engine.GET("/oidc/:tenantId/login", handler.Login)
-	engine.GET("/oidc/:tenantId/callback", handler.Callback)
-	engine.GET("/federation/:tenantId/:provider/login", handler.ProviderLogin)
-	engine.GET("/federation/:tenantId/:provider/callback", handler.ProviderCallback)
+	guards := oidc.GuardDeps{}
+	if deps.limiter != nil {
+		guards.Limiter = deps.limiter
+	}
+	if deps.tenants != nil {
+		guards.Tenants = activeTenants{tenants: deps.tenants}
+	}
+	svc.EnableGuards(guards)
+	handler := oidc.NewHandler(svc, oidc.CookieOptions{Name: cfg.IAM.OIDC.CookieName, Domain: cfg.IAM.OIDC.CookieDomain}, controllers.CurrentAdminSubject, deps.clientIP)
+	tenantPath := canonicalTenantParam()
+	engine.GET("/oidc/:tenantId/login", tenantPath, handler.Login)
+	engine.GET("/oidc/:tenantId/callback", tenantPath, handler.Callback)
+	engine.GET("/federation/:tenantId/:provider/login", tenantPath, handler.ProviderLogin)
+	engine.GET("/federation/:tenantId/:provider/callback", tenantPath, handler.ProviderCallback)
 	if err := enableFederatedAccounts(svc, cfg, deps); err != nil {
 		return err
 	}

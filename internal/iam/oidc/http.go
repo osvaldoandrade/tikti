@@ -1,12 +1,25 @@
 package oidc
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+
+	"github.com/osvaldoandrade/tikti/pkg/domain"
+)
+
+// BindingCookie ties a login to the browser that started it. The __Host-
+// prefix pins it to this origin (Secure, Path=/, no Domain).
+const (
+	BindingCookie     = "__Host-tikti_fed"
+	bindingCookieLife = 600
 )
 
 // CookieOptions configures session delivery.
@@ -20,27 +33,70 @@ type ActorResolver func(*gin.Context) (string, bool)
 
 // Handler is the Gin delivery adapter.
 type Handler struct {
-	svc    *Service
-	cookie CookieOptions
-	actor  ActorResolver
+	svc      *Service
+	cookie   CookieOptions
+	actor    ActorResolver
+	clientIP func(*gin.Context) string
 }
 
-// NewHandler builds the delivery adapter.
-func NewHandler(svc *Service, cookie CookieOptions, actor ActorResolver) *Handler {
+// NewHandler builds the delivery adapter. clientIP may be nil.
+func NewHandler(svc *Service, cookie CookieOptions, actor ActorResolver, clientIP func(*gin.Context) string) *Handler {
 	if cookie.Name == "" {
 		cookie.Name = "tikti_idt"
 	}
-	return &Handler{svc: svc, cookie: cookie, actor: actor}
+	if clientIP == nil {
+		clientIP = func(c *gin.Context) string { return c.ClientIP() }
+	}
+	return &Handler{svc: svc, cookie: cookie, actor: actor, clientIP: clientIP}
+}
+
+func bindingHash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func validBinding(raw string) bool {
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	return err == nil && len(decoded) == 32
+}
+
+// bindBrowser returns the hash of this browser's binding secret and sets
+// the cookie when the browser has none. Concurrent logins in one browser
+// share the secret.
+func (h *Handler) bindBrowser(c *gin.Context) string {
+	if raw, err := c.Cookie(BindingCookie); err == nil && validBinding(raw) {
+		return bindingHash(raw)
+	}
+	secret := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, secret); err != nil {
+		return ""
+	}
+	raw := base64.RawURLEncoding.EncodeToString(secret)
+	// #nosec G124 -- the binding cookie is always Secure, HttpOnly and Lax.
+	http.SetCookie(c.Writer, &http.Cookie{Name: BindingCookie, Value: raw, Path: "/", Secure: true, HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, MaxAge: bindingCookieLife})
+	return bindingHash(raw)
+}
+
+func browserBinding(c *gin.Context) string {
+	raw, err := c.Cookie(BindingCookie)
+	if err != nil || !validBinding(raw) {
+		return ""
+	}
+	return bindingHash(raw)
 }
 
 // Login handles GET /oidc/:tenantId/login.
 func (h *Handler) Login(c *gin.Context) {
-	target, err := h.svc.BeginLogin(c.Request.Context(), c.Param("tenantId"), c.Query("returnTo"))
+	c.Header("Cache-Control", "no-store")
+	target, err := h.svc.Begin(c.Request.Context(), LoginRequest{
+		TenantID: c.Param("tenantId"), ProviderID: DefaultProvider, ReturnTo: c.Query("returnTo"),
+		Binding: h.bindBrowser(c), ClientIP: h.clientIP(c),
+	})
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	c.Header("Cache-Control", "no-store")
 	c.Redirect(http.StatusFound, target)
 }
 
@@ -49,32 +105,47 @@ func (h *Handler) Callback(c *gin.Context) {
 	h.finish(c, DefaultProvider)
 }
 
-// ProviderLogin handles GET /federation/:tenantId/:provider/login.
+// ProviderLogin handles GET /federation/:tenantId/:provider/login. The IAM-08
+// provider is reachable only through its own routes.
 func (h *Handler) ProviderLogin(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	if c.Param("provider") == DefaultProvider {
+		writeError(c, ErrNotConfigured)
+		return
+	}
 	target, err := h.svc.Begin(c.Request.Context(), LoginRequest{
 		TenantID: c.Param("tenantId"), ProviderID: c.Param("provider"), ReturnTo: c.Query("returnTo"),
 		Response: c.Query("response"), AppChallenge: c.Query("code_challenge"),
+		Binding: h.bindBrowser(c), ClientIP: h.clientIP(c),
 	})
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-	c.Header("Cache-Control", "no-store")
 	c.Redirect(http.StatusFound, target)
 }
 
 // ProviderCallback handles GET /federation/:tenantId/:provider/callback.
 func (h *Handler) ProviderCallback(c *gin.Context) {
+	if c.Param("provider") == DefaultProvider {
+		c.Header("Cache-Control", "no-store")
+		writeError(c, ErrNotConfigured)
+		return
+	}
 	h.finish(c, c.Param("provider"))
 }
 
 func (h *Handler) finish(c *gin.Context, providerID string) {
 	c.Header("Cache-Control", "no-store")
+	c.Header("Referrer-Policy", "no-referrer")
 	if c.Query("error") != "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "identity provider refused the login"})
 		return
 	}
-	result, err := h.svc.ProviderCallback(c.Request.Context(), c.Param("tenantId"), providerID, c.Query("state"), c.Query("code"))
+	result, err := h.svc.Complete(c.Request.Context(), CallbackRequest{
+		TenantID: c.Param("tenantId"), ProviderID: providerID, State: c.Query("state"), Code: c.Query("code"),
+		Binding: browserBinding(c), ClientIP: h.clientIP(c),
+	})
 	if err != nil {
 		writeError(c, err)
 		return
@@ -83,15 +154,21 @@ func (h *Handler) finish(c *gin.Context, providerID string) {
 	if returnTo == "" {
 		returnTo = "/"
 	}
+	// Credentials travel only in the fragment: browsers never send it to a
+	// server, so it stays out of access logs and Referer headers.
 	switch {
 	case result.MFA != nil:
-		// The pending credential travels in the fragment, never to servers.
-		fragment := url.Values{"mfaPendingCredential": {result.MFA.Credential}, "methods": {strings.Join(result.MFA.Methods, ",")}, "code": {result.MFA.Kind}}
+		fragment := url.Values{"methods": {strings.Join(result.MFA.Methods, ",")}, "code": {result.MFA.Kind}}
+		if result.MFA.Kind == domain.MFAChallengeEnrollmentRequired {
+			fragment.Set("mfaEnrollmentTicket", result.MFA.Credential)
+		} else {
+			fragment.Set("mfaPendingCredential", result.MFA.Credential)
+		}
 		c.Redirect(http.StatusFound, returnTo+"#"+fragment.Encode())
-	case result.Linked != "":
-		c.Redirect(http.StatusFound, withQuery(returnTo, "linked", result.Linked))
+	case result.LinkCode != "":
+		c.Redirect(http.StatusFound, returnTo+"#"+url.Values{"link_code": {result.LinkCode}, "provider": {result.Provider}}.Encode())
 	case result.LoginCode != "":
-		c.Redirect(http.StatusFound, withQuery(returnTo, "login_code", result.LoginCode))
+		c.Redirect(http.StatusFound, returnTo+"#"+url.Values{"login_code": {result.LoginCode}}.Encode())
 	default:
 		// #nosec G124 -- the session cookie is always Secure, HttpOnly and Lax.
 		http.SetCookie(c.Writer, &http.Cookie{
@@ -102,20 +179,14 @@ func (h *Handler) finish(c *gin.Context, providerID string) {
 	}
 }
 
-func withQuery(target, key, value string) string {
-	separator := "?"
-	if strings.Contains(target, "?") {
-		separator = "&"
-	}
-	return target + separator + url.QueryEscape(key) + "=" + url.QueryEscape(value)
-}
-
 type accountRequest struct {
 	IDToken      string `json:"idToken"`
+	Password     string `json:"password"`
 	TenantID     string `json:"tenantId"`
 	Provider     string `json:"provider"`
 	ReturnTo     string `json:"returnTo"`
 	LoginCode    string `json:"loginCode"`
+	LinkCode     string `json:"linkCode"`
 	CodeVerifier string `json:"codeVerifier"`
 }
 
@@ -135,6 +206,7 @@ func (h *Handler) RegisterAccounts(group gin.IRoutes) {
 	group.POST("/federated/token", h.redeem)
 	group.POST("/identities/list", h.listLinks)
 	group.POST("/identities/link", h.beginLink)
+	group.POST("/identities/link/confirm", h.confirmLink)
 	group.POST("/identities/unlink", h.unlink)
 }
 
@@ -143,7 +215,7 @@ func (h *Handler) redeem(c *gin.Context) {
 	if !ok {
 		return
 	}
-	tokens, err := h.svc.RedeemLoginCode(c.Request.Context(), req.LoginCode, req.CodeVerifier)
+	tokens, err := h.svc.RedeemLoginCode(c.Request.Context(), req.LoginCode, req.CodeVerifier, h.clientIP(c))
 	if err != nil {
 		writeError(c, err)
 		return
@@ -169,12 +241,27 @@ func (h *Handler) beginLink(c *gin.Context) {
 	if !ok {
 		return
 	}
-	target, err := h.svc.BeginLink(c.Request.Context(), req.IDToken, req.TenantID, req.Provider, req.ReturnTo)
+	target, err := h.svc.BeginLink(c.Request.Context(), LinkRequest{
+		IDToken: req.IDToken, Password: req.Password, TenantID: req.TenantID, ProviderID: req.Provider, ReturnTo: req.ReturnTo, ClientIP: h.clientIP(c),
+	})
 	if err != nil {
 		writeError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"authorizationUrl": target})
+}
+
+func (h *Handler) confirmLink(c *gin.Context) {
+	req, ok := bindAccount(c)
+	if !ok {
+		return
+	}
+	provider, err := h.svc.ConfirmLink(c.Request.Context(), req.IDToken, req.LinkCode)
+	if err != nil {
+		writeError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"linked": provider})
 }
 
 func (h *Handler) unlink(c *gin.Context) {
@@ -201,7 +288,8 @@ type configureRequest struct {
 	Scopes          []string `json:"scopes"`
 }
 
-// Put handles PUT /v1/admin/tenants/:tenantId/oidc/idp.
+// Put handles PUT /v1/admin/tenants/:tenantId/oidc/idp and
+// /identity-providers/:provider.
 func (h *Handler) Put(c *gin.Context) {
 	actor, _ := h.actor(c)
 	var req configureRequest
@@ -212,7 +300,7 @@ func (h *Handler) Put(c *gin.Context) {
 	view, err := h.svc.Configure(c.Request.Context(), ConfigureCommand{
 		TenantID: c.Param("tenantId"), Actor: actor, Issuer: strings.TrimSpace(req.Issuer), ClientID: strings.TrimSpace(req.ClientID),
 		ClientSecret: req.ClientSecret, AllowedDomains: req.AllowedDomains, Scopes: req.Scopes,
-		ProviderID: h.providerParam(c), Preset: req.Preset, DirectoryTenant: req.DirectoryTenant, Signup: req.Signup,
+		ProviderID: h.providerParam(c), Preset: req.Preset, DirectoryTenant: strings.TrimSpace(req.DirectoryTenant), Signup: req.Signup,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -249,7 +337,8 @@ func (h *Handler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, view)
 }
 
-// Delete handles DELETE /v1/admin/tenants/:tenantId/oidc/idp.
+// Delete handles DELETE /v1/admin/tenants/:tenantId/oidc/idp and
+// /identity-providers/:provider.
 func (h *Handler) Delete(c *gin.Context) {
 	actor, _ := h.actor(c)
 	if err := h.svc.RemoveProvider(c.Request.Context(), c.Param("tenantId"), h.providerParam(c), actor); err != nil {
@@ -263,14 +352,18 @@ func writeError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, ErrNotConfigured):
 		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
-	case errors.Is(err, ErrInvalidConfig):
+	case errors.Is(err, ErrInvalidConfig), errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrInvalidLinkCode):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-	case errors.Is(err, ErrInvalidState), errors.Is(err, ErrDenied), errors.Is(err, ErrUnauthenticated), errors.Is(err, ErrInvalidLoginCode):
+	case errors.Is(err, ErrInvalidState), errors.Is(err, ErrDenied), errors.Is(err, ErrUnauthenticated), errors.Is(err, ErrInvalidLoginCode),
+		errors.Is(err, ErrInvalidCredentials):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrLinkNotAllowed):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrLinkConflict):
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, ErrRateLimited):
+		c.Header("Retry-After", "300")
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": err.Error()})
 	default:
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "oidc identity provider unavailable"})
 	}

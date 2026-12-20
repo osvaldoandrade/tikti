@@ -497,14 +497,22 @@ func (c *Config) validateOIDC() error {
 		return fmt.Errorf("iam.oidc.clockSkewSeconds must be between 0 and 600")
 	}
 	for _, origin := range o.AllowedReturnOrigins {
-		if !validHTTPSOrigin(origin) {
-			return fmt.Errorf("iam.oidc.allowedReturnOrigins entries must be https origins")
+		if !validHTTPSOrigin(origin) && !localHTTPOrigin(origin) {
+			return fmt.Errorf("iam.oidc.allowedReturnOrigins entries must be https origins (http only for localhost)")
 		}
 	}
 	if c.IssuerBaseURL == "" {
 		return fmt.Errorf("iam.oidc requires issuerBaseUrl for the redirect URI")
 	}
 	return nil
+}
+
+// localHTTPOrigin accepts a plain-http origin on the loopback host, for
+// local development of apps that receive federation login codes.
+func localHTTPOrigin(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && parsed.Scheme == "http" && (parsed.Hostname() == "localhost" || parsed.Hostname() == "127.0.0.1") &&
+		parsed.User == nil && (parsed.Path == "" || parsed.Path == "/") && parsed.RawQuery == "" && parsed.Fragment == ""
 }
 
 // ValidCodeQEndpoint accepts the CodeQ task endpoint: https, or plain http

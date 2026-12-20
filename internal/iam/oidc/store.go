@@ -15,8 +15,8 @@ import (
 
 const redisPrefix = "iam:oidc:v1:"
 
-// Store persists provider configurations, login states, identity links and
-// login codes.
+// Store persists provider configurations, login states, identity links,
+// pending links and login codes.
 type Store interface {
 	GetIdP(ctx context.Context, tenantID string) (*IdPConfig, error)
 	PutIdP(ctx context.Context, config *IdPConfig) error
@@ -28,11 +28,21 @@ type Store interface {
 	PutState(ctx context.Context, state string, value LoginState, ttl time.Duration) error
 	// ConsumeState atomically reads and deletes a state.
 	ConsumeState(ctx context.Context, state string) (*LoginState, error)
-	GetLink(ctx context.Context, tenantID, providerID, subject string) (string, error)
-	// PutLink binds an identity unless it is already bound (false).
-	PutLink(ctx context.Context, link LinkedIdentity, userID string) (bool, error)
+	// GetLink returns the account an identity of tenantID is linked to and
+	// the provider it was linked through; "" when not linked.
+	GetLink(ctx context.Context, tenantID, subject string) (userID, provider string, err error)
+	// PutLink binds (tenant, subject) to userID unless it is already bound,
+	// atomically. It returns the existing owner when it was not created.
+	PutLink(ctx context.Context, link LinkedIdentity, userID string) (owner string, created bool, err error)
+	// DeleteLink removes a link only when userID owns it through its provider.
 	DeleteLink(ctx context.Context, link LinkedIdentity, userID string) (bool, error)
 	ListLinks(ctx context.Context, userID string) ([]LinkedIdentity, error)
+	// DeleteUserLinks removes every link of an account.
+	DeleteUserLinks(ctx context.Context, userID string) (int, error)
+	// DeleteProviderLinks removes every link made through a provider.
+	DeleteProviderLinks(ctx context.Context, tenantID, providerID string) (int, error)
+	PutPendingLink(ctx context.Context, code string, link PendingLink, ttl time.Duration) error
+	ConsumePendingLink(ctx context.Context, code string) (*PendingLink, error)
 	PutLoginCode(ctx context.Context, code string, sealed []byte, ttl time.Duration) error
 	ConsumeLoginCode(ctx context.Context, code string) ([]byte, error)
 }
@@ -56,11 +66,23 @@ func hashed(value string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 func stateKey(state string) string { return redisPrefix + "state:" + hashed(state) }
-func linkKey(tenantID, providerID, subject string) string {
-	return redisPrefix + "link:" + tenantID + ":" + providerID + ":" + hashed(subject)
+
+// Links are keyed by (tenant, subject): one external identity maps to at
+// most one account per tenant, whichever provider id authenticated it.
+func linkKey(tenantID, subject string) string {
+	return redisPrefix + "link:" + tenantID + ":" + hashed(subject)
 }
 func linksKey(userID string) string { return redisPrefix + "links:" + userID }
+func providerLinksKey(tenantID, providerID string) string {
+	return redisPrefix + "plinks:" + tenantID + ":" + providerID
+}
+func pendingKey(code string) string { return redisPrefix + "pending:" + hashed(code) }
 func codeKey(code string) string    { return redisPrefix + "code:" + hashed(code) }
+
+func userLinkMember(link LinkedIdentity) string {
+	return link.TenantID + "|" + link.Provider + "|" + link.Subject
+}
+func providerLinkMember(userID, subject string) string { return userID + "|" + subject }
 
 // GetIdP implements Store (provider "default").
 func (r *RedisStore) GetIdP(ctx context.Context, tenantID string) (*IdPConfig, error) {
@@ -180,52 +202,64 @@ func (r *RedisStore) consume(ctx context.Context, key string) ([]byte, error) {
 	return raw, nil
 }
 
-// GetLink implements Store; "" when the identity is not linked.
-func (r *RedisStore) GetLink(ctx context.Context, tenantID, providerID, subject string) (string, error) {
-	userID, err := r.client.Get(ctx, linkKey(tenantID, providerID, subject)).Result()
-	if errors.Is(err, redis.Nil) {
-		return "", nil
-	}
+// GetLink implements Store.
+func (r *RedisStore) GetLink(ctx context.Context, tenantID, subject string) (string, string, error) {
+	values, err := r.client.HMGet(ctx, linkKey(tenantID, subject), "userId", "provider").Result()
 	if err != nil {
-		return "", ErrUnavailable
+		return "", "", ErrUnavailable
 	}
-	return userID, nil
+	userID, _ := values[0].(string)
+	provider, _ := values[1].(string)
+	return userID, provider, nil
 }
 
-func linkMember(link LinkedIdentity) string {
-	return link.TenantID + "|" + link.Provider + "|" + link.Subject
-}
+// putLinkScript binds a link and indexes it unless it exists; then it
+// returns the current owner. KEYS: link, user set, provider set. ARGV:
+// userId, provider, subject, user member, provider member.
+const putLinkScript = `
+local owner = redis.call("HGET", KEYS[1], "userId")
+if owner then return owner end
+redis.call("HSET", KEYS[1], "userId", ARGV[1], "provider", ARGV[2], "subject", ARGV[3])
+redis.call("SADD", KEYS[2], ARGV[4])
+redis.call("SADD", KEYS[3], ARGV[5])
+return ""
+`
 
-// PutLink implements Store with SETNX, so one identity maps to one account.
-func (r *RedisStore) PutLink(ctx context.Context, link LinkedIdentity, userID string) (bool, error) {
-	created, err := r.client.SetNX(ctx, linkKey(link.TenantID, link.Provider, link.Subject), userID, 0).Result()
+// PutLink implements Store.
+func (r *RedisStore) PutLink(ctx context.Context, link LinkedIdentity, userID string) (string, bool, error) {
+	owner, err := r.client.Eval(ctx, putLinkScript,
+		[]string{linkKey(link.TenantID, link.Subject), linksKey(userID), providerLinksKey(link.TenantID, link.Provider)},
+		userID, link.Provider, link.Subject, userLinkMember(link), providerLinkMember(userID, link.Subject)).Text()
 	if err != nil {
-		return false, ErrUnavailable
+		return "", false, ErrUnavailable
 	}
-	if !created {
-		return false, nil
+	if owner != "" {
+		return owner, false, nil
 	}
-	if err := r.client.SAdd(ctx, linksKey(userID), linkMember(link)).Err(); err != nil {
-		return false, ErrUnavailable
-	}
-	return true, nil
+	return userID, true, nil
 }
 
-// DeleteLink implements Store; only the owner can remove a link.
+// deleteLinkScript removes a link and its index entries when ARGV[1] owns it
+// through ARGV[2]; stale index entries are dropped either way. KEYS: link,
+// user set, provider set. ARGV: userId, provider, user member, provider member.
+const deleteLinkScript = `
+local owned = redis.call("HGET", KEYS[1], "userId") == ARGV[1] and redis.call("HGET", KEYS[1], "provider") == ARGV[2]
+redis.call("SREM", KEYS[2], ARGV[3])
+redis.call("SREM", KEYS[3], ARGV[4])
+if not owned then return 0 end
+redis.call("DEL", KEYS[1])
+return 1
+`
+
+// DeleteLink implements Store.
 func (r *RedisStore) DeleteLink(ctx context.Context, link LinkedIdentity, userID string) (bool, error) {
-	owner, err := r.GetLink(ctx, link.TenantID, link.Provider, link.Subject)
+	deleted, err := r.client.Eval(ctx, deleteLinkScript,
+		[]string{linkKey(link.TenantID, link.Subject), linksKey(userID), providerLinksKey(link.TenantID, link.Provider)},
+		userID, link.Provider, userLinkMember(link), providerLinkMember(userID, link.Subject)).Int()
 	if err != nil {
-		return false, err
+		return false, ErrUnavailable
 	}
-	if owner != userID {
-		return false, nil
-	}
-	_, err = r.client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
-		pipe.Del(ctx, linkKey(link.TenantID, link.Provider, link.Subject))
-		pipe.SRem(ctx, linksKey(userID), linkMember(link))
-		return nil
-	})
-	return err == nil, err
+	return deleted == 1, nil
 }
 
 // ListLinks implements Store.
@@ -243,6 +277,73 @@ func (r *RedisStore) ListLinks(ctx context.Context, userID string) ([]LinkedIden
 		}
 	}
 	return out, nil
+}
+
+// DeleteUserLinks implements Store.
+func (r *RedisStore) DeleteUserLinks(ctx context.Context, userID string) (int, error) {
+	links, err := r.ListLinks(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, link := range links {
+		deleted, err := r.DeleteLink(ctx, link, userID)
+		if err != nil {
+			return removed, err
+		}
+		if deleted {
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// DeleteProviderLinks implements Store.
+func (r *RedisStore) DeleteProviderLinks(ctx context.Context, tenantID, providerID string) (int, error) {
+	members, err := r.client.SMembers(ctx, providerLinksKey(tenantID, providerID)).Result()
+	if err != nil {
+		return 0, ErrUnavailable
+	}
+	removed := 0
+	for _, member := range members {
+		userID, subject, ok := strings.Cut(member, "|")
+		if !ok {
+			continue
+		}
+		deleted, err := r.DeleteLink(ctx, LinkedIdentity{TenantID: tenantID, Provider: providerID, Subject: subject}, userID)
+		if err != nil {
+			return removed, err
+		}
+		if deleted {
+			removed++
+		}
+	}
+	if err := r.client.Del(ctx, providerLinksKey(tenantID, providerID)).Err(); err != nil {
+		return removed, ErrUnavailable
+	}
+	return removed, nil
+}
+
+// PutPendingLink implements Store.
+func (r *RedisStore) PutPendingLink(ctx context.Context, code string, link PendingLink, ttl time.Duration) error {
+	raw, err := json.Marshal(link)
+	if err != nil {
+		return err
+	}
+	return r.client.Set(ctx, pendingKey(code), raw, ttl).Err()
+}
+
+// ConsumePendingLink implements Store; (nil, nil) for an unknown code.
+func (r *RedisStore) ConsumePendingLink(ctx context.Context, code string) (*PendingLink, error) {
+	raw, err := r.consume(ctx, pendingKey(code))
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	var link PendingLink
+	if err := json.Unmarshal(raw, &link); err != nil {
+		return nil, nil
+	}
+	return &link, nil
 }
 
 // PutLoginCode implements Store.

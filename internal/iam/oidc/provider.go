@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -182,29 +183,54 @@ func (p *ProviderClient) key(ctx context.Context, issuer, kid string) (*rsa.Publ
 	return nil, errors.New("oidc: unknown signing key")
 }
 
-// IDTokenClaims are the verified identity claims.
+// IDTokenClaims are the verified identity claims. TenantID (tid),
+// HostedDomain (hd) and EmailDomainOwnerVerified (xms_edov) are
+// provider-specific and empty when absent.
 type IDTokenClaims struct {
-	Subject       string
-	Email         string
-	EmailVerified bool
-	Name          string
+	Subject                  string
+	Email                    string
+	EmailVerified            bool
+	Name                     string
+	TenantID                 string
+	HostedDomain             string
+	EmailDomainOwnerVerified *bool
+}
+
+// IDTokenCheck describes one id_token verification. Keys come from Issuer's
+// discovery document; the iss claim must be Issuer or one of AlsoIssuers.
+type IDTokenCheck struct {
+	Issuer      string
+	AlsoIssuers []string
+	ClientID    string
+	Nonce       string
+	Raw         string
+	Skew        time.Duration
 }
 
 // VerifyIDToken checks signature, issuer, audience, expiry and nonce.
 func (p *ProviderClient) VerifyIDToken(ctx context.Context, issuer, clientID, nonce, raw string, skew time.Duration) (*IDTokenClaims, error) {
+	return p.VerifyIDTokenFor(ctx, IDTokenCheck{Issuer: issuer, ClientID: clientID, Nonce: nonce, Raw: raw, Skew: skew})
+}
+
+// VerifyIDTokenFor is VerifyIDToken with alternative issuer spellings.
+func (p *ProviderClient) VerifyIDTokenFor(ctx context.Context, check IDTokenCheck) (*IDTokenClaims, error) {
+	issuer, clientID, nonce := check.Issuer, check.ClientID, check.Nonce
 	parser := jwt.NewParser(
 		jwt.WithValidMethods([]string{jwt.SigningMethodRS256.Alg()}),
-		jwt.WithIssuer(issuer), jwt.WithAudience(clientID),
-		jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(skew),
+		jwt.WithAudience(clientID),
+		jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(check.Skew),
 		jwt.WithTimeFunc(p.now),
 	)
 	claims := jwt.MapClaims{}
-	_, err := parser.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+	_, err := parser.ParseWithClaims(check.Raw, claims, func(token *jwt.Token) (any, error) {
 		kid, _ := token.Header["kid"].(string)
 		return p.key(ctx, issuer, kid)
 	})
 	if err != nil {
 		return nil, errors.New("oidc: invalid id_token")
+	}
+	if got, _ := claims["iss"].(string); got == "" || got != issuer && !slices.Contains(check.AlsoIssuers, got) {
+		return nil, errors.New("oidc: issuer mismatch")
 	}
 	if got, _ := claims["nonce"].(string); got == "" || got != nonce {
 		return nil, errors.New("oidc: nonce mismatch")
@@ -219,16 +245,47 @@ func (p *ProviderClient) VerifyIDToken(ctx context.Context, issuer, clientID, no
 	out.Subject, _ = claims["sub"].(string)
 	out.Email, _ = claims["email"].(string)
 	out.Name, _ = claims["name"].(string)
-	switch verified := claims["email_verified"].(type) {
-	case bool:
-		out.EmailVerified = verified
-	case string:
-		out.EmailVerified = verified == "true"
+	out.TenantID, _ = claims["tid"].(string)
+	out.HostedDomain, _ = claims["hd"].(string)
+	out.EmailVerified = claimBool(claims["email_verified"])
+	if value, present := claims["xms_edov"]; present {
+		owner := claimBool(value)
+		out.EmailDomainOwnerVerified = &owner
 	}
 	if out.Subject == "" {
 		return nil, errors.New("oidc: id_token without subject")
 	}
 	return out, nil
+}
+
+func claimBool(value any) bool {
+	switch typed := value.(type) {
+	case bool:
+		return typed
+	case string:
+		return typed == "true" || typed == "1"
+	case float64:
+		return typed == 1
+	}
+	return false
+}
+
+// DiscoverIssuer returns the issuer a discovery document names, without
+// requiring it to equal the URL it was fetched from (Entra answers a domain
+// with its directory's GUID issuer).
+func (p *ProviderClient) DiscoverIssuer(ctx context.Context, issuerURL string) (string, error) {
+	if !p.ValidIssuer(issuerURL) {
+		return "", errors.New("oidc: issuer must be an https URL")
+	}
+	raw, err := getJSONBytes(ctx, p.http, strings.TrimRight(issuerURL, "/")+"/.well-known/openid-configuration")
+	if err != nil {
+		return "", err
+	}
+	var metadata Metadata
+	if err := json.Unmarshal(raw, &metadata); err != nil || !p.ValidIssuer(metadata.Issuer) {
+		return "", errors.New("oidc: malformed discovery document")
+	}
+	return metadata.Issuer, nil
 }
 
 // ExchangeCode redeems an authorization code (client_secret_post + PKCE).
