@@ -82,7 +82,9 @@ func codeKey(code string) string    { return redisPrefix + "code:" + hashed(code
 func userLinkMember(link LinkedIdentity) string {
 	return link.TenantID + "|" + link.Provider + "|" + link.Subject
 }
-func providerLinkMember(userID, subject string) string { return userID + "|" + subject }
+
+// providerLinkMember indexes a link under its provider as "{userId}|{h(subject)}".
+func providerLinkMember(userID, subject string) string { return userID + "|" + hashed(subject) }
 
 // GetIdP implements Store (provider "default").
 func (r *RedisStore) GetIdP(ctx context.Context, tenantID string) (*IdPConfig, error) {
@@ -298,28 +300,38 @@ func (r *RedisStore) DeleteUserLinks(ctx context.Context, userID string) (int, e
 	return removed, nil
 }
 
+// deleteProviderLinksScript removes, in one atomic step, every link made
+// through a provider and its index entries; a link written concurrently can
+// never lose its index. KEYS[1]: the provider index. ARGV: link key prefix
+// ("…link:{tid}:"), user set prefix ("…links:"), tenant, provider.
+const deleteProviderLinksScript = `
+local removed = 0
+for _, member in ipairs(redis.call("SMEMBERS", KEYS[1])) do
+  local sep = string.find(member, "|", 1, true)
+  if sep then
+    local userId = string.sub(member, 1, sep - 1)
+    local subjectHash = string.sub(member, sep + 1)
+    local link = ARGV[1] .. subjectHash
+    if redis.call("HGET", link, "userId") == userId and redis.call("HGET", link, "provider") == ARGV[4] then
+      local subject = redis.call("HGET", link, "subject")
+      redis.call("DEL", link)
+      if subject then
+        redis.call("SREM", ARGV[2] .. userId, ARGV[3] .. "|" .. ARGV[4] .. "|" .. subject)
+      end
+      removed = removed + 1
+    end
+  end
+end
+redis.call("DEL", KEYS[1])
+return removed
+`
+
 // DeleteProviderLinks implements Store.
 func (r *RedisStore) DeleteProviderLinks(ctx context.Context, tenantID, providerID string) (int, error) {
-	members, err := r.client.SMembers(ctx, providerLinksKey(tenantID, providerID)).Result()
+	removed, err := r.client.Eval(ctx, deleteProviderLinksScript, []string{providerLinksKey(tenantID, providerID)},
+		redisPrefix+"link:"+tenantID+":", redisPrefix+"links:", tenantID, providerID).Int()
 	if err != nil {
 		return 0, ErrUnavailable
-	}
-	removed := 0
-	for _, member := range members {
-		userID, subject, ok := strings.Cut(member, "|")
-		if !ok {
-			continue
-		}
-		deleted, err := r.DeleteLink(ctx, LinkedIdentity{TenantID: tenantID, Provider: providerID, Subject: subject}, userID)
-		if err != nil {
-			return removed, err
-		}
-		if deleted {
-			removed++
-		}
-	}
-	if err := r.client.Del(ctx, providerLinksKey(tenantID, providerID)).Err(); err != nil {
-		return removed, ErrUnavailable
 	}
 	return removed, nil
 }

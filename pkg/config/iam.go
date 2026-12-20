@@ -496,9 +496,18 @@ func (c *Config) validateOIDC() error {
 	if o.ClockSkewSeconds < 0 || o.ClockSkewSeconds > 600 {
 		return fmt.Errorf("iam.oidc.clockSkewSeconds must be between 0 and 600")
 	}
+	issuerOrigin := ""
+	if issuer, err := url.Parse(c.IssuerBaseURL); err == nil && issuer.Host != "" {
+		issuerOrigin = strings.ToLower(issuer.Scheme + "://" + issuer.Host)
+	}
 	for _, origin := range o.AllowedReturnOrigins {
 		if !validHTTPSOrigin(origin) && !localHTTPOrigin(origin) {
 			return fmt.Errorf("iam.oidc.allowedReturnOrigins entries must be https origins (http only for localhost)")
+		}
+		// Credentials are delivered to these origins in URL fragments. Tikti's
+		// own origin has redirect routes that would carry them off-site.
+		if strings.ToLower(strings.TrimRight(strings.TrimSpace(origin), "/")) == issuerOrigin {
+			return fmt.Errorf("iam.oidc.allowedReturnOrigins must not include Tikti's own origin (%s)", issuerOrigin)
 		}
 	}
 	if c.IssuerBaseURL == "" {

@@ -2,6 +2,9 @@ package oidc
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -59,8 +62,9 @@ func (p *ProviderClient) bearerJSON(ctx context.Context, target, token string, o
 	return json.Unmarshal(raw, out)
 }
 
-// FetchProfile reads the identity of an OAuth2 preset.
-func (p *ProviderClient) FetchProfile(ctx context.Context, preset Preset, accessToken string) (*Identity, error) {
+// FetchProfile reads the identity of an OAuth2 preset. clientSecret signs
+// Graph calls (appsecret_proof), which apps may require.
+func (p *ProviderClient) FetchProfile(ctx context.Context, preset Preset, accessToken, clientSecret string) (*Identity, error) {
 	switch preset.ID {
 	case PresetFacebook:
 		var me struct {
@@ -68,7 +72,10 @@ func (p *ProviderClient) FetchProfile(ctx context.Context, preset Preset, access
 			Name  string `json:"name"`
 			Email string `json:"email"`
 		}
-		if err := p.bearerJSON(ctx, preset.ProfileURL, accessToken, &me); err != nil || me.ID == "" {
+		mac := hmac.New(sha256.New, []byte(clientSecret))
+		_, _ = mac.Write([]byte(accessToken))
+		profileURL := preset.ProfileURL + "&appsecret_proof=" + hex.EncodeToString(mac.Sum(nil))
+		if err := p.bearerJSON(ctx, profileURL, accessToken, &me); err != nil || me.ID == "" {
 			return nil, errors.New("oidc: facebook profile unavailable")
 		}
 		// Graph does not attest that the address was verified, so it never

@@ -2,10 +2,12 @@ package oidc
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math/big"
@@ -111,7 +113,10 @@ func newFakeFacebook(t *testing.T) *fakeFacebook {
 		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "fb-token", "token_type": "bearer", "expires_in": 5183944})
 	})
 	mux.HandleFunc("/me", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer fb-token" || r.URL.Query().Get("fields") != "id,name,email" {
+		mac := hmac.New(sha256.New, []byte("fb-secret"))
+		_, _ = mac.Write([]byte("fb-token"))
+		if r.Header.Get("Authorization") != "Bearer fb-token" || r.URL.Query().Get("fields") != "id,name,email" ||
+			r.URL.Query().Get("appsecret_proof") != hex.EncodeToString(mac.Sum(nil)) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -465,7 +470,7 @@ func (f *social) mustLink(t *testing.T, userID, provider string) {
 	if err != nil {
 		t.Fatalf("link %s: %v", userID, err)
 	}
-	if _, err := f.svc.ConfirmLink(context.Background(), "id:"+userID, result.LinkCode); err != nil {
+	if _, err := f.svc.ConfirmLink(context.Background(), "id:"+userID, result.LinkCode, "ip"); err != nil {
 		t.Fatalf("confirm %s: %v", userID, err)
 	}
 }
@@ -492,7 +497,7 @@ func TestGitHubLinkedLoginThroughALoginCode(t *testing.T) {
 	if err != nil || result.LinkCode == "" || result.IDToken != "" {
 		t.Fatalf("link leg: %+v %v", result, err)
 	}
-	if provider, err := f.svc.ConfirmLink(ctx, "id:alice", result.LinkCode); err != nil || provider != "github" {
+	if provider, err := f.svc.ConfirmLink(ctx, "id:alice", result.LinkCode, "ip"); err != nil || provider != "github" {
 		t.Fatalf("confirm: %q %v", provider, err)
 	}
 	if len(f.notes.events) != 1 || f.notes.events[0].Type != notify.TypeFederationLinked || f.notes.events[0].Provider != "github" || f.notes.events[0].UserID != "alice" {
@@ -621,13 +626,13 @@ func TestLinkNeedsConfirmationByTheAccountThatStartedIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.svc.ConfirmLink(ctx, "id:alice", result.LinkCode); !errors.Is(err, ErrLinkNotAllowed) {
+	if _, err := f.svc.ConfirmLink(ctx, "id:alice", result.LinkCode, "ip"); !errors.Is(err, ErrLinkNotAllowed) {
 		t.Fatalf("alice's app confirmed mallory's link: %v", err)
 	}
-	if _, err := f.svc.ConfirmLink(ctx, "id:mallory", result.LinkCode); !errors.Is(err, ErrInvalidLinkCode) {
+	if _, err := f.svc.ConfirmLink(ctx, "id:mallory", result.LinkCode, "ip"); !errors.Is(err, ErrInvalidLinkCode) {
 		t.Fatalf("a link code is single use: %v", err)
 	}
-	if _, err := f.svc.ConfirmLink(ctx, "id:mallory", "guessed-code"); !errors.Is(err, ErrInvalidLinkCode) {
+	if _, err := f.svc.ConfirmLink(ctx, "id:mallory", "guessed-code", "ip"); !errors.Is(err, ErrInvalidLinkCode) {
 		t.Fatalf("guessed code: %v", err)
 	}
 	// (b) Mallory opens alice's link URL with mallory's own identity: she
@@ -636,10 +641,10 @@ func TestLinkNeedsConfirmationByTheAccountThatStartedIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.svc.ConfirmLink(ctx, "id:mallory", result.LinkCode); !errors.Is(err, ErrLinkNotAllowed) {
+	if _, err := f.svc.ConfirmLink(ctx, "id:mallory", result.LinkCode, "ip"); !errors.Is(err, ErrLinkNotAllowed) {
 		t.Fatalf("mallory confirmed alice's link: %v", err)
 	}
-	if links, _ := f.svc.ListLinks(ctx, "id:alice"); len(links) != 0 {
+	if links, _ := f.svc.ListLinks(ctx, "id:alice", "ip"); len(links) != 0 {
 		t.Fatalf("unconfirmed links were written: %+v", links)
 	}
 	if !f.audit.has("federation.denied", "link_confirm_mismatch") {
@@ -648,7 +653,7 @@ func TestLinkNeedsConfirmationByTheAccountThatStartedIt(t *testing.T) {
 	// Pending links expire.
 	result, _ = f.link(t, "alice", "alice pass phrase", "github")
 	f.mini.FastForward(6 * time.Minute)
-	if _, err := f.svc.ConfirmLink(ctx, "id:alice", result.LinkCode); !errors.Is(err, ErrInvalidLinkCode) {
+	if _, err := f.svc.ConfirmLink(ctx, "id:alice", result.LinkCode, "ip"); !errors.Is(err, ErrInvalidLinkCode) {
 		t.Fatalf("expired link code: %v", err)
 	}
 }
@@ -665,20 +670,20 @@ func TestOneIdentityLinksToOneAccountPerTenant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.svc.ConfirmLink(ctx, "id:bob", result.LinkCode); !errors.Is(err, ErrLinkConflict) {
+	if _, err := f.svc.ConfirmLink(ctx, "id:bob", result.LinkCode, "ip"); !errors.Is(err, ErrLinkConflict) {
 		t.Fatalf("identity attached to a second account: %v", err)
 	}
 	// Through either provider id the identity signs alice in.
 	if result, err := f.login(t, "github-eu", LoginRequest{}); err != nil || result.IDToken != "session:alice" {
 		t.Fatalf("login through the second provider id: %+v %v", result, err)
 	}
-	if removed, err := f.svc.Unlink(ctx, "id:bob", "acme", "github"); err != nil || removed != 0 {
+	if removed, err := f.svc.Unlink(ctx, "id:bob", "acme", "github", "ip"); err != nil || removed != 0 {
 		t.Fatalf("bob removed alice's link: %d %v", removed, err)
 	}
-	if removed, err := f.svc.Unlink(ctx, "id:alice", "acme", "github"); err != nil || removed != 1 {
+	if removed, err := f.svc.Unlink(ctx, "id:alice", "acme", "github", "ip"); err != nil || removed != 1 {
 		t.Fatalf("unlink: %d %v", removed, err)
 	}
-	if _, err := f.svc.Unlink(ctx, "id:nobody", "acme", "github"); !errors.Is(err, ErrUnauthenticated) {
+	if _, err := f.svc.Unlink(ctx, "id:nobody", "acme", "github", "ip"); !errors.Is(err, ErrUnauthenticated) {
 		t.Fatalf("unlink with an invalid token: %v", err)
 	}
 }
@@ -687,7 +692,7 @@ func TestLinkedLoginKeepsTheTenantAndMFARules(t *testing.T) {
 	f := newSocial(t)
 	f.mustLink(t, "alice", "github")
 	f.accounts.mfa["alice"] = true
-	result, err := f.login(t, "github", LoginRequest{})
+	result, err := f.login(t, "github", LoginRequest{ReturnTo: "https://app.example/cb"})
 	if err != nil || result.MFA == nil || result.IDToken != "" {
 		t.Fatalf("MFA bypass: %+v %v", result, err)
 	}
@@ -830,21 +835,22 @@ func TestMicrosoftPreset(t *testing.T) {
 	if err != nil || !strings.HasSuffix(result.IDToken, ":fed,microsoft") {
 		t.Fatalf("Entra login without email_verified: %+v %v", result, err)
 	}
-	if _, ok := f.principals.users["acme/oidc|"+f.entra.server.URL+"/"+f.entra.guid+"/v2.0|AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ"]; !ok {
-		t.Fatalf("principal keyed by issuer and sub: %v", f.principals.users)
+	// sub is pairwise per app; the principal is keyed by the directory's oid.
+	if _, ok := f.principals.users["acme/oidc|"+f.entra.server.URL+"/"+f.entra.guid+"/v2.0|00000000-0000-0000-66f3-3332eca7ea81"]; !ok {
+		t.Fatalf("principal keyed by issuer and oid: %v", f.principals.users)
 	}
 	for name, claims := range map[string]jwt.MapClaims{
-		"address outside the directory's domains": {"xms_edov": false, "sub": "s2"},
-		"no e-mail claim":                         {"email": nil, "sub": "s3"},
-		"token of another directory":              {"tid": "11111111-2222-3333-4444-555555555555", "sub": "s4"},
-		"domain not allowed":                      {"email": "eve@fabrikam.com", "sub": "s5"},
+		"address outside the directory's domains": {"xms_edov": false, "oid": "o2"},
+		"no e-mail claim":                         {"email": nil, "oid": "o3"},
+		"token of another directory":              {"tid": "11111111-2222-3333-4444-555555555555", "oid": "o4"},
+		"domain not allowed":                      {"email": "eve@fabrikam.com", "oid": "o5"},
 	} {
 		f.entra.claims = claims
 		if _, err := f.login(t, "entra-domain", LoginRequest{}); !errors.Is(err, ErrDenied) {
 			t.Fatalf("%s admitted: %v", name, err)
 		}
 	}
-	f.entra.claims = jwt.MapClaims{"xms_edov": true, "sub": "s6"}
+	f.entra.claims = jwt.MapClaims{"xms_edov": true, "oid": "o6"}
 	if _, err := f.login(t, "entra-domain", LoginRequest{}); err != nil {
 		t.Fatalf("xms_edov=true refused: %v", err)
 	}
@@ -914,11 +920,11 @@ func TestProviderChangesRevokeTheirLinks(t *testing.T) {
 	f.mustLink(t, "alice", "github")
 	// Re-saving the same IdP keeps links; switching to another IdP drops them.
 	f.configure(t, "github", ConfigureCommand{Preset: PresetGitHub, ClientID: "gh-client-2", ClientSecret: "gh-secret"})
-	if links, _ := f.svc.ListLinks(ctx, "id:alice"); len(links) != 1 {
+	if links, _ := f.svc.ListLinks(ctx, "id:alice", "ip"); len(links) != 1 {
 		t.Fatalf("rotating the client must keep links: %+v", links)
 	}
 	f.configure(t, "github", ConfigureCommand{Preset: PresetFacebook, ClientID: "fb-client", ClientSecret: "fb-secret"})
-	if links, _ := f.svc.ListLinks(ctx, "id:alice"); len(links) != 0 {
+	if links, _ := f.svc.ListLinks(ctx, "id:alice", "ip"); len(links) != 0 {
 		t.Fatalf("links survived a provider switch: %+v", links)
 	}
 	f.configure(t, "github", ConfigureCommand{Preset: PresetGitHub, ClientID: "gh-client", ClientSecret: "gh-secret"})
@@ -926,7 +932,7 @@ func TestProviderChangesRevokeTheirLinks(t *testing.T) {
 	if err := f.svc.RemoveProvider(ctx, "acme", "github", "admin"); err != nil {
 		t.Fatal(err)
 	}
-	if links, _ := f.svc.ListLinks(ctx, "id:alice"); len(links) != 0 {
+	if links, _ := f.svc.ListLinks(ctx, "id:alice", "ip"); len(links) != 0 {
 		t.Fatalf("links survived provider removal: %+v", links)
 	}
 	f.configure(t, "github", ConfigureCommand{Preset: PresetGitHub, ClientID: "gh-client", ClientSecret: "gh-secret"})
@@ -976,5 +982,179 @@ func TestSecretsAndCodesNeverReachTheAudit(t *testing.T) {
 	raw, _ = json.Marshal(views)
 	if strings.Contains(string(raw), "gh-secret") || strings.Contains(strings.ToLower(string(raw)), "sealed") {
 		t.Fatalf("admin view leaks the secret: %s", raw)
+	}
+}
+
+// boundLimiter honours the limit it is given, per bucket and subject, and
+// remembers the subjects it saw.
+type boundLimiter struct {
+	mu       sync.Mutex
+	counts   map[string]int
+	subjects []string
+}
+
+func (l *boundLimiter) AllowAuthenticationAttempt(_ context.Context, bucket, subject string, limit int, _ time.Duration) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.counts[bucket+"#"+subject]++
+	l.subjects = append(l.subjects, bucket+"#"+subject)
+	return l.counts[bucket+"#"+subject] <= limit, nil
+}
+
+// Credentials (link codes, MFA continuations, login codes) reach only an
+// allowed app origin, never a path of Tikti's own origin, where a redirect
+// route would carry the fragment off-site.
+func TestCredentialsReachOnlyAllowedAppOrigins(t *testing.T) {
+	f := newSocial(t)
+	ctx := context.Background()
+	for _, returnTo := range []string{"/settings", "", "/oidc/atk/login"} {
+		if _, err := f.svc.BeginLink(ctx, LinkRequest{IDToken: "id:alice", Password: "alice pass phrase", TenantID: "acme", ProviderID: "github", ReturnTo: returnTo}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("link code to %q: %v", returnTo, err)
+		}
+	}
+	f.mustLink(t, "alice", "github")
+	f.accounts.mfa["alice"] = true
+	for _, returnTo := range []string{"", "/oidc/atk/login"} {
+		if _, err := f.login(t, "github", LoginRequest{ReturnTo: returnTo}); !errors.Is(err, ErrMFANeedsApp) {
+			t.Fatalf("MFA continuation to %q: %v", returnTo, err)
+		}
+	}
+	if !f.audit.has("federation.denied", "mfa_needs_app") {
+		t.Fatal("refused continuation not audited")
+	}
+	// In code mode the continuation travels inside the PKCE-bound login code.
+	result, err := f.login(t, "github", LoginRequest{Response: ResponseCode, AppChallenge: appChallenge(), ReturnTo: "https://app.example/cb"})
+	if err != nil || result.LoginCode == "" || result.MFA != nil {
+		t.Fatalf("code-mode MFA: %+v %v", result, err)
+	}
+	if _, err := f.svc.RedeemLoginCode(ctx, result.LoginCode, "another-app-verifier", "ip"); !errors.Is(err, ErrInvalidLoginCode) {
+		t.Fatalf("MFA continuation redeemed without the app's verifier: %v", err)
+	}
+	result, _ = f.login(t, "github", LoginRequest{Response: ResponseCode, AppChallenge: appChallenge(), ReturnTo: "https://app.example/cb"})
+	tokens, err := f.svc.RedeemLoginCode(ctx, result.LoginCode, appVerifier, "ip")
+	if err != nil || tokens.IDToken != "" || tokens.MFA == nil || tokens.MFA.PendingCredential != "pending-alice" || tokens.MFA.Code != domain.MFAChallengeRequired {
+		t.Fatalf("redeemed continuation: %+v %v", tokens, err)
+	}
+	if _, err := f.svc.Begin(ctx, LoginRequest{TenantID: "acme", ProviderID: "github", Binding: browser, ReturnTo: "/" + strings.Repeat("a", maxReturnTo)}); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("oversized returnTo stored: %v", err)
+	}
+}
+
+// The linking rules hold at every sign-in.
+func TestLinkedSignInRechecksTheLinkingRules(t *testing.T) {
+	f := newSocial(t)
+	ctx := context.Background()
+	f.configure(t, "google", ConfigureCommand{Preset: PresetGoogle, ClientID: "tikti-client", ClientSecret: "idp-secret"})
+	f.mustLink(t, "alice", "google")
+	// A non-linkable provider authenticating the same subject never signs in
+	// the global account.
+	f.configure(t, "corp", ConfigureCommand{Preset: PresetOIDC, Issuer: f.google.server.URL, ClientID: "tikti-client", ClientSecret: "idp-secret", Signup: SignupExisting})
+	if _, err := f.login(t, "corp", LoginRequest{}); !errors.Is(err, ErrDenied) || !f.audit.has("federation.denied", "provider_not_linkable") {
+		t.Fatalf("a tenant-controlled provider reached a linked account: %v", err)
+	}
+	if result, err := f.login(t, "google", LoginRequest{}); err != nil || result.IDToken != "session:alice" {
+		t.Fatalf("the consumer link still works: %+v %v", result, err)
+	}
+	// The account became organization-managed: the link is dropped.
+	f.google.claims = jwt.MapClaims{"hd": "acme.com"}
+	if _, err := f.login(t, "google", LoginRequest{}); !errors.Is(err, ErrDenied) || !f.audit.has("federation.denied", "managed_identity") {
+		t.Fatalf("managed identity kept signing in: %v", err)
+	}
+	if links, _ := f.svc.ListLinks(ctx, "id:alice", "ip"); len(links) != 0 {
+		t.Fatalf("managed identity kept its link: %+v", links)
+	}
+}
+
+func TestLinkStepUpIsThrottledPerAccount(t *testing.T) {
+	f := newSocial(t)
+	limiter := &boundLimiter{counts: map[string]int{}}
+	f.svc.EnableGuards(GuardDeps{Limiter: limiter, Tenants: f.tenants})
+	ctx := context.Background()
+	for i := 0; i < linkAttemptsPerUser; i++ {
+		_, _ = f.svc.BeginLink(ctx, LinkRequest{IDToken: "id:alice", Password: "guess", TenantID: "acme", ProviderID: "github", ReturnTo: "https://app.example/s", ClientIP: "198.51.100." + string(rune('1'+i%9))})
+	}
+	if _, err := f.svc.BeginLink(ctx, LinkRequest{IDToken: "id:alice", Password: "alice pass phrase", TenantID: "acme", ProviderID: "github", ReturnTo: "https://app.example/s", ClientIP: "203.0.113.77"}); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("unbounded password guesses through the link step-up: %v", err)
+	}
+	// Login buckets are per tenant and client.
+	_, _ = f.svc.Begin(ctx, LoginRequest{TenantID: "acme", ProviderID: "github", Binding: browser, ClientIP: "198.51.100.9"})
+	found := false
+	for _, subject := range limiter.subjects {
+		if subject == bucketLoginIP+"#acme|198.51.100.9" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("login bucket not scoped to the tenant: %v", limiter.subjects)
+	}
+}
+
+func TestConfirmLinkRechecksProviderAndTenant(t *testing.T) {
+	f := newSocial(t)
+	ctx := context.Background()
+	pending, err := f.link(t, "alice", "alice pass phrase", "github")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.RemoveProvider(ctx, "acme", "github", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ConfirmLink(ctx, "id:alice", pending.LinkCode, "ip"); !errors.Is(err, ErrLinkNotAllowed) {
+		t.Fatalf("a link to a removed provider was written: %v", err)
+	}
+	f.configure(t, "github", ConfigureCommand{Preset: PresetGitHub, ClientID: "gh-client", ClientSecret: "gh-secret"})
+	pending, _ = f.link(t, "alice", "alice pass phrase", "github")
+	f.tenants["acme"] = false
+	if _, err := f.svc.ConfirmLink(ctx, "id:alice", pending.LinkCode, "ip"); !errors.Is(err, ErrLinkNotAllowed) {
+		t.Fatalf("a link was written in a disabled tenant: %v", err)
+	}
+}
+
+func TestConsumerPlatformsNeedTheirPreset(t *testing.T) {
+	f := newSocial(t)
+	ctx := context.Background()
+	for name, cmd := range map[string]ConfigureCommand{
+		"generic Google":       {Preset: PresetOIDC, Issuer: "https://accounts.google.com"},
+		"generic Google bare":  {Preset: PresetOIDC, Issuer: "accounts.google.com"},
+		"generic MSA":          {Preset: PresetOIDC, Issuer: "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0"},
+		"microsoft MSA":        {Preset: PresetMicrosoft, DirectoryTenant: "9188040D-6C67-4C5B-B112-36A304B66DAD"},
+		"social extra scope":   {Preset: PresetGitHub, Scopes: []string{"repo"}},
+		"google extra scope":   {Preset: PresetGoogle, Scopes: []string{"https://www.googleapis.com/auth/drive"}},
+		"IAM-08 Google issuer": {ProviderID: DefaultProvider, Issuer: "https://accounts.google.com"},
+	} {
+		if cmd.ProviderID == "" {
+			cmd.ProviderID = "p-" + strings.ToLower(strings.ReplaceAll(strings.Fields(name)[0], "_", "-"))
+		}
+		cmd.TenantID, cmd.Actor, cmd.ClientID, cmd.ClientSecret = "acme", "admin", "c", "s"
+		if _, err := f.svc.Configure(ctx, cmd); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("%s accepted: %v", name, err)
+		}
+	}
+	// A generic provider may still ask for extra scopes.
+	if _, err := f.svc.Configure(ctx, ConfigureCommand{TenantID: "acme", ProviderID: "corp", Actor: "admin", Preset: PresetOIDC, Issuer: f.google.server.URL,
+		ClientID: "tikti-client", ClientSecret: "idp-secret", Signup: SignupExisting, Scopes: []string{"groups"}}); err != nil {
+		t.Fatalf("generic provider scope: %v", err)
+	}
+	// A GitHub record stored with domains before the rule never admits by
+	// e-mail domain.
+	raw, _ := json.Marshal(IdPConfig{TenantID: "acme", ProviderID: "legacy-gh", Preset: PresetGitHub, Issuer: PresetGitHub, ClientID: "gh-client",
+		SealedSecret: mustSeal(t, f.svc, "acme", "gh-secret"), AllowedDomains: []string{"example.com"}, Scopes: []string{"read:user"}})
+	if err := f.mini.Set(providerKey("acme", "legacy-gh"), string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.login(t, "legacy-gh", LoginRequest{}); !errors.Is(err, ErrDenied) || len(f.principals.users) != 0 {
+		t.Fatalf("stored GitHub domains admitted a stranger: %v", err)
+	}
+}
+
+func TestFacebookAppChangeRevokesLinks(t *testing.T) {
+	f := newSocial(t)
+	f.configure(t, "facebook", ConfigureCommand{Preset: PresetFacebook, ClientID: "fb-client", ClientSecret: "fb-secret"})
+	f.mustLink(t, "alice", "facebook")
+	// Facebook user ids are app-scoped: another app makes old links point at
+	// strangers' ids.
+	f.configure(t, "facebook", ConfigureCommand{Preset: PresetFacebook, ClientID: "fb-client-2", ClientSecret: "fb-secret"})
+	if links, _ := f.svc.ListLinks(context.Background(), "id:alice", "ip"); len(links) != 0 {
+		t.Fatalf("links survived a Facebook app change: %+v", links)
 	}
 }

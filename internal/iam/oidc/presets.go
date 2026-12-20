@@ -52,6 +52,25 @@ func socialPreset(id string) bool {
 // other tenants; Workspace identities (hd) are refused at the callback.
 func linkablePreset(id string) bool { return socialPreset(id) }
 
+// msaConsumersDirectory is the Microsoft personal-account (MSA) directory:
+// anyone can create an identity there, so it is never a tenant's directory.
+const msaConsumersDirectory = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+// consumerIssuer reports the consumer identity platform behind an OIDC
+// issuer ("google" or "msa"), or "". The generic preset may not point at
+// one: the dedicated preset carries the right signup and linking rules.
+func consumerIssuer(issuer string) string {
+	trimmed := strings.TrimRight(strings.ToLower(strings.TrimSpace(issuer)), "/")
+	switch {
+	case trimmed == "https://accounts.google.com" || trimmed == "accounts.google.com":
+		return PresetGoogle
+	case strings.Contains(trimmed, "login.microsoftonline.com/"+msaConsumersDirectory) ||
+		strings.Contains(trimmed, "login.microsoftonline.com/consumers") || strings.Contains(trimmed, "login.live.com"):
+		return "msa"
+	}
+	return ""
+}
+
 // DefaultPresets returns the reviewed provider catalogue.
 func DefaultPresets() map[string]Preset {
 	return map[string]Preset{
@@ -70,7 +89,7 @@ func DefaultPresets() map[string]Preset {
 			AuthorizeURL: "https://github.com/login/oauth/authorize",
 			TokenURL:     "https://github.com/login/oauth/access_token",
 			ProfileURL:   "https://api.github.com/user",
-			EmailsURL:    "https://api.github.com/user/emails",
+			EmailsURL:    "https://api.github.com/user/emails?per_page=100",
 			Scopes:       []string{"read:user", "user:email"},
 		},
 	}

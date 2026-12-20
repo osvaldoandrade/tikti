@@ -133,6 +133,9 @@ func (u oidcFlowUsers) IssueAccountCode(ctx context.Context, user *domain.User, 
 func (u oidcFlowUsers) PeekAccountCode(ctx context.Context, code, purpose string) (*domain.User, error) {
 	return u.real.PeekAccountCode(ctx, code, purpose)
 }
+func (u oidcFlowUsers) RejectAccountCode(ctx context.Context, code, purpose string) error {
+	return u.real.RejectAccountCode(ctx, code, purpose)
+}
 func (u oidcFlowUsers) ConsumeAccountCode(ctx context.Context, code, purpose string) (*domain.User, error) {
 	return u.real.ConsumeAccountCode(ctx, code, purpose)
 }
@@ -287,5 +290,11 @@ func TestOIDCFederatedLoginOverHTTP(t *testing.T) {
 	}
 	if rec := call(http.MethodGet, "/oidc/ACME:x/login", nil, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("non-canonical tenant path: %d", rec.Code)
+	}
+	// Tikti's own origin can never receive federation credentials.
+	own := &config.Config{IssuerBaseURL: "https://tikti.example"}
+	own.IAM.OIDC = config.OIDCConfig{Enabled: true, EncryptionKey: strings.Repeat("o", 32), AllowedReturnOrigins: []string{"https://tikti.example/"}}
+	if err := own.ValidateIAM(); err == nil || !strings.Contains(err.Error(), "own origin") {
+		t.Fatalf("Tikti's origin accepted as a return origin: %v", err)
 	}
 }

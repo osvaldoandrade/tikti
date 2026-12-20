@@ -30,7 +30,8 @@ tenant.
      through its own routes (`/oidc/{tid}/login|callback`,
      `/v1/admin/tenants/{tid}/oidc/idp`), which keep their contract: a generic
      OIDC IdP, no `preset`, `signup` or `directoryTenant`, the original audit
-     actions. `/federation/{tid}/default/…` answers 404.
+     actions. `/federation/{tid}/default/…` and
+     `/v1/admin/tenants/{tid}/identity-providers/default` answer 404.
    * a non-canonical `{tid}` answers 404 before any lookup.
 2. **Presets** pin every endpoint, so an administrator supplies only
    `clientId` and `clientSecret`. No endpoint ever comes from request input.
@@ -38,8 +39,8 @@ tenant.
    | preset | protocol | identity | e-mail trust |
    |---|---|---|---|
    | `google` | OIDC, issuer `https://accounts.google.com` (also accepted without scheme, as Google documents) | `sub` | `email_verified`; `hd` names a Workspace domain |
-   | `microsoft` | OIDC, issuer `https://login.microsoftonline.com/{GUID}/v2.0` | `sub` | asserted by the pinned directory (§2.2.1) |
-   | `facebook` | OAuth2 + Graph `GET /me?fields=id,name,email` (version pinned, currently v25.0) | `id` | never verified: Graph does not attest it |
+   | `microsoft` | OIDC, issuer `https://login.microsoftonline.com/{GUID}/v2.0` | `oid` (`sub` is pairwise per app) | asserted by the pinned directory (§2.2.1) |
+   | `facebook` | OAuth2 + Graph `GET /me?fields=id,name,email&appsecret_proof=…` (version pinned, currently v25.0) | `id` (app-scoped) | never verified: Graph does not attest it |
    | `github` | OAuth2 + `GET /user`, `GET /user/emails` | `id` | the primary e-mail with `verified: true` |
    | `oidc` | OIDC, administrator-supplied issuer (IAM-08 behaviour) | `sub` | `email_verified` |
 
@@ -49,10 +50,17 @@ tenant.
    A domain is resolved at configuration time through its discovery
    document, which names the directory's GUID issuer; the GUID is stored in
    lower case. `common`, `organizations` and `consumers` are refused: their
-   issuer varies. Entra emits no `email_verified`. An `email` counts as
+   issuer varies; the personal-account (MSA) directory
+   `9188040d-6c67-4c5b-b112-36a304b66dad` is refused too: anyone can create
+   an identity there. Entra emits no `email_verified`. An `email` counts as
    verified when the token's `tid` is the configured directory (which the
    tenant's own administrators control) and the optional claim `xms_edov` is
    not `false`. `preferred_username` and `upn` are never used.
+
+   The generic `oidc` preset (and the IAM-08 provider) refuses consumer
+   issuers (`https://accounts.google.com`, the MSA directory): they need
+   their preset's rules. The consumer presets accept no extra scopes, so
+   "Sign in with …" never asks for more than identity.
 
    Apple ("Sign in with Apple") needs `form_post` and a JWT client secret. It
    is deferred.
@@ -71,7 +79,10 @@ tenant.
      `open` together with `allowedDomains` is refused.
 
    Provisioning a tenant-local principal requires an e-mail the provider
-   vouches for (see the table).
+   vouches for (see the table). Records stored before these rules are read
+   strictly: `open` with domains reads as `domains`; GitHub, Facebook and
+   consumer issuers never pass a domain gate; consumer platforms never sign
+   up with `open`.
 4. **Account linking**: an identity is never attached to an existing account
    because the e-mail matches. Linking is explicit, re-authenticated and
    confirmed:
@@ -81,13 +92,16 @@ tenant.
      global account and, through it, reach the account's other tenants.
    * `POST /v1/accounts/identities/link {idToken, password, tenantId, provider, returnTo}`
      → `{authorizationUrl}`. The caller is an active **password** account
-     that re-enters its password (sign-in lockout applies), whose current
-     e-mail is **verified** (IAM-10) and which is a **member** of the tenant.
+     that re-enters its password (the sign-in rate limits and lockout apply,
+     plus 10 link starts per account per window), whose current e-mail is
+     **verified** (IAM-10) and which is a **member** of the tenant.
+     `returnTo` must be on an allowed app origin.
    * The provider callback does not write the link. It redirects to
      `returnTo#link_code=…&provider=…` (single use, 5 min).
    * `POST /v1/accounts/identities/link/confirm {idToken, linkCode}` writes
      `(tenant, subject) → userId` only when the caller is the account that
-     started the link. A link started by one account and completed in
+     started the link, the provider still exists and is linkable, and the
+     tenant is active. A link started by one account and completed in
      another person's browser (either direction) is never written.
    * One identity links to at most one account per tenant, whichever provider
      id authenticated it. An identity already provisioned as its own tenant
@@ -96,10 +110,15 @@ tenant.
    * `POST /v1/accounts/identities/list {idToken}` and
      `POST /v1/accounts/identities/unlink {idToken, tenantId, provider}`.
    * Links are removed when the provider is removed or switched to another
-     IdP (preset or issuer), when the account is recovered (IAM-10 password
-     reset), and when the account is found deleted at sign-in.
+     IdP (preset, issuer, or Facebook app, whose ids are app-scoped), when
+     the account is recovered (IAM-10 password reset, before the new password
+     exists), and when the account is found deleted at sign-in. Unlinking
+     stops future sign-ins; sessions already issued end with "sign out
+     everywhere".
    * A later login with a linked identity signs in **that** account if it is
-     still active and a member of the tenant:
+     still active and a member of the tenant, the provider is linkable, the
+     identity is not organization-managed (an `hd` appearing drops the link)
+     and the link still exists when the session is issued:
      * `amr = ["fed", preset]`;
      * the session gets a refresh token (IAM-05) and a sid (IAM-04);
      * MFA still applies (§2.6).
@@ -109,32 +128,44 @@ tenant.
      and the app's PKCE `code_challenge` (S256). It redirects to
      `returnTo#login_code=…`. The code is single use, lives 60 s and is
      redeemed with `POST /v1/accounts/federated/token {loginCode, codeVerifier}`
-     → `{idToken, expiresIn, refreshToken?, refreshExpiresIn?}`. Only linked
-     password accounts receive refresh tokens; federated principals keep
-     IAM-08 semantics.
+     → `{idToken, expiresIn, refreshToken?, refreshExpiresIn?}`, or
+     `{mfa: {code, mfaPendingCredential | mfaEnrollmentTicket, methods}}` when
+     a second factor must complete first (so the MFA continuation is bound
+     to the app's verifier too). Only linked password accounts receive
+     refresh tokens; federated principals keep IAM-08 semantics.
    * Credentials always travel in the URL **fragment**, never in the query,
      so they stay out of server logs and `Referer` headers; callbacks send
      `Referrer-Policy: no-referrer`.
+   * Credentials are delivered only to an allowed app origin, never to a
+     path of Tikti's own origin: browsers carry a fragment across redirects
+     that have none, and Tikti has routes that redirect to tenant-configured
+     IdPs. `allowedReturnOrigins` may not include Tikti's own origin, and
+     Tikti's redirects to providers end with an empty fragment. A cookie-mode
+     login to a Tikti path that needs MFA answers 401 instead.
 6. **MFA**: when the linked account is enrolled in MFA, or MFA is required
-   (IAM-02), the callback never issues a session. It redirects to
-   `returnTo#mfaPendingCredential=…&methods=…&code=MFA_REQUIRED`, finalized
-   with `POST /v1/accounts/mfa/finalize`, or to
+   (IAM-02), the callback never issues a session. In cookie mode it redirects
+   to the app at `returnTo#mfaPendingCredential=…&methods=…&code=MFA_REQUIRED`,
+   finalized with `POST /v1/accounts/mfa/finalize`, or to
    `returnTo#mfaEnrollmentTicket=…&code=MFA_ENROLLMENT_REQUIRED` for an
-   administrator who must enrol. The challenge records the federated first
+   administrator who must enrol; in code mode the continuation is inside the
+   login code (§2.5). The challenge records the federated first
    factor, so the session's `amr` is `["fed", preset, "mfa", …]`, never
    `pwd`.
-7. **Browser binding**: every login sets `__Host-tikti_fed` (Secure,
-   HttpOnly, SameSite=Lax, 10 min) and binds its state to it. A callback
-   that arrives without that cookie (login CSRF: a victim's browser opening
-   the attacker's callback URL) is refused. Link flows are bound by their
-   confirmation step instead (§2.4).
+7. **Browser binding**: every login sets (or renews) `__Host-tikti_fed`
+   (Secure, HttpOnly, SameSite=Lax, 10 min) and binds its state to it. A
+   callback that arrives without that cookie (login CSRF: a victim's browser
+   opening the attacker's callback URL) is refused. A login must therefore
+   start and finish in the same browser, on the `issuerBaseUrl` host. Link
+   flows are bound by their confirmation step instead (§2.4).
 8. **`returnTo`**: a same-origin path or an absolute URL on an allowed
-   origin. Bytes outside printable ASCII, backslashes and fragments are
-   refused (browsers strip tab and newline, so `/\t/evil.example` would leave
-   the origin); the redirect uses the re-serialized URL.
+   origin, at most 2 KiB. Bytes outside printable ASCII, backslashes and
+   fragments are refused (browsers strip tab and newline, so
+   `/\t/evil.example` would leave the origin; hash-routed apps need a
+   path-routed callback page); the redirect uses the re-serialized URL.
 9. **Tenant and abuse guards**: a missing or disabled tenant federates
-   nobody (404). Login, callback, code redemption and the identity routes are
-   rate limited per client IP (IPv6 per /64, 300 per 5 min).
+   nobody (404). Login and callback are rate limited per tenant and client
+   IP; code redemption and the identity routes per client IP (IPv6 per /64,
+   300 per 5 min).
 10. **Audit**: `federation.login`, `federation.link`, `federation.unlink`,
     `federation.links_revoked` and `federation.denied` (with a reason), all
     with the tenant. The IAM-08 provider keeps `oidc.login`.
@@ -147,7 +178,7 @@ iam:oidc:v1:idp:{tid}:{provider}            other providers
 iam:oidc:v1:idps:{tid}                      SET of provider ids
 iam:oidc:v1:link:{tid}:{h(subject)}         HASH {userId, provider, subject} (written by a Lua script)
 iam:oidc:v1:links:{userId}                  SET of "{tid}|{provider}|{subject}"
-iam:oidc:v1:plinks:{tid}:{provider}         SET of "{userId}|{subject}"
+iam:oidc:v1:plinks:{tid}:{provider}         SET of "{userId}|{h(subject)}" (removed atomically with its links)
 iam:oidc:v1:pending:{h(linkCode)}           pending link (5 min)
 iam:oidc:v1:code:{h(loginCode)}             sealed login code (60 s)
 ```

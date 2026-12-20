@@ -60,22 +60,32 @@ func validBinding(raw string) bool {
 	return err == nil && len(decoded) == 32
 }
 
-// bindBrowser returns the hash of this browser's binding secret and sets
-// the cookie when the browser has none. Concurrent logins in one browser
-// share the secret.
+// bindBrowser returns the hash of this browser's binding secret and (re)sets
+// the cookie, so it outlives every login it binds. Concurrent logins in one
+// browser share the secret.
 func (h *Handler) bindBrowser(c *gin.Context) string {
-	if raw, err := c.Cookie(BindingCookie); err == nil && validBinding(raw) {
-		return bindingHash(raw)
+	raw, err := c.Cookie(BindingCookie)
+	if err != nil || !validBinding(raw) {
+		secret := make([]byte, 32)
+		if _, err := io.ReadFull(rand.Reader, secret); err != nil {
+			return ""
+		}
+		raw = base64.RawURLEncoding.EncodeToString(secret)
 	}
-	secret := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, secret); err != nil {
-		return ""
-	}
-	raw := base64.RawURLEncoding.EncodeToString(secret)
 	// #nosec G124 -- the binding cookie is always Secure, HttpOnly and Lax.
 	http.SetCookie(c.Writer, &http.Cookie{Name: BindingCookie, Value: raw, Path: "/", Secure: true, HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, MaxAge: bindingCookieLife})
 	return bindingHash(raw)
+}
+
+// toProvider redirects to an identity provider. The empty fragment stops the
+// browser from carrying the current URL's fragment across the redirect
+// (WHATWG Fetch), so this route can never forward a credential off-site.
+func toProvider(c *gin.Context, target string) {
+	if !strings.Contains(target, "#") {
+		target += "#"
+	}
+	c.Redirect(http.StatusFound, target)
 }
 
 func browserBinding(c *gin.Context) string {
@@ -97,7 +107,7 @@ func (h *Handler) Login(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.Redirect(http.StatusFound, target)
+	toProvider(c, target)
 }
 
 // Callback handles GET /oidc/:tenantId/callback.
@@ -122,7 +132,7 @@ func (h *Handler) ProviderLogin(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	c.Redirect(http.StatusFound, target)
+	toProvider(c, target)
 }
 
 // ProviderCallback handles GET /federation/:tenantId/:provider/callback.
@@ -228,7 +238,7 @@ func (h *Handler) listLinks(c *gin.Context) {
 	if !ok {
 		return
 	}
-	links, err := h.svc.ListLinks(c.Request.Context(), req.IDToken)
+	links, err := h.svc.ListLinks(c.Request.Context(), req.IDToken, h.clientIP(c))
 	if err != nil {
 		writeError(c, err)
 		return
@@ -256,7 +266,7 @@ func (h *Handler) confirmLink(c *gin.Context) {
 	if !ok {
 		return
 	}
-	provider, err := h.svc.ConfirmLink(c.Request.Context(), req.IDToken, req.LinkCode)
+	provider, err := h.svc.ConfirmLink(c.Request.Context(), req.IDToken, req.LinkCode, h.clientIP(c))
 	if err != nil {
 		writeError(c, err)
 		return
@@ -269,7 +279,7 @@ func (h *Handler) unlink(c *gin.Context) {
 	if !ok {
 		return
 	}
-	removed, err := h.svc.Unlink(c.Request.Context(), req.IDToken, req.TenantID, req.Provider)
+	removed, err := h.svc.Unlink(c.Request.Context(), req.IDToken, req.TenantID, req.Provider, h.clientIP(c))
 	if err != nil {
 		writeError(c, err)
 		return
@@ -297,10 +307,15 @@ func (h *Handler) Put(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": ErrInvalidConfig.Error()})
 		return
 	}
+	provider, ok := h.providerParam(c)
+	if !ok {
+		writeError(c, ErrNotConfigured)
+		return
+	}
 	view, err := h.svc.Configure(c.Request.Context(), ConfigureCommand{
 		TenantID: c.Param("tenantId"), Actor: actor, Issuer: strings.TrimSpace(req.Issuer), ClientID: strings.TrimSpace(req.ClientID),
 		ClientSecret: req.ClientSecret, AllowedDomains: req.AllowedDomains, Scopes: req.Scopes,
-		ProviderID: h.providerParam(c), Preset: req.Preset, DirectoryTenant: strings.TrimSpace(req.DirectoryTenant), Signup: req.Signup,
+		ProviderID: provider, Preset: req.Preset, DirectoryTenant: strings.TrimSpace(req.DirectoryTenant), Signup: req.Signup,
 	})
 	if err != nil {
 		writeError(c, err)
@@ -309,11 +324,14 @@ func (h *Handler) Put(c *gin.Context) {
 	c.JSON(http.StatusOK, view)
 }
 
-func (h *Handler) providerParam(c *gin.Context) string {
-	if provider := c.Param("provider"); provider != "" {
-		return provider
+// providerParam names the provider of an admin route. The IAM-08 provider is
+// managed only through its own /oidc/idp routes ("" means one of those).
+func (h *Handler) providerParam(c *gin.Context) (string, bool) {
+	provider := c.Param("provider")
+	if provider == "" {
+		return DefaultProvider, true
 	}
-	return DefaultProvider
+	return provider, provider != DefaultProvider
 }
 
 // List handles GET /v1/admin/tenants/:tenantId/identity-providers.
@@ -329,7 +347,12 @@ func (h *Handler) List(c *gin.Context) {
 // Get handles GET /v1/admin/tenants/:tenantId/oidc/idp and
 // /identity-providers/:provider.
 func (h *Handler) Get(c *gin.Context) {
-	view, err := h.svc.GetProvider(c.Request.Context(), c.Param("tenantId"), h.providerParam(c))
+	provider, ok := h.providerParam(c)
+	if !ok {
+		writeError(c, ErrNotConfigured)
+		return
+	}
+	view, err := h.svc.GetProvider(c.Request.Context(), c.Param("tenantId"), provider)
 	if err != nil {
 		writeError(c, err)
 		return
@@ -341,7 +364,12 @@ func (h *Handler) Get(c *gin.Context) {
 // /identity-providers/:provider.
 func (h *Handler) Delete(c *gin.Context) {
 	actor, _ := h.actor(c)
-	if err := h.svc.RemoveProvider(c.Request.Context(), c.Param("tenantId"), h.providerParam(c), actor); err != nil {
+	provider, ok := h.providerParam(c)
+	if !ok {
+		writeError(c, ErrNotConfigured)
+		return
+	}
+	if err := h.svc.RemoveProvider(c.Request.Context(), c.Param("tenantId"), provider, actor); err != nil {
 		writeError(c, err)
 		return
 	}
@@ -355,7 +383,7 @@ func writeError(c *gin.Context, err error) {
 	case errors.Is(err, ErrInvalidConfig), errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrInvalidLinkCode):
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrInvalidState), errors.Is(err, ErrDenied), errors.Is(err, ErrUnauthenticated), errors.Is(err, ErrInvalidLoginCode),
-		errors.Is(err, ErrInvalidCredentials):
+		errors.Is(err, ErrInvalidCredentials), errors.Is(err, ErrMFANeedsApp):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 	case errors.Is(err, ErrLinkNotAllowed):
 		c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})

@@ -209,14 +209,17 @@ Mounted with `iam.oidc.enabled`; see `docs/iam/11-social-login.md`.
 |---|---|
 | `GET /federation/{tid}/{provider}/login?returnTo&response=cookie\|code&code_challenge` | Sets the browser-binding cookie and redirects to the provider. `response=code` needs an absolute `returnTo` on `iam.oidc.allowedReturnOrigins` and an S256 `code_challenge`; invalid input answers `400`, a missing or disabled tenant `404`, a flood `429` |
 | `GET /federation/{tid}/{provider}/callback` | Completes the login in the browser that started it. Sets the cookie, or redirects with `#login_code=…`, `#link_code=…&provider=…`, `#mfaPendingCredential=…` or `#mfaEnrollmentTicket=…` (always in the fragment). An `error` from the provider answers `401` without consuming the state |
-| `POST /v1/accounts/federated/token` `{loginCode, codeVerifier}` | Redeems a 60 s single-use login code; the verifier is mandatory |
-| `POST /v1/accounts/identities/link` `{idToken, password, tenantId, provider, returnTo}` | Starts linking: the password is re-entered, the e-mail must be verified and the caller a member of the tenant; only `github`, `facebook` and consumer `google` identities can be linked |
+| `POST /v1/accounts/federated/token` `{loginCode, codeVerifier}` | Redeems a 60 s single-use login code; the verifier is mandatory. Answers the session, or `{mfa:{code, mfaPendingCredential\|mfaEnrollmentTicket, methods}}` |
+| `POST /v1/accounts/identities/link` `{idToken, password, tenantId, provider, returnTo}` | Starts linking: the password is re-entered, the e-mail must be verified and the caller a member of the tenant; `returnTo` must be on an allowed app origin; only `github`, `facebook` and consumer `google` identities can be linked |
 | `POST /v1/accounts/identities/link/confirm` `{idToken, linkCode}` | Writes the link when the caller started it; `403` otherwise, `409` if the identity belongs to another account |
 | `POST /v1/accounts/identities/list` `{idToken}` · `/unlink` `{idToken, tenantId, provider}` | Manages links |
 | `GET /v1/admin/tenants/{tid}/identity-providers` · `GET\|PUT\|DELETE …/{provider}` | Admin; PUT `{preset, clientId, clientSecret, signup, allowedDomains, directoryTenant, issuer}`. Social presets default to `signup=existing` and refuse `open`; `domains` is Google Workspace (`hd`) only among them |
 
 The IAM-08 routes (`/oidc/{tid}/…`, `/v1/admin/tenants/{tid}/oidc/idp`) keep
-their contract; their logins are now bound to the browser as well.
+their contract; their logins are now bound to the browser as well, and a
+login must start and finish in one browser on the `issuerBaseUrl` host.
+Credentials are delivered only to `iam.oidc.allowedReturnOrigins`, which may
+not include Tikti's own origin.
 
 ### Account recovery (IAM-10)
 

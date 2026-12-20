@@ -192,6 +192,7 @@ type IDTokenClaims struct {
 	EmailVerified            bool
 	Name                     string
 	TenantID                 string
+	ObjectID                 string
 	HostedDomain             string
 	EmailDomainOwnerVerified *bool
 }
@@ -246,6 +247,7 @@ func (p *ProviderClient) VerifyIDTokenFor(ctx context.Context, check IDTokenChec
 	out.Email, _ = claims["email"].(string)
 	out.Name, _ = claims["name"].(string)
 	out.TenantID, _ = claims["tid"].(string)
+	out.ObjectID, _ = claims["oid"].(string)
 	out.HostedDomain, _ = claims["hd"].(string)
 	out.EmailVerified = claimBool(claims["email_verified"])
 	if value, present := claims["xms_edov"]; present {

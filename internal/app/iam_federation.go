@@ -8,6 +8,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/osvaldoandrade/tikti/internal/controllers"
+	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/oidc"
 	"github.com/osvaldoandrade/tikti/internal/iam/recovery"
 	"github.com/osvaldoandrade/tikti/internal/repository"
@@ -66,11 +67,18 @@ func (p passwordReauthentication) ReauthenticatePassword(ctx context.Context, us
 }
 
 // federatedLinkRevoker removes the linked identities of a recovered account
-// (IAM-10 → IAM-11).
-type federatedLinkRevoker struct{ store oidc.Store }
+// (IAM-10 → IAM-11) and audits it.
+type federatedLinkRevoker struct {
+	store oidc.Store
+	audit audit.Sink
+}
 
 func (r federatedLinkRevoker) RevokeAfterRecovery(ctx context.Context, userID string) (int, error) {
-	return r.store.DeleteUserLinks(ctx, userID)
+	removed, err := r.store.DeleteUserLinks(ctx, userID)
+	if err == nil && removed > 0 && r.audit != nil {
+		_ = r.audit.Record(ctx, audit.Event{Action: "federation.unlink", Outcome: audit.OutcomeSuccess, Actor: userID, Target: userID, Reason: "account_recovered"})
+	}
+	return removed, err
 }
 
 type fullSessionIssuer interface {

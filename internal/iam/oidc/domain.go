@@ -25,6 +25,9 @@ var (
 	ErrInvalidLinkCode    = errors.New("invalid or expired link code")
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrUnauthenticated    = errors.New("invalid token")
+	// ErrMFANeedsApp: a second factor can only continue at an allowed app
+	// origin, never at a path of Tikti's own origin.
+	ErrMFANeedsApp = errors.New("multi-factor authentication requires a returnTo on an allowed app origin")
 )
 
 // DefaultProvider is the IAM-08 single-IdP configuration of a tenant.
@@ -85,6 +88,9 @@ func (c *IdPConfig) PresetID() string {
 // existing (docs/iam/11-social-login.md §2.3).
 func (c *IdPConfig) SignupPolicy() string {
 	switch {
+	case c.Signup == SignupOpen && len(c.AllowedDomains) > 0:
+		// Stored before open+domains was refused: the stricter reading.
+		return SignupDomains
 	case c.Signup != "":
 		return c.Signup
 	case len(c.AllowedDomains) > 0:
@@ -171,10 +177,32 @@ type LoginResult struct {
 	MFA              *domain.MFAChallengeError
 }
 
-// SessionTokens is what a login code redeems for.
+// SessionTokens is what a login code redeems for: a session, or the second
+// factor that must complete first (MFA).
 type SessionTokens struct {
-	IDToken          string `json:"idToken"`
-	ExpiresIn        int    `json:"expiresIn"`
-	RefreshToken     string `json:"refreshToken,omitempty"`
-	RefreshExpiresIn int    `json:"refreshExpiresIn,omitempty"`
+	IDToken          string           `json:"idToken,omitempty"`
+	ExpiresIn        int              `json:"expiresIn,omitempty"`
+	RefreshToken     string           `json:"refreshToken,omitempty"`
+	RefreshExpiresIn int              `json:"refreshExpiresIn,omitempty"`
+	MFA              *MFAContinuation `json:"mfa,omitempty"`
+}
+
+// MFAContinuation is a pending second factor delivered through a login code,
+// so it is bound to the app's PKCE verifier like a session would be.
+type MFAContinuation struct {
+	Code              string   `json:"code"`
+	PendingCredential string   `json:"mfaPendingCredential,omitempty"`
+	EnrollmentTicket  string   `json:"mfaEnrollmentTicket,omitempty"`
+	Methods           []string `json:"methods"`
+}
+
+// NewMFAContinuation names the credential by its kind.
+func NewMFAContinuation(challenge *domain.MFAChallengeError) *MFAContinuation {
+	out := &MFAContinuation{Code: challenge.Kind, Methods: challenge.Methods}
+	if challenge.Kind == domain.MFAChallengeEnrollmentRequired {
+		out.EnrollmentTicket = challenge.Credential
+	} else {
+		out.PendingCredential = challenge.Credential
+	}
+	return out
 }

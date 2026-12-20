@@ -178,7 +178,7 @@ func setupAccountRecovery(engine *gin.Engine, cfg *config.Config, deps iamDepend
 	}
 	if cfg.IAM.OIDC.Enabled {
 		// A recovered account loses the identities linked to it (IAM-11).
-		recoveryDeps.Revoker = federatedLinkRevoker{store: oidc.NewRedisStore(deps.redis)}
+		recoveryDeps.Revoker = federatedLinkRevoker{store: oidc.NewRedisStore(deps.redis), audit: deps.audit}
 	}
 	svc, err := recovery.NewService(recoveryDeps, recovery.Policy{
 		ResetURL: cfg.IAM.AccountRecovery.ResetURL, VerifyEmailURL: cfg.IAM.AccountRecovery.VerifyEmailURL,

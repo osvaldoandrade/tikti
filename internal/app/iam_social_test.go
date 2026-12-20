@@ -199,6 +199,11 @@ func (f *socialHTTP) startLogin(target string) (string, string) {
 	if rec.Code != http.StatusFound || err != nil {
 		f.t.Fatalf("login %s: %d %s", target, rec.Code, rec.Body)
 	}
+	// An empty fragment stops the browser from carrying the current URL's
+	// fragment to the provider.
+	if !strings.HasSuffix(rec.Header().Get("Location"), "#") {
+		f.t.Fatalf("provider redirect without an empty fragment: %s", rec.Header().Get("Location"))
+	}
 	q := location.Query()
 	if strings.HasPrefix(location.String(), f.idp.server.URL) {
 		f.idp.mu.Lock()
@@ -234,7 +239,7 @@ func fragmentOf(t *testing.T, rec *httptest.ResponseRecorder) (string, url.Value
 // confirmation answer.
 func (f *socialHTTP) link(idToken, confirmToken string) *httptest.ResponseRecorder {
 	f.t.Helper()
-	rec := f.call(http.MethodPost, "/v1/accounts/identities/link", map[string]string{"idToken": idToken, "password": "alice pass phrase", "tenantId": "acme", "provider": "github", "returnTo": "/settings"}, nil)
+	rec := f.call(http.MethodPost, "/v1/accounts/identities/link", map[string]string{"idToken": idToken, "password": "alice pass phrase", "tenantId": "acme", "provider": "github", "returnTo": "https://app.example/settings"}, nil)
 	var begin map[string]string
 	_ = json.Unmarshal(rec.Body.Bytes(), &begin)
 	if rec.Code != http.StatusOK || !strings.HasPrefix(begin["authorizationUrl"], f.github.URL) {
@@ -245,15 +250,19 @@ func (f *socialHTTP) link(idToken, confirmToken string) *httptest.ResponseRecord
 	// binds it to the account.
 	rec = f.callback("github", "gh-code", authorize.Query().Get("state"), "")
 	target, values := fragmentOf(f.t, rec)
-	if rec.Code != http.StatusFound || target != "/settings" || values.Get("link_code") == "" || values.Get("provider") != "github" {
+	if rec.Code != http.StatusFound || target != "https://app.example/settings" || values.Get("link_code") == "" || values.Get("provider") != "github" {
 		f.t.Fatalf("link callback: %d %s", rec.Code, rec.Header().Get("Location"))
 	}
 	return f.call(http.MethodPost, "/v1/accounts/identities/link/confirm", map[string]string{"idToken": confirmToken, "linkCode": values.Get("link_code")}, nil)
 }
 
-func (f *socialHTTP) githubLogin() *httptest.ResponseRecorder {
+func (f *socialHTTP) githubLogin(returnTo ...string) *httptest.ResponseRecorder {
 	f.t.Helper()
-	state, cookie := f.startLogin("/federation/acme/github/login")
+	target := "/federation/acme/github/login"
+	if len(returnTo) > 0 {
+		target += "?returnTo=" + url.QueryEscape(returnTo[0])
+	}
+	state, cookie := f.startLogin(target)
 	return f.callback("github", "gh-code", state, cookie)
 }
 
@@ -306,6 +315,18 @@ func TestSocialLoginOverHTTP(t *testing.T) {
 	}
 	if rec := f.call(http.MethodGet, "/v1/admin/tenants/acme/identity-providers", nil, admin); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "secret") {
 		t.Fatalf("list: %d %s", rec.Code, rec.Body)
+	}
+	// The IAM-08 provider is managed only through /oidc/idp.
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		if rec := f.call(method, "/v1/admin/tenants/acme/identity-providers/default", map[string]any{"issuer": f.idp.server.URL, "clientId": "c", "clientSecret": "s"}, admin); rec.Code != http.StatusNotFound {
+			t.Fatalf("%s identity-providers/default: %d", method, rec.Code)
+		}
+	}
+	// A browser that already has the binding cookie gets it renewed.
+	first := f.call(http.MethodGet, "/federation/acme/github/login", nil, nil)
+	again := f.call(http.MethodGet, "/federation/acme/github/login", nil, map[string]string{"Cookie": bindingCookie(t, first)})
+	if bindingCookie(t, again) != bindingCookie(t, first) {
+		t.Fatal("the binding secret changed for the same browser")
 	}
 
 	// Google Workspace (hd) to an SPA: the login code travels in the
@@ -407,9 +428,14 @@ func TestSocialLoginOverHTTP(t *testing.T) {
 	_, start := postJSON(f.router, "/v1/accounts/mfa/totp/enroll", map[string]string{"idToken": alice})
 	_, activated := postJSON(f.router, "/v1/accounts/mfa/totp/activate", map[string]string{"idToken": alice, "code": totpNow(t, start["secret"].(string))})
 	recoveryCode := activated["recoveryCodes"].([]any)[0].(string)
-	rec = f.githubLogin()
+	// The continuation never goes to a path of Tikti's own origin, where a
+	// redirect route could carry the fragment off-site.
+	if rec := f.githubLogin(); rec.Code != http.StatusUnauthorized || sessionCookie(rec, f.cfg.IAM.OIDC.CookieName) != nil {
+		t.Fatalf("MFA continuation to Tikti's origin: %d %s", rec.Code, rec.Header().Get("Location"))
+	}
+	rec = f.githubLogin("https://app.example/cb")
 	target, values = fragmentOf(t, rec)
-	if rec.Code != http.StatusFound || target != "/" || values.Get("mfaPendingCredential") == "" || values.Get("code") != domain.MFAChallengeRequired || sessionCookie(rec, f.cfg.IAM.OIDC.CookieName) != nil {
+	if rec.Code != http.StatusFound || target != "https://app.example/cb" || values.Get("mfaPendingCredential") == "" || values.Get("code") != domain.MFAChallengeRequired || sessionCookie(rec, f.cfg.IAM.OIDC.CookieName) != nil {
 		t.Fatalf("MFA redirect: %d %s", rec.Code, rec.Header().Get("Location"))
 	}
 	rec, body := postJSON(f.router, "/v1/accounts/mfa/finalize", map[string]string{"mfaPendingCredential": values.Get("mfaPendingCredential"), "method": "recovery_code", "code": recoveryCode})
@@ -432,7 +458,7 @@ func TestSocialLoginOverHTTP(t *testing.T) {
 	if err := f.users.UpdateUser(t.Context(), carolUser); err != nil {
 		t.Fatal(err)
 	}
-	rec = f.githubLogin()
+	rec = f.githubLogin("https://app.example/cb")
 	_, values = fragmentOf(t, rec)
 	ticket := values.Get("mfaEnrollmentTicket")
 	if rec.Code != http.StatusFound || ticket == "" || values.Get("code") != domain.MFAChallengeEnrollmentRequired || values.Get("mfaPendingCredential") != "" {
