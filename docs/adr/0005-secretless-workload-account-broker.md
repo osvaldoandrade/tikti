@@ -184,6 +184,16 @@ Robustness rules, from an independent review of this change:
   refresh_not_enabled`, `403 access_denied`, `409 concurrent_refresh`. A BFF
   ends a browser session only on these, never on a projected-token failure or
   an edge answer with the same status.
+- Second review (2026-12-20): the public `/v1/accounts/token/revoke` ignores
+  bound tokens, as it ignores unknown ones, so only the bound client ends a
+  bound family. A repeat of the previous token re-reads the family after the
+  exchange and is refused when a revocation or a later rotation landed
+  meanwhile. Successors are recognized under every jwtSecret the key rotation
+  still accepts (`iam.keyRotation.previousJwtSecrets`), so a retry served by a
+  replica on the other secret during a rotation recovers. Rotate in two
+  phases (first list the next secret as a previous one everywhere, then make
+  it active) so that every replica knows both secrets before any derives
+  with the new one.
 - Known limitation: with `iam.sessions.enabled`, the family's Tikti session
   is extended only to the idToken lifetime on each refresh, so the idle limit
   becomes one hour instead of `idleTimeoutHours`. Production runs without
@@ -195,7 +205,13 @@ two exact edge aliases with sanitize-identity and a rate limit; deploy a BFF
 that accepts the optional fields; only then set `refreshTokens: true` on its
 client. Rollback is the reverse: clear the flag (new sessions stop carrying
 refresh tokens and refresh answers 403), then remove the edge rules. Existing
-families expire on their own or can be ended with `RevokeUser`.
+families stay stored until their absolute expiry (720 h by default): turning
+the flag back on within their idle window revives them. A user's families end
+at their next use once the user's token version changes (password change,
+suspension, account deletion, global revocation); no endpoint deletes every
+family at once. An image older than this amendment refuses bound tokens
+outright: they carry their own `rtb_` prefix, which it does not parse, so a
+rollback cannot rotate a bound family as an interactive one.
 
 ## Rollout
 

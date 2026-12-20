@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	miniredis "github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
@@ -93,5 +94,28 @@ func TestBrokerRefreshRequiresABoundIssuer(t *testing.T) {
 	userService := services.NewUserService(users, nil, nil, nil, cfg.JwtSecret, cfg.IssuerBaseURL, cfg.DefaultAudience, cfg.JwksPrivateKey, cfg.JwksKeyID, refreshOptions(cfg, nil)...)
 	if _, err := userService.SignIn(t.Context(), domain.SignInReq{Email: "reader@example.com", Password: "correct horse battery", RefreshBinding: "broker"}); err == nil {
 		t.Fatal("a bound sign-in without a refresh authority must fail closed")
+	}
+}
+
+// Bound-family successors are recognized under every jwtSecret the key
+// rotation still accepts; the active secret derives new ones.
+func TestRefreshSuccessorKeysFollowTheKeyRotation(t *testing.T) {
+	keyPEM, _ := testRSAKeyPEM(t)
+	active, previous := strings.Repeat("a", 32), strings.Repeat("p", 32)
+	plain := &config.Config{JwtSecret: active, JwksPrivateKey: keyPEM, JwksKeyID: "k1", IssuerBaseURL: "https://issuer.example"}
+	if keys := refreshSuccessorKeys(plain); len(keys) != 1 || string(keys[0]) != string(refreshSuccessorKey(active)) {
+		t.Fatalf("without rotation only the active secret derives: %d keys", len(keys))
+	}
+	rotated := &config.Config{JwtSecret: active, JwksPrivateKey: keyPEM, JwksKeyID: "k1", IssuerBaseURL: "https://issuer.example"}
+	rotated.IAM.KeyRotation = config.KeyRotationConfig{Enabled: true, PreviousJWTSecrets: []config.PreviousSecretConfig{{Secret: previous, NotAfter: time.Now().Add(time.Hour)}}}
+	if err := rotated.ValidateIAM(); err != nil {
+		t.Fatal(err)
+	}
+	keys := refreshSuccessorKeys(rotated)
+	if len(keys) != 2 || string(keys[0]) != string(refreshSuccessorKey(active)) || string(keys[1]) != string(refreshSuccessorKey(previous)) {
+		t.Fatalf("the active secret first, then the previous one: %d keys", len(keys))
+	}
+	if string(keys[0]) == active || string(keys[1]) == previous {
+		t.Fatal("successor keys are derived, never the secrets themselves")
 	}
 }

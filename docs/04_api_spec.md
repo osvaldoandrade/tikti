@@ -543,7 +543,7 @@ other client keeps the exact five-field response above.
   "localId": "<uuid>",
   "email": "reader@example.com",
   "expiresIn": 900,
-  "refreshToken": "rt_<family>.<secret>",
+  "refreshToken": "rtb_<family>.<secret>",
   "refreshExpiresIn": 604800
 }
 ```
@@ -561,7 +561,7 @@ Renews a session without the password. Only a client configured with
 other broker endpoints. The body holds exactly the refresh token:
 
 ```json
-{ "refreshToken": "rt_<family>.<secret>" }
+{ "refreshToken": "rtb_<family>.<secret>" }
 ```
 
 Tikti rotates the token (the presented one stops working), re-validates the

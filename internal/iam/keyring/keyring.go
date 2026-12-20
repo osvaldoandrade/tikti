@@ -106,6 +106,20 @@ func (k *Keyring) ActiveKID() string { return k.rsa[0].KID }
 // ActiveHMACKID returns the kid stamped on new HS256 tokens ("" for none).
 func (k *Keyring) ActiveHMACKID() string { return k.hmac[0].KID }
 
+// HMACSecrets returns copies of the HS256 secrets still in use: the active
+// one first, then each previous one before its NotAfter.
+func (k *Keyring) HMACSecrets() [][]byte {
+	now := k.now()
+	out := make([][]byte, 0, len(k.hmac))
+	for index, secret := range k.hmac {
+		if index > 0 && !secret.NotAfter.IsZero() && !now.Before(secret.NotAfter) {
+			continue
+		}
+		out = append(out, append([]byte(nil), secret.Secret...))
+	}
+	return out
+}
+
 // rsaKey selects a live RS256 key. An empty kid selects the active key so
 // tokens minted before kid stamping keep validating.
 func (k *Keyring) rsaKey(kid string) (*rsa.PublicKey, bool) {

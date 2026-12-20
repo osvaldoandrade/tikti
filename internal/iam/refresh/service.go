@@ -43,9 +43,9 @@ type Service struct {
 	policy   Policy
 	now      func() time.Time
 	random   io.Reader
-	// successorKey, when set, derives the successor of a bound family from
+	// successorKeys, when set, derive the successor of a bound family from
 	// the secret it replaces (HMAC), which makes replays answerable.
-	successorKey []byte
+	successorKeys [][]byte
 }
 
 // Option customizes a Service.
@@ -59,7 +59,22 @@ func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = 
 // successor. Only the server can compute it; an empty key keeps random
 // successors.
 func WithSuccessorKey(key []byte) Option {
-	return func(s *Service) { s.successorKey = append([]byte(nil), key...) }
+	return WithSuccessorKeys(key)
+}
+
+// WithSuccessorKeys derives new successors with keys[0] and still recognizes
+// successors derived with the others (previous keys during a jwtSecret
+// rotation), so a lost-response retry that lands on another key is not
+// mistaken for reuse. Empty keys are ignored.
+func WithSuccessorKeys(keys ...[]byte) Option {
+	return func(s *Service) {
+		s.successorKeys = nil
+		for _, key := range keys {
+			if len(key) > 0 {
+				s.successorKeys = append(s.successorKeys, append([]byte(nil), key...))
+			}
+		}
+	}
 }
 
 // NewService wires the use cases. sessions may be bound later with
@@ -114,7 +129,7 @@ func (s *Service) issue(ctx context.Context, binding, userID string, tokenVersio
 	if err := s.store.Create(ctx, family); err != nil {
 		return "", 0, ErrUnavailable
 	}
-	return formatToken(familyID, secret), int(s.policy.IdleTimeout / time.Second), nil
+	return formatToken(familyID, secret, binding != ""), int(s.policy.IdleTimeout / time.Second), nil
 }
 
 // Refresh rotates a refresh token and issues a new idToken. It serves only
@@ -142,8 +157,8 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 	if s.sessions == nil {
 		return nil, ErrUnavailable
 	}
-	familyID, secret, ok := parseToken(token)
-	if !ok {
+	familyID, secret, bound, ok := parseToken(token)
+	if !ok || bound != (binding != "") {
 		return nil, ErrInvalidGrant
 	}
 	family, err := s.store.Get(ctx, familyID)
@@ -162,11 +177,14 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		return nil, ErrInvalidGrant
 	}
 	presented := hashSecret(secret)
-	replay := false
+	replay, replayed := false, ""
 	if !equal(presented, family.CurrentHash) {
+		if next, ok := s.replayable(family, secret, presented, now); ok {
+			replay, replayed = true, next
+		}
 		switch {
-		case s.replayable(family, secret, presented, now):
-			replay = true
+		case replay:
+			// Accepted: answered below with the stored successor.
 		case equal(presented, family.PreviousHash) && now.Sub(family.RotatedAt) <= concurrentGrace:
 			return nil, ErrConcurrentRefresh
 		default:
@@ -194,8 +212,20 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 	if replay {
 		// The rotation that consumed this token already happened and its
 		// response was lost: hand back the same successor with fresh
-		// credentials. The family does not change.
-		session.RefreshToken = formatToken(family.ID, s.successor(family.ID, family.Generation-1, secret))
+		// credentials. The family does not change, but it must still be the
+		// one this replay was checked against: a revocation (logout, reuse,
+		// role loss) or a later rotation during the exchange wins.
+		current, err := s.store.Get(ctx, family.ID)
+		if err != nil {
+			if errors.Is(err, ErrInvalidGrant) {
+				return nil, ErrInvalidGrant
+			}
+			return nil, ErrUnavailable
+		}
+		if current.Revision != family.Revision || !equal(current.CurrentHash, family.CurrentHash) {
+			return nil, ErrInvalidGrant
+		}
+		session.RefreshToken = formatToken(family.ID, replayed, true)
 		session.RefreshExpiresIn = int(family.IdleExpiry.Sub(now) / time.Second)
 		_ = s.audit.Record(ctx, audit.Event{Time: now, Action: "refresh.replay", Outcome: audit.OutcomeSuccess, Actor: family.UserID, Target: family.ID})
 		return session, nil
@@ -212,8 +242,8 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		if errors.Is(err, ErrConflict) {
 			// A parallel refresh of the same token won. A derived successor is
 			// the one it stored, so this caller can receive it as well.
-			if winner, ok := s.sameSuccessor(ctx, family.ID, presented, nextSecret); ok {
-				session.RefreshToken = formatToken(family.ID, nextSecret)
+			if winner, stored, ok := s.sameSuccessor(ctx, family.ID, family.Generation-1, presented, secret); ok {
+				session.RefreshToken = formatToken(family.ID, stored, true)
 				session.RefreshExpiresIn = int(winner.IdleExpiry.Sub(now) / time.Second)
 				return session, nil
 			}
@@ -221,53 +251,74 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		}
 		return nil, ErrUnavailable
 	}
-	session.RefreshToken = formatToken(family.ID, nextSecret)
+	session.RefreshToken = formatToken(family.ID, nextSecret, family.Binding != "")
 	session.RefreshExpiresIn = int(family.IdleExpiry.Sub(now) / time.Second)
 	_ = s.audit.Record(ctx, audit.Event{Time: now, Action: "refresh.rotate", Outcome: audit.OutcomeSuccess, Actor: family.UserID, Target: family.ID})
 	return session, nil
 }
 
-// derives reports whether the family's successors come from successorKey.
+// derives reports whether the family's successors come from successorKeys.
 func (s *Service) derives(family *Family) bool {
-	return family.Binding != "" && len(s.successorKey) > 0
+	return family.Binding != "" && len(s.successorKeys) > 0
 }
 
-// successor derives the secret that replaces secret at generation. It is
-// keyed, so holding an old token never reveals a later one.
-func (s *Service) successor(familyID string, generation int, secret string) string {
-	mac := hmac.New(sha256.New, s.successorKey)
+// successor derives with key the secret that replaces secret at generation.
+// It is keyed, so holding an old token never reveals a later one.
+func successor(key []byte, familyID string, generation int, secret string) string {
+	mac := hmac.New(sha256.New, key)
 	_, _ = mac.Write([]byte(successorLabel + "\x00" + familyID + "\x00" + strconv.Itoa(generation) + "\x00" + secret))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func (s *Service) nextSecret(family *Family, secret string) (string, error) {
 	if s.derives(family) {
-		return s.successor(family.ID, family.Generation, secret), nil
+		return successor(s.successorKeys[0], family.ID, family.Generation, secret), nil
 	}
 	return randomString(s.random, secretBytes)
 }
 
-// replayable accepts the previous token of a derived family once more,
-// within boundReplayGrace, when the stored successor is the one it derives.
-func (s *Service) replayable(family *Family, secret string, presented []byte, now time.Time) bool {
-	return s.derives(family) && family.Generation > 1 && equal(presented, family.PreviousHash) &&
-		now.Sub(family.RotatedAt) <= boundReplayGrace &&
-		equal(hashSecret(s.successor(family.ID, family.Generation-1, secret)), family.CurrentHash)
-}
-
-// sameSuccessor reports whether the stored family rotated presented into
-// nextSecret, as a parallel refresh of a derived family does.
-func (s *Service) sameSuccessor(ctx context.Context, familyID string, presented []byte, nextSecret string) (*Family, bool) {
-	winner, err := s.store.Get(ctx, familyID)
-	if err != nil || !equal(winner.PreviousHash, presented) || !equal(winner.CurrentHash, hashSecret(nextSecret)) {
-		return nil, false
+// storedSuccessor returns the successor of secret at generation that any
+// known key derives and whose hash is stored, if one does.
+func (s *Service) storedSuccessor(familyID string, generation int, secret string, stored []byte) (string, bool) {
+	for _, key := range s.successorKeys {
+		if candidate := successor(key, familyID, generation, secret); equal(hashSecret(candidate), stored) {
+			return candidate, true
+		}
 	}
-	return winner, true
+	return "", false
 }
 
-// Revoke ends the family of token (logout). Unknown tokens are ignored.
+// replayable accepts the previous token of a derived family once more,
+// within boundReplayGrace, when the stored successor is one it derives, and
+// returns that successor.
+func (s *Service) replayable(family *Family, secret string, presented []byte, now time.Time) (string, bool) {
+	if !s.derives(family) || family.Generation <= 1 || !equal(presented, family.PreviousHash) ||
+		now.Sub(family.RotatedAt) > boundReplayGrace {
+		return "", false
+	}
+	return s.storedSuccessor(family.ID, family.Generation-1, secret, family.CurrentHash)
+}
+
+// sameSuccessor reports whether the stored family rotated presented, at
+// generation, into a successor of secret that a known key derives, as a
+// parallel refresh of a derived family does, and returns it.
+func (s *Service) sameSuccessor(ctx context.Context, familyID string, generation int, presented []byte, secret string) (*Family, string, bool) {
+	winner, err := s.store.Get(ctx, familyID)
+	if err != nil || winner.Generation != generation+1 || !equal(winner.PreviousHash, presented) {
+		return nil, "", false
+	}
+	stored, ok := s.storedSuccessor(familyID, generation, secret, winner.CurrentHash)
+	if !ok {
+		return nil, "", false
+	}
+	return winner, stored, true
+}
+
+// Revoke ends the family of token (logout). Unknown tokens and tokens of
+// bound families are ignored: only the bound caller ends those
+// (RevokeBound).
 func (s *Service) Revoke(ctx context.Context, token string) error {
-	return s.revoke(ctx, token, func(*Family) bool { return true })
+	return s.revoke(ctx, token, func(family *Family, bound bool) bool { return !bound && family.Binding == "" })
 }
 
 // RevokeBound ends a family only when it carries binding; any other token is
@@ -276,11 +327,11 @@ func (s *Service) RevokeBound(ctx context.Context, binding, token string) error 
 	if binding == "" {
 		return nil
 	}
-	return s.revoke(ctx, token, func(family *Family) bool { return family.Binding == binding })
+	return s.revoke(ctx, token, func(family *Family, bound bool) bool { return bound && family.Binding == binding })
 }
 
-func (s *Service) revoke(ctx context.Context, token string, owned func(*Family) bool) error {
-	familyID, secret, ok := parseToken(token)
+func (s *Service) revoke(ctx context.Context, token string, owned func(*Family, bool) bool) error {
+	familyID, secret, bound, ok := parseToken(token)
 	if !ok {
 		return nil
 	}
@@ -292,7 +343,7 @@ func (s *Service) revoke(ctx context.Context, token string, owned func(*Family) 
 		return ErrUnavailable
 	}
 	presented := hashSecret(secret)
-	if !owned(family) || !equal(presented, family.CurrentHash) && !equal(presented, family.PreviousHash) {
+	if !owned(family, bound) || !equal(presented, family.CurrentHash) && !equal(presented, family.PreviousHash) {
 		return nil
 	}
 	if err := s.store.Delete(ctx, family); err != nil {

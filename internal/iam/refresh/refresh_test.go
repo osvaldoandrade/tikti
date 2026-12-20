@@ -165,7 +165,7 @@ func TestBoundFamilyRotatesOnlyThroughItsBinding(t *testing.T) {
 		t.Fatalf("an empty binding must not start a public family: %v", err)
 	}
 	token, expiresIn, err := f.svc.IssueBoundFamily(ctx, "broker:bereia", "alice", 0, nil, "sid-1")
-	if err != nil || !strings.HasPrefix(token, "rt_") || expiresIn != 7*24*3600 {
+	if err != nil || !strings.HasPrefix(token, "rtb_") || expiresIn != 7*24*3600 {
 		t.Fatalf("issue: %q %d %v", token, expiresIn, err)
 	}
 	if _, err := f.svc.Refresh(ctx, token); !errors.Is(err, ErrInvalidGrant) {

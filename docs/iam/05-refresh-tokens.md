@@ -29,7 +29,8 @@ refresh for partner keys (they mint tokens directly, IAM-00).
 
 ## 3. Token and family
 
-Wire format `rt_<familyId>.<secret>` (familyId 128-bit, secret 256-bit,
+Wire format `rt_<familyId>.<secret>`, or `rtb_<familyId>.<secret>` for a bound
+family (§7a) (familyId 128-bit, secret 256-bit,
 base64url). Only `SHA-256(secret)` is stored.
 
 ```
@@ -58,7 +59,8 @@ cannot both win.
 ```
 internal/iam/refresh/
   domain.go   token.go (format/hash, pure)   ports.go
-  service.go  (Issue, Refresh, Revoke, RevokeUser)
+  service.go  (Issue, Refresh, Revoke, RevokeUser; IssueBoundFamily,
+               RefreshBound, RevokeBound for bound families)
   redis_store.go   http.go
 internal/services:
   RefreshTokenIssuer port + WithRefreshTokens  → attaches refreshToken to
@@ -113,6 +115,13 @@ successor (`refresh.replay` audit event) without changing the family; a
 parallel rotation that loses the compare-and-swap returns it as well. Only the
 server can derive successors, so an old token never reveals a later one.
 Interactive families keep random successors and the 10 s `409` grace.
+
+Bound tokens use the `rtb_` prefix; a token whose prefix does not match its
+family is an invalid grant. The public revoke endpoint ignores bound tokens.
+A repeat of the previous token re-reads the family after the exchange and is
+refused if it was revoked or rotated again meanwhile. Successor keys come
+from the active jwtSecret and from each previous secret the key rotation
+still accepts, so a retry served by a replica on the other secret recovers.
 
 ## 8. Test plan
 

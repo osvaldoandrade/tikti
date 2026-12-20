@@ -10,8 +10,12 @@ import (
 
 const (
 	tokenPrefix = "rt_"
-	familyBytes = 16
-	secretBytes = 32
+	// boundTokenPrefix marks tokens of bound families. Code that predates
+	// bound families accepts only tokenPrefix, so after an image rollback it
+	// refuses these tokens instead of rotating them as interactive ones.
+	boundTokenPrefix = "rtb_"
+	familyBytes      = 16
+	secretBytes      = 32
 )
 
 func randomString(random io.Reader, size int) (string, error) {
@@ -22,19 +26,29 @@ func randomString(random io.Reader, size int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// formatToken renders rt_<family>.<secret>.
-func formatToken(familyID, secret string) string { return tokenPrefix + familyID + "." + secret }
+// formatToken renders rt_<family>.<secret>, or rtb_<family>.<secret> for a
+// bound family.
+func formatToken(familyID, secret string, bound bool) string {
+	if bound {
+		return boundTokenPrefix + familyID + "." + secret
+	}
+	return tokenPrefix + familyID + "." + secret
+}
 
-// parseToken splits a refresh token; it never returns partial results.
-func parseToken(raw string) (familyID, secret string, ok bool) {
-	if !strings.HasPrefix(raw, tokenPrefix) {
-		return "", "", false
+// parseToken splits a refresh token and reports whether it names a bound
+// family; it never returns partial results.
+func parseToken(raw string) (familyID, secret string, bound, ok bool) {
+	rest, found := strings.CutPrefix(raw, boundTokenPrefix)
+	if found {
+		bound = true
+	} else if rest, found = strings.CutPrefix(raw, tokenPrefix); !found {
+		return "", "", false, false
 	}
-	familyID, secret, found := strings.Cut(strings.TrimPrefix(raw, tokenPrefix), ".")
+	familyID, secret, found = strings.Cut(rest, ".")
 	if !found || !decodes(familyID, familyBytes) || !decodes(secret, secretBytes) {
-		return "", "", false
+		return "", "", false, false
 	}
-	return familyID, secret, true
+	return familyID, secret, bound, true
 }
 
 func decodes(value string, size int) bool {
