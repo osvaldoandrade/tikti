@@ -27,6 +27,7 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/iam/notify"
 	"github.com/osvaldoandrade/tikti/internal/iam/oidc"
+	"github.com/osvaldoandrade/tikti/internal/iam/recovery"
 	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
 	"github.com/osvaldoandrade/tikti/internal/iam/review"
 	"github.com/osvaldoandrade/tikti/internal/iam/scim"
@@ -57,6 +58,8 @@ type iamDependencies struct {
 	credentialGuard *credential.Guard
 	// notifications overrides the configured publisher (tests only).
 	notifications notify.Publisher
+	// recoveryReady receives the recovery service (tests only: Drain).
+	recoveryReady func(*recovery.Service)
 	// oidcHTTP overrides the SSRF-safe client (tests only).
 	oidcHTTP     *http.Client
 	oidcInsecure bool

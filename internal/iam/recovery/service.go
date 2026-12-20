@@ -3,6 +3,7 @@ package recovery
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -14,14 +15,20 @@ import (
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
-// Rate-limit buckets (namespaced away from the authentication buckets).
+// Rate-limit buckets (namespaced away from the authentication buckets). Each
+// request flow has its own per-address bucket, so exhausting one (a stranger
+// asking for resets) cannot block the other (the owner verifying an e-mail).
 const (
-	bucketRequestEmail = "iam:recovery:request-email"
-	bucketRequestIP    = "iam:recovery:request-ip"
-	bucketConfirmIP    = "iam:recovery:confirm-ip"
+	bucketResetEmail  = "iam:recovery:reset-email"
+	bucketVerifyEmail = "iam:recovery:verify-email"
+	bucketRequestIP   = "iam:recovery:request-ip"
+	bucketConfirmIP   = "iam:recovery:confirm-ip"
+	bucketAdminTarget = "iam:recovery:admin-target"
+	bucketAdminActor  = "iam:recovery:admin-actor"
 )
 
-// Dependencies groups the collaborators; Sessions and Lockout are optional.
+// Dependencies groups the collaborators; Sessions, Lockout, Revoker,
+// Metrics and Background are optional.
 type Dependencies struct {
 	Accounts      Accounts
 	Principals    Principals
@@ -31,17 +38,27 @@ type Dependencies struct {
 	Limiter       RateLimiter
 	Sessions      SessionTerminator
 	Lockout       LockoutReset
+	Revoker       CredentialRevoker
+	Metrics       Metrics
 	Audit         audit.Sink
+	// Background is the lifetime of the delivery workers.
+	Background context.Context
 }
 
 // Service implements the account recovery use cases.
 type Service struct {
-	deps   Dependencies
-	policy Policy
-	now    func() time.Time
+	deps     Dependencies
+	policy   Policy
+	now      func() time.Time
+	delivery *dispatcher
 }
 
-// NewService validates dependencies and policy.
+type noMetrics struct{}
+
+func (noMetrics) Count(string, string) {}
+
+// NewService validates dependencies and policy and starts the delivery
+// workers.
 func NewService(deps Dependencies, policy Policy) (*Service, error) {
 	if deps.Accounts == nil || deps.Principals == nil || deps.Membership == nil || deps.Publisher == nil || deps.Verifications == nil || deps.Limiter == nil {
 		return nil, errors.New("recovery: accounts, principals, membership, publisher, verification store and limiter are required")
@@ -51,14 +68,36 @@ func NewService(deps Dependencies, policy Policy) (*Service, error) {
 			return nil, errors.New("recovery: action URLs must be https (http only for localhost) without a fragment")
 		}
 	}
-	if policy.RequestsPerEmail < 1 || policy.RequestsPerIP < 1 || policy.ConfirmsPerIP < 1 || policy.Window <= 0 {
-		return nil, errors.New("recovery: rate limits must be positive")
+	if policy.AdminRequestsPerTarget == 0 {
+		policy.AdminRequestsPerTarget = 3
+	}
+	if policy.AdminRequestsPerActor == 0 {
+		policy.AdminRequestsPerActor = 60
+	}
+	if policy.Workers == 0 {
+		policy.Workers = 4
+	}
+	if policy.Queue == 0 {
+		policy.Queue = 256
+	}
+	if policy.RequestsPerEmail < 1 || policy.RequestsPerIP < 1 || policy.ConfirmsPerIP < 1 || policy.AdminRequestsPerTarget < 1 ||
+		policy.AdminRequestsPerActor < 1 || policy.Window <= 0 || policy.Workers < 1 || policy.Queue < 1 {
+		return nil, errors.New("recovery: rate limits and delivery workers must be positive")
 	}
 	if deps.Audit == nil {
 		deps.Audit = audit.Discard
 	}
-	return &Service{deps: deps, policy: policy, now: time.Now}, nil
+	if deps.Metrics == nil {
+		deps.Metrics = noMetrics{}
+	}
+	if deps.Background == nil {
+		deps.Background = context.Background()
+	}
+	return &Service{deps: deps, policy: policy, now: time.Now, delivery: newDispatcher(deps.Background, policy.Workers, policy.Queue)}, nil
 }
+
+// Drain waits until every accepted background delivery has run.
+func (s *Service) Drain() { s.delivery.wait() }
 
 // ValidActionURL accepts https URLs without fragment or credentials; plain
 // http only for localhost development.
@@ -69,6 +108,23 @@ func ValidActionURL(raw string) bool {
 	}
 	host := u.Hostname()
 	return u.Scheme == "https" || u.Scheme == "http" && (host == "localhost" || host == "127.0.0.1")
+}
+
+// clientBucket groups IPv6 clients by /64, the usual allocation to one host,
+// so a single machine cannot mint unlimited per-IP buckets.
+func clientBucket(raw string) string {
+	raw = strings.TrimSpace(raw)
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if prefix, err := addr.Prefix(64); err == nil {
+			return prefix.String()
+		}
+	}
+	return addr.String()
 }
 
 func (s *Service) allow(ctx context.Context, bucket, subject string, limit int) error {
@@ -82,31 +138,51 @@ func (s *Service) allow(ctx context.Context, bucket, subject string, limit int) 
 	return nil
 }
 
-// RequestPasswordReset publishes a reset link when email belongs to an
-// eligible account. The result never depends on whether it does.
+// RequestPasswordReset answers the same way, in the same time, whether or
+// not email belongs to an eligible account: after the rate limits, the
+// lookup and delivery run in the background.
 func (s *Service) RequestPasswordReset(ctx context.Context, email, clientIP string) error {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" || len(email) > 320 || !strings.Contains(email, "@") {
 		return domain.ErrInvalidArgument
 	}
-	if err := s.allow(ctx, bucketRequestIP, clientIP, s.policy.RequestsPerIP); err != nil {
+	if err := s.allow(ctx, bucketRequestIP, clientBucket(clientIP), s.policy.RequestsPerIP); err != nil {
 		return err
 	}
-	if err := s.allow(ctx, bucketRequestEmail, email, s.policy.RequestsPerEmail); err != nil {
+	if err := s.allow(ctx, bucketResetEmail, email, s.policy.RequestsPerEmail); err != nil {
 		return err
 	}
-	user, err := s.deps.Accounts.FindRecoverableAccount(ctx, email)
-	if err != nil || user == nil {
-		// Same answer for unknown, suspended, federated and failed lookups.
-		s.record(ctx, "recovery.reset_request", audit.OutcomeDenied, "", "", "", clientIP, "not_eligible")
-		return nil
+	if !s.delivery.submit(func(ctx context.Context) { s.deliverReset(ctx, email, clientIP) }) {
+		s.deps.Metrics.Count(FlowResetRequest, OutcomeDropped)
 	}
-	s.sendCode(ctx, user, PurposePasswordReset, notify.TypePasswordResetRequested, s.policy.ResetURL, user.Id, clientIP)
 	return nil
 }
 
-// AdminRequestPasswordReset sends a reset link to a member of tenantID.
+func (s *Service) deliverReset(ctx context.Context, email, clientIP string) {
+	user, err := s.deps.Accounts.FindRecoverableAccount(ctx, email)
+	if err != nil {
+		s.deps.Metrics.Count(FlowResetRequest, OutcomeDeliveryFailed)
+		return
+	}
+	if user == nil {
+		// Unknown, suspended and federated addresses leave no audit record:
+		// anonymous traffic must not be able to rotate the audit trail.
+		s.deps.Metrics.Count(FlowResetRequest, OutcomeNotEligible)
+		return
+	}
+	if s.sendCode(ctx, user, PurposePasswordReset, notify.TypePasswordResetRequested, s.policy.ResetURL, "", homeTenant(user), clientIP) {
+		s.deps.Metrics.Count(FlowResetRequest, OutcomeDelivered)
+		return
+	}
+	s.deps.Metrics.Count(FlowResetRequest, OutcomeDeliveryFailed)
+}
+
+// AdminRequestPasswordReset sends a reset link to a member of tenantID. The
+// administrator never sees the code; the audit records the acting tenant.
 func (s *Service) AdminRequestPasswordReset(ctx context.Context, tenantID, userID, actor string) error {
+	if err := s.allow(ctx, bucketAdminActor, actor, s.policy.AdminRequestsPerActor); err != nil {
+		return err
+	}
 	user, err := s.deps.Accounts.FindAccountByID(ctx, userID)
 	if err != nil {
 		return ErrUnavailable
@@ -121,28 +197,44 @@ func (s *Service) AdminRequestPasswordReset(ctx context.Context, tenantID, userI
 	if !member {
 		return ErrNotFound
 	}
-	if !s.sendCode(ctx, user, PurposePasswordReset, notify.TypePasswordResetRequested, s.policy.ResetURL, actor, "") {
+	if err := s.allow(ctx, bucketAdminTarget, user.Id, s.policy.AdminRequestsPerTarget); err != nil {
+		return err
+	}
+	if !s.sendCode(ctx, user, PurposePasswordReset, notify.TypePasswordResetRequested, s.policy.ResetURL, actor, tenantID, "") {
 		return ErrUnavailable
 	}
 	return nil
 }
 
-// ConfirmPasswordReset redeems a reset code and sets the new password.
+// ConfirmPasswordReset redeems a reset code and sets the new password. The
+// password is checked before the code is spent, so a rejected password does
+// not burn the link.
 func (s *Service) ConfirmPasswordReset(ctx context.Context, code, newPassword, clientIP string) error {
 	if strings.TrimSpace(code) == "" || newPassword == "" {
 		return domain.ErrInvalidArgument
 	}
-	if err := s.allow(ctx, bucketConfirmIP, clientIP, s.policy.ConfirmsPerIP); err != nil {
+	if err := s.allow(ctx, bucketConfirmIP, clientBucket(clientIP), s.policy.ConfirmsPerIP); err != nil {
+		return err
+	}
+	holder, err := s.deps.Accounts.PeekAccountCode(ctx, code, PurposePasswordReset)
+	if errors.Is(err, domain.ErrAuthenticationUnavailable) {
+		return ErrUnavailable
+	}
+	if err != nil || holder == nil {
+		s.deps.Metrics.Count(FlowResetConfirm, OutcomeInvalidCode)
+		return ErrInvalidCode
+	}
+	if err := s.deps.Accounts.CheckRecoveredPassword(ctx, holder, newPassword); err != nil {
+		s.record(ctx, "recovery.reset_confirm", audit.OutcomeDenied, holder.Id, holder.Id, homeTenant(holder), clientIP, "password_rejected")
 		return err
 	}
 	user, err := s.deps.Accounts.ConsumeAccountCode(ctx, code, PurposePasswordReset)
-	if err != nil {
-		s.record(ctx, "recovery.reset_confirm", audit.OutcomeDenied, "", "", "", clientIP, "invalid_code")
+	if err != nil || user == nil || user.Id != holder.Id {
+		s.deps.Metrics.Count(FlowResetConfirm, OutcomeInvalidCode)
 		return ErrInvalidCode
 	}
 	updated, err := s.deps.Accounts.SetRecoveredPassword(ctx, user, newPassword)
 	if err != nil {
-		// The code is spent; a policy rejection needs a new request.
 		s.record(ctx, "recovery.reset_confirm", audit.OutcomeDenied, user.Id, user.Id, homeTenant(user), clientIP, "password_rejected")
 		return err
 	}
@@ -152,6 +244,11 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, code, newPassword, c
 	if s.deps.Lockout != nil {
 		s.deps.Lockout.Success(ctx, updated.Email)
 	}
+	if s.deps.Revoker != nil {
+		if _, err := s.deps.Revoker.RevokeAfterRecovery(ctx, updated.Id); err != nil {
+			s.record(ctx, "recovery.revoke_credentials", audit.OutcomeError, updated.Id, updated.Id, homeTenant(updated), clientIP, "unavailable")
+		}
+	}
 	s.publish(ctx, notify.Event{Type: notify.TypePasswordChanged, TenantID: homeTenant(updated), UserID: updated.Id, Email: updated.Email})
 	s.record(ctx, "recovery.reset_confirm", audit.OutcomeSuccess, updated.Id, updated.Id, homeTenant(updated), clientIP, "")
 	return nil
@@ -159,18 +256,22 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, code, newPassword, c
 
 // RequestEmailVerification publishes a verification link for the caller's
 // current e-mail. It is a no-op when that address is already verified.
+// Federated principals are refused: their IdP owns their e-mail.
 func (s *Service) RequestEmailVerification(ctx context.Context, idToken, clientIP string) error {
 	user, err := s.principal(ctx, idToken)
 	if err != nil {
 		return err
 	}
-	if err := s.allow(ctx, bucketRequestEmail, user.Email, s.policy.RequestsPerEmail); err != nil {
+	if !(user.AuthSource == "" || user.AuthSource == domain.AuthSourcePassword) {
+		return ErrNotEligible
+	}
+	if err := s.allow(ctx, bucketVerifyEmail, user.Email, s.policy.RequestsPerEmail); err != nil {
 		return err
 	}
 	if current, err := s.deps.Verifications.Get(ctx, user.Id); err == nil && current != nil && current.Email == user.Email {
 		return nil
 	}
-	if !s.sendCode(ctx, user, PurposeVerifyEmail, notify.TypeEmailVerificationRequested, s.policy.VerifyEmailURL, user.Id, clientIP) {
+	if !s.sendCode(ctx, user, PurposeVerifyEmail, notify.TypeEmailVerificationRequested, s.policy.VerifyEmailURL, user.Id, homeTenant(user), clientIP) {
 		return ErrUnavailable
 	}
 	return nil
@@ -181,11 +282,12 @@ func (s *Service) ConfirmEmailVerification(ctx context.Context, code, clientIP s
 	if strings.TrimSpace(code) == "" {
 		return domain.ErrInvalidArgument
 	}
-	if err := s.allow(ctx, bucketConfirmIP, clientIP, s.policy.ConfirmsPerIP); err != nil {
+	if err := s.allow(ctx, bucketConfirmIP, clientBucket(clientIP), s.policy.ConfirmsPerIP); err != nil {
 		return err
 	}
 	user, err := s.deps.Accounts.ConsumeAccountCode(ctx, code, PurposeVerifyEmail)
 	if err != nil {
+		s.deps.Metrics.Count(FlowVerifyConfirm, OutcomeInvalidCode)
 		return ErrInvalidCode
 	}
 	if err := s.deps.Verifications.Put(ctx, user.Id, Verification{Email: user.Email, VerifiedAt: s.now().UTC()}); err != nil {
@@ -231,22 +333,23 @@ func (s *Service) principal(ctx context.Context, idToken string) (*domain.User, 
 	return user, nil
 }
 
-// sendCode issues a code and publishes its link. It reports success; the
-// public request routes ignore the result to stay enumeration-safe.
-func (s *Service) sendCode(ctx context.Context, user *domain.User, purpose, eventType, link, actor, clientIP string) bool {
+// sendCode issues a code and publishes its link on behalf of tenantID. It
+// reports success; the public request route ignores it to stay
+// enumeration-safe.
+func (s *Service) sendCode(ctx context.Context, user *domain.User, purpose, eventType, link, actor, tenantID, clientIP string) bool {
 	code, expiresAt, err := s.deps.Accounts.IssueAccountCode(ctx, user, purpose)
 	if err != nil {
-		s.record(ctx, eventType, audit.OutcomeError, actor, user.Id, homeTenant(user), clientIP, "code_unavailable")
+		s.record(ctx, eventType, audit.OutcomeError, actor, user.Id, tenantID, clientIP, "code_unavailable")
 		return false
 	}
 	event := notify.Event{
-		Type: eventType, TenantID: homeTenant(user), UserID: user.Id, Email: user.Email,
+		Type: eventType, TenantID: tenantID, UserID: user.Id, Email: user.Email,
 		ActionURL: link + "#code=" + url.QueryEscape(code), ExpiresAt: expiresAt.UTC(),
 	}
 	if !s.publish(ctx, event) {
 		return false
 	}
-	s.record(ctx, eventType, audit.OutcomeSuccess, actor, user.Id, homeTenant(user), clientIP, "")
+	s.record(ctx, eventType, audit.OutcomeSuccess, actor, user.Id, tenantID, clientIP, "")
 	return true
 }
 

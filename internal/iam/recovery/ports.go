@@ -12,7 +12,9 @@ type Accounts interface {
 	FindRecoverableAccount(ctx context.Context, email string) (*domain.User, error)
 	FindAccountByID(ctx context.Context, userID string) (*domain.User, error)
 	IssueAccountCode(ctx context.Context, user *domain.User, purpose string) (string, time.Time, error)
+	PeekAccountCode(ctx context.Context, code, purpose string) (*domain.User, error)
 	ConsumeAccountCode(ctx context.Context, code, purpose string) (*domain.User, error)
+	CheckRecoveredPassword(ctx context.Context, user *domain.User, newPassword string) error
 	SetRecoveredPassword(ctx context.Context, user *domain.User, newPassword string) (*domain.User, error)
 }
 
@@ -36,6 +38,12 @@ type LockoutReset interface {
 	Success(ctx context.Context, email string)
 }
 
+// CredentialRevoker removes the sign-in methods a recovered account must not
+// keep (IAM-11 linked identities). Optional.
+type CredentialRevoker interface {
+	RevokeAfterRecovery(ctx context.Context, userID string) (int, error)
+}
+
 // VerificationStore persists e-mail verifications outside the user record.
 type VerificationStore interface {
 	Put(ctx context.Context, userID string, verification Verification) error
@@ -45,4 +53,10 @@ type VerificationStore interface {
 // RateLimiter is satisfied by repository.AuthenticationAttemptLimiter.
 type RateLimiter interface {
 	AllowAuthenticationAttempt(ctx context.Context, bucket, subject string, limit int, window time.Duration) (bool, error)
+}
+
+// Metrics counts outcomes kept out of the audit trail on purpose, so that
+// anonymous traffic cannot flood or rotate it. Optional.
+type Metrics interface {
+	Count(flow, outcome string)
 }

@@ -208,15 +208,18 @@ Mounted only with `iam.accountRecovery.enabled`; see
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /v1/accounts/password-reset/request` | `{email}` | `202 {}` always, whether or not the account exists; the link is delivered as an event |
-| `POST /v1/accounts/password-reset/confirm` | `{code, newPassword}` | `200 {}`; `400` with `reason` for a policy rejection; `400` for an invalid code |
-| `POST /v1/accounts/email-verification/request` | `{idToken}` | `202 {}` |
+| `POST /v1/accounts/password-reset/request` | `{email}` | `202 {}` always, in the same time, whether or not the account exists; the link is delivered as an event; `429` per e-mail or IP |
+| `POST /v1/accounts/password-reset/confirm` | `{code, newPassword}` | `200 {}`; `400` with `reason` for a policy rejection (the code stays valid); `400` for an invalid code |
+| `POST /v1/accounts/email-verification/request` | `{idToken}` | `202 {}`; `403` for federated principals |
 | `POST /v1/accounts/email-verification/confirm` | `{code}` | `200 {}` |
 | `POST /v1/accounts/email-verification/status` | `{idToken}` | `{email, verified, verifiedAt}` |
-| `POST /v1/admin/tenants/{tid}/users/{userId}/password-reset` | — | `202`; requires `code-admin:identity:write` on `tid` |
+| `POST /v1/admin/tenants/{tid}/users/{userId}/password-reset` | — | `202`; requires `code-admin:identity:write` on `tid`; `404` for non-members; `429` after 3 per target or 60 per administrator per 15 min |
 
-A completed reset invalidates every token, refresh family, session and pending
-code of the account, clears its lockout and publishes `identity.password_changed`.
+Only codes issued by these routes (`ACCOUNT_RECOVERY`) reset a password; a
+`PASSWORD_RESET` code from `/v1/tenants/{tid}/oob/send` is refused. A completed
+reset invalidates every token, refresh family, session and pending code of the
+account, clears its lockout, removes linked identities (IAM-11) and publishes
+`identity.password_changed`.
 
 ### POST /v1/accounts/signInWithOobCode
 

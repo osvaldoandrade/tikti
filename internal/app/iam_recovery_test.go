@@ -19,6 +19,7 @@ import (
 
 	"github.com/osvaldoandrade/tikti/internal/iam/audit"
 	"github.com/osvaldoandrade/tikti/internal/iam/notify"
+	"github.com/osvaldoandrade/tikti/internal/iam/recovery"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/pkg/config"
@@ -64,6 +65,13 @@ type recoveryFixture struct {
 	users     repository.UserRepository
 	service   services.UserService
 	cfg       *config.Config
+	recovery  *recovery.Service
+}
+
+// drain waits for the background reset deliveries, then returns the events.
+func (f *recoveryFixture) drain() []notify.Event {
+	f.recovery.Drain()
+	return f.publisher.take()
 }
 
 func newRecoveryFixture(t *testing.T) *recoveryFixture {
@@ -73,7 +81,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	cfg := &config.Config{ApiKey: "server-key", JwtSecret: strings.Repeat("s", 32), IssuerBaseURL: "https://tikti.example", DefaultAudience: "tikti", JwksPrivateKey: keyPEM, JwksKeyID: "k1"}
 	cfg.IAM.Sessions.Enabled = true
 	cfg.IAM.Credentials.Enabled = true
-	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: "local-tenant"}
+	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: "identity-notifications"}
 	cfg.IAM.AccountRecovery = config.AccountRecoveryConfig{Enabled: true, ResetURL: "https://app.example/reset", VerifyEmailURL: "https://app.example/verify"}
 	if err := cfg.ValidateIAM(); err != nil {
 		t.Fatal(err)
@@ -82,10 +90,11 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	users := repository.NewRedisRepo(client)
-	tenant := "acme"
+	tenant, other := "acme", "globex"
 	for _, u := range []*domain.User{
 		{Id: "u-alice", Email: "alice@example.com", Role: domain.RoleCompanyEmployee, Status: domain.UserStatusActive, AuthSource: domain.AuthSourcePassword, CompanyId: &tenant},
-		{Id: "u-bob", Email: "bob@example.com", Role: domain.RoleCompanyEmployee, Status: domain.UserStatusSuspended, AuthSource: domain.AuthSourcePassword},
+		{Id: "u-bob", Email: "bob@example.com", Role: domain.RoleCompanyEmployee, Status: domain.UserStatusSuspended, AuthSource: domain.AuthSourcePassword, CompanyId: &tenant},
+		{Id: "u-carol", Email: "carol@example.com", Role: domain.RoleCompanyEmployee, Status: domain.UserStatusActive, AuthSource: domain.AuthSourcePassword, CompanyId: &other},
 	} {
 		hash, _ := bcrypt.GenerateFromPassword([]byte("original pass phrase"), bcrypt.MinCost)
 		u.Password = string(hash)
@@ -104,15 +113,18 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	options := append([]services.UserServiceOption{sessionRegistryOption(cfg, sessions)}, credentialUserOptions(features)...)
 	real := services.NewUserService(users, nil, nil, nil, cfg.JwtSecret, cfg.IssuerBaseURL, cfg.DefaultAudience, cfg.JwksPrivateKey, cfg.JwksKeyID, options...)
 	publisher := &capturePublisher{}
+	fixture := &recoveryFixture{publisher: publisher, users: users, service: real, cfg: cfg}
 	router := gin.New()
 	if err := setupIAMFeatures(router, cfg, iamDependencies{
 		redis: client, users: recoveryUsers{UserService: real, AccountCodes: real.(services.AccountCodes)}, userByID: users.(repository.UserIDRepository),
 		userRepo: users, limiter: repository.NewIdentityDirectoryRepository(client), audit: audit.Discard, sessions: sessions,
 		credentialGuard: credentialGuardOf(features), notifications: publisher, clientIP: func(*gin.Context) string { return "203.0.113.9" },
+		recoveryReady: func(svc *recovery.Service) { fixture.recovery = svc },
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return &recoveryFixture{router: router, publisher: publisher, users: users, service: real, cfg: cfg}
+	fixture.router = router
+	return fixture
 }
 
 func (f *recoveryFixture) post(path string, body any, headers ...string) *httptest.ResponseRecorder {
@@ -152,23 +164,20 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 			t.Fatalf("%s: %d %s", email, rec.Code, rec.Body)
 		}
 	}
-	events := f.publisher.take()
+	events := f.drain()
 	if len(events) != 1 || events[0].Type != notify.TypePasswordResetRequested || events[0].UserID != "u-alice" || events[0].TenantID != "acme" {
 		t.Fatalf("only the eligible account gets an event: %+v", events)
 	}
 	code := codeFrom(t, events[0], "https://app.example/reset")
 
-	// Policy still applies and reports its reason; the code is then spent.
+	// Policy still applies and reports its reason; the code survives it.
 	rec := f.post("/v1/accounts/password-reset/confirm", map[string]string{"code": code, "newPassword": "short"})
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"reason":"length"`) {
 		t.Fatalf("weak password: %d %s", rec.Code, rec.Body)
 	}
-	f.post("/v1/accounts/password-reset/request", map[string]string{"email": "alice@example.com"})
-	code = codeFrom(t, f.publisher.take()[0], "https://app.example/reset")
-
 	rec = f.post("/v1/accounts/password-reset/confirm", map[string]string{"code": code, "newPassword": "a brand new pass phrase"})
 	if rec.Code != http.StatusOK {
-		t.Fatalf("confirm: %d %s", rec.Code, rec.Body)
+		t.Fatalf("confirm after a rejected password: %d %s", rec.Code, rec.Body)
 	}
 	if rec := f.post("/v1/accounts/password-reset/confirm", map[string]string{"code": code, "newPassword": "another new pass phrase"}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("code reuse: %d", rec.Code)
@@ -189,10 +198,28 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	}
 }
 
+// The tenant OOB orchestrator route hands its PASSWORD_RESET codes to the
+// caller (a tenant identity administrator). Such a code must never reset a
+// password through the public recovery route.
+func TestOrchestratorResetCodeCannotResetPassword(t *testing.T) {
+	f := newRecoveryFixture(t)
+	issued, err := f.service.SendOobForTenant(t.Context(), "acme", domain.SendOobReq{RequestType: "PASSWORD_RESET", Email: "alice@example.com"})
+	if err != nil || issued.OobCode == "" {
+		t.Fatalf("orchestrator code: %+v %v", issued, err)
+	}
+	rec := f.post("/v1/accounts/password-reset/confirm", map[string]string{"code": issued.OobCode, "newPassword": "attacker chosen pass phrase"})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid or expired code") {
+		t.Fatalf("orchestrator code reset a password: %d %s", rec.Code, rec.Body)
+	}
+	if _, err := f.service.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: "original pass phrase"}); err != nil {
+		t.Fatalf("the password changed: %v", err)
+	}
+}
+
 func TestPendingResetCodeDiesWithRevocation(t *testing.T) {
 	f := newRecoveryFixture(t)
 	f.post("/v1/accounts/password-reset/request", map[string]string{"email": "alice@example.com"})
-	code := codeFrom(t, f.publisher.take()[0], "https://app.example/reset")
+	code := codeFrom(t, f.drain()[0], "https://app.example/reset")
 	if _, _, err := f.users.(repository.UserIDRepository).IncrementTokenVersionByID(t.Context(), "u-alice"); err != nil {
 		t.Fatal(err)
 	}
@@ -209,6 +236,14 @@ func TestPasswordResetRequestRateLimit(t *testing.T) {
 	if rec := f.post("/v1/accounts/password-reset/request", map[string]string{"email": "nobody@example.com"}); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("4th request per e-mail: %d", rec.Code)
 	}
+	// The same answer for an existing address: the limit is no oracle.
+	for i := 0; i < 3; i++ {
+		f.post("/v1/accounts/password-reset/request", map[string]string{"email": "alice@example.com"})
+	}
+	if rec := f.post("/v1/accounts/password-reset/request", map[string]string{"email": "alice@example.com"}); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("4th request for an existing address: %d", rec.Code)
+	}
+	f.drain()
 }
 
 func TestAdminPasswordReset(t *testing.T) {
@@ -217,14 +252,46 @@ func TestAdminPasswordReset(t *testing.T) {
 	if rec := f.post("/v1/admin/tenants/acme/users/u-alice/password-reset", nil, admin...); rec.Code != http.StatusAccepted {
 		t.Fatalf("admin reset: %d %s", rec.Code, rec.Body)
 	}
-	if events := f.publisher.take(); len(events) != 1 || events[0].UserID != "u-alice" {
+	if events := f.publisher.take(); len(events) != 1 || events[0].UserID != "u-alice" || events[0].TenantID != "acme" {
 		t.Fatalf("admin reset event: %+v", events)
 	}
 	if rec := f.post("/v1/admin/tenants/globex/users/u-alice/password-reset", nil, admin...); rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-tenant admin: %d", rec.Code)
 	}
 	if rec := f.post("/v1/admin/tenants/acme/users/u-bob/password-reset", nil, admin...); rec.Code != http.StatusNotFound {
-		t.Fatalf("non-member or suspended account: %d", rec.Code)
+		t.Fatalf("suspended member: %d", rec.Code)
+	}
+	if rec := f.post("/v1/admin/tenants/acme/users/u-carol/password-reset", nil, admin...); rec.Code != http.StatusNotFound {
+		t.Fatalf("active non-member: %d", rec.Code)
+	}
+	// An administrator cannot flood one account with reset e-mails.
+	for i := 0; i < 2; i++ {
+		if rec := f.post("/v1/admin/tenants/acme/users/u-alice/password-reset", nil, admin...); rec.Code != http.StatusAccepted {
+			t.Fatalf("admin reset %d: %d", i, rec.Code)
+		}
+	}
+	if rec := f.post("/v1/admin/tenants/acme/users/u-alice/password-reset", nil, admin...); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("admin flood: %d", rec.Code)
+	}
+}
+
+func TestFederatedPrincipalCannotRequestVerification(t *testing.T) {
+	f := newRecoveryFixture(t)
+	principal, _, err := f.users.UpsertFromSAML(t.Context(), "acme", "saml-subject-1", "fed@example.com", "Fed", nil, domain.MergeStrategyExternalSubject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idToken, _, err := f.service.(interface {
+		IssueIDTokenWithAMR(*domain.User, []string, string) (string, int, error)
+	}).IssueIDTokenWithAMR(&principal, []string{"fed"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec := f.post("/v1/accounts/email-verification/request", map[string]string{"idToken": idToken}); rec.Code != http.StatusForbidden {
+		t.Fatalf("federated principal asked for a verification e-mail: %d %s", rec.Code, rec.Body)
+	}
+	if events := f.publisher.take(); len(events) != 0 {
+		t.Fatalf("e-mail sent: %+v", events)
 	}
 }
 
@@ -269,8 +336,18 @@ func TestAccountRecoveryRequiresNotifications(t *testing.T) {
 	if err := cfg.ValidateIAM(); err == nil {
 		t.Fatal("account recovery without a notification channel must not start")
 	}
-	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: "t"}
 	cfg.JwksPrivateKey = "x"
+	// The queue tenant's workers read every code: MASTER is refused.
+	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: domain.MasterTenantID}
+	if err := cfg.ValidateIAM(); err == nil || !strings.Contains(err.Error(), "MASTER") {
+		t.Fatalf("MASTER notification tenant accepted: %v", err)
+	}
+	// Plain http to a public host would carry tokens and links in clear.
+	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "http://codeq.example:80/v1/codeq/tasks", TenantID: "t"}
+	if err := cfg.ValidateIAM(); err == nil {
+		t.Fatal("public plain-http CodeQ endpoint accepted")
+	}
+	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: "t"}
 	cfg.IAM.AccountRecovery.ResetURL = "https://app.example/reset#frag"
 	if err := cfg.ValidateIAM(); err == nil {
 		t.Fatal("fragment in reset URL accepted")

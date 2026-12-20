@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 // IAMConfig groups the IAM roadmap features (docs/iam). Every feature is
@@ -505,6 +507,26 @@ func (c *Config) validateOIDC() error {
 	return nil
 }
 
+// ValidCodeQEndpoint accepts the CodeQ task endpoint: https, or plain http
+// only to loopback or an in-cluster service name (*.svc, *.svc.cluster.local),
+// whose path is exactly /v1/codeq/tasks. Producer tokens and reset links
+// travel in the request, so they must never cross a public network in clear.
+func ValidCodeQEndpoint(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/v1/codeq/tasks" {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return true
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		return host == "localhost" || host == "127.0.0.1" || host == "::1" ||
+			strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local")
+	}
+	return false
+}
+
 func (c *Config) validateAccountRecovery() error {
 	q := &c.IAM.Notifications.CodeQ
 	if q.Audience == "" {
@@ -520,13 +542,15 @@ func (c *Config) validateAccountRecovery() error {
 		q.TokenTTLSeconds = 60
 	}
 	if q.Enabled {
-		u, err := url.Parse(q.Endpoint)
 		switch {
-		case err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/v1/codeq/tasks" ||
-			(u.Scheme != "https" && (u.Scheme != "http" || u.Port() == "")):
-			return fmt.Errorf("iam.notifications.codeq.endpoint must be https (or http with an explicit port) ending in /v1/codeq/tasks")
+		case !ValidCodeQEndpoint(q.Endpoint):
+			return fmt.Errorf("iam.notifications.codeq.endpoint must be https (http only for loopback or *.svc cluster hosts) ending in /v1/codeq/tasks")
 		case strings.TrimSpace(q.TenantID) == "":
 			return fmt.Errorf("iam.notifications.codeq.tenantId is required")
+		case strings.TrimSpace(q.TenantID) == domain.MasterTenantID:
+			// Every worker of the queue tenant can read the codes in the
+			// payloads; MASTER is shared by the whole platform.
+			return fmt.Errorf("iam.notifications.codeq.tenantId must be a tenant dedicated to identity notifications, not the MASTER tenant")
 		case q.TimeoutMs < 100 || q.TimeoutMs > 10000:
 			return fmt.Errorf("iam.notifications.codeq.timeoutMs must be between 100 and 10000")
 		case q.TokenTTLSeconds < 30 || q.TokenTTLSeconds > 300:

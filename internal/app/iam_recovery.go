@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/osvaldoandrade/tikti/internal/controllers"
 	"github.com/osvaldoandrade/tikti/internal/iam/credential"
@@ -103,6 +104,27 @@ func (m directoryMembership) HasTenantAccess(ctx context.Context, userID, tenant
 	return user.CompanyId != nil && strings.TrimSpace(*user.CompanyId) == tenantID, nil
 }
 
+// recoveryMetrics counts the recovery outcomes that stay out of the audit
+// trail (closed flow/outcome labels only; never an address or user).
+type recoveryMetrics struct{ events *prometheus.CounterVec }
+
+func newRecoveryMetrics(registerer prometheus.Registerer) recoveryMetrics {
+	events := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "tikti_account_recovery_events_total",
+		Help: "Account recovery outcomes kept out of the audit trail, by closed flow and outcome.",
+	}, []string{"flow", "outcome"})
+	if err := registerer.Register(events); err != nil {
+		if existing, ok := err.(prometheus.AlreadyRegisteredError); ok {
+			if value, cast := existing.ExistingCollector.(*prometheus.CounterVec); cast {
+				events = value
+			}
+		}
+	}
+	return recoveryMetrics{events: events}
+}
+
+func (m recoveryMetrics) Count(flow, outcome string) { m.events.WithLabelValues(flow, outcome).Inc() }
+
 // sessionTerminator ends every registered session (IAM-04).
 type sessionTerminator struct{ sessions *session.Service }
 
@@ -130,7 +152,8 @@ func setupAccountRecovery(engine *gin.Engine, cfg *config.Config, deps iamDepend
 		Accounts: codes, Principals: idTokenPrincipals{cfg: cfg, users: deps.users, byID: deps.userByID},
 		Membership: directoryMembership{directory: deps.directory, byID: deps.userByID},
 		Publisher:  publisher, Verifications: recovery.NewRedisVerificationStore(deps.redis),
-		Limiter: deps.limiter, Audit: deps.audit,
+		Limiter: deps.limiter, Audit: deps.audit, Metrics: newRecoveryMetrics(prometheus.DefaultRegisterer),
+		Background: deps.background,
 	}
 	if deps.sessions != nil {
 		recoveryDeps.Sessions = sessionTerminator{sessions: deps.sessions}
@@ -140,10 +163,14 @@ func setupAccountRecovery(engine *gin.Engine, cfg *config.Config, deps iamDepend
 	}
 	svc, err := recovery.NewService(recoveryDeps, recovery.Policy{
 		ResetURL: cfg.IAM.AccountRecovery.ResetURL, VerifyEmailURL: cfg.IAM.AccountRecovery.VerifyEmailURL,
-		RequestsPerEmail: 3, RequestsPerIP: 20, ConfirmsPerIP: 20, Window: 15 * time.Minute,
+		RequestsPerEmail: 3, RequestsPerIP: 20, ConfirmsPerIP: 20, AdminRequestsPerTarget: 3, AdminRequestsPerActor: 60,
+		Window: 15 * time.Minute,
 	})
 	if err != nil {
 		return err
+	}
+	if deps.recoveryReady != nil {
+		deps.recoveryReady(svc)
 	}
 	handler := recovery.NewHandler(svc, deps.clientIP, controllers.CurrentAdminSubject)
 	handler.Register(engine.Group("/v1/accounts"))

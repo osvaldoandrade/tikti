@@ -8,9 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
+
+	"github.com/osvaldoandrade/tikti/pkg/config"
 )
 
 // ProducerSubject is the sub claim of the producer tokens Tikti mints for
@@ -55,13 +56,11 @@ func NewCodeQPublisher(options CodeQOptions, minter TokenMinter, client *http.Cl
 	return &CodeQPublisher{options: options, minter: minter, client: client}, nil
 }
 
-// ValidateCodeQEndpoint accepts an https URL, or http to a host with an
-// explicit port (in-cluster service), whose path is exactly /v1/codeq/tasks.
+// ValidateCodeQEndpoint applies config.ValidCodeQEndpoint: https, or http only
+// to loopback or an in-cluster service, with path exactly /v1/codeq/tasks.
 func ValidateCodeQEndpoint(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Host == "" || u.Path != "/v1/codeq/tasks" ||
-		(u.Scheme != "https" && (u.Scheme != "http" || u.Port() == "")) {
-		return errors.New("notify: codeq endpoint must be https (or http with an explicit port) ending in /v1/codeq/tasks")
+	if !config.ValidCodeQEndpoint(raw) {
+		return errors.New("notify: codeq endpoint must be https (http only for loopback or *.svc cluster hosts) ending in /v1/codeq/tasks")
 	}
 	return nil
 }

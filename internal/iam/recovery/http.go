@@ -128,6 +128,8 @@ func writeError(c *gin.Context, err error) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": ErrUnauthenticated.Error()})
 	case errors.Is(err, ErrNotFound):
 		c.JSON(http.StatusNotFound, gin.H{"error": ErrNotFound.Error()})
+	case errors.Is(err, ErrNotEligible):
+		c.JSON(http.StatusForbidden, gin.H{"error": ErrNotEligible.Error()})
 	case errors.Is(err, ErrRateLimited):
 		c.Header("Retry-After", "900")
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": ErrRateLimited.Error()})

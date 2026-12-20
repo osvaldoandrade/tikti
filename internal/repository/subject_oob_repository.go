@@ -41,8 +41,54 @@ return {subject, email, version}
 // (docs/iam/10-account-recovery.md).
 const OOBRequestVerifyEmail = "VERIFY_EMAIL"
 
+// OOBRequestAccountRecovery binds a code to the IAM-10 password reset. Only
+// the recovery service issues it. The tenant OOB orchestrator route returns
+// its PASSWORD_RESET codes to the caller, so those must never reset a password
+// (docs/iam/10-account-recovery.md §4).
+const OOBRequestAccountRecovery = "ACCOUNT_RECOVERY"
+
 func validOOBRequest(request string) bool {
-	return request == "EMAIL_SIGNIN" || request == "PASSWORD_RESET" || request == OOBRequestVerifyEmail
+	switch request {
+	case "EMAIL_SIGNIN", "PASSWORD_RESET", OOBRequestVerifyEmail, OOBRequestAccountRecovery:
+		return true
+	}
+	return false
+}
+
+// SubjectBoundOOBPeeker reads a live code without consuming it, so a caller
+// can validate the rest of a request before spending the code.
+type SubjectBoundOOBPeeker interface {
+	PeekSubjectOobCode(ctx context.Context, code, request string) (OOBSubject, error)
+}
+
+var _ SubjectBoundOOBPeeker = (*redisRepo)(nil)
+
+// PeekSubjectOobCode implements SubjectBoundOOBPeeker with the same checks as
+// the consume script, minus the delete.
+func (r *redisRepo) PeekSubjectOobCode(ctx context.Context, code, request string) (OOBSubject, error) {
+	if strings.TrimSpace(code) == "" || !validOOBRequest(request) {
+		return OOBSubject{}, domain.ErrInvalidOob
+	}
+	values, err := r.client.HMGet(ctx, oobKey(code), "reqType", "userId", "email", "tokenVersion", "expiresAt").Result()
+	if err != nil {
+		return OOBSubject{}, err
+	}
+	fields := make([]string, len(values))
+	for i, value := range values {
+		text, ok := value.(string)
+		if !ok {
+			return OOBSubject{}, domain.ErrInvalidOob
+		}
+		fields[i] = text
+	}
+	expiry, expiryErr := strconv.ParseInt(fields[4], 10, 64)
+	version, versionErr := strconv.Atoi(fields[3])
+	subject := OOBSubject{UserID: fields[1], Email: fields[2], TokenVersion: version}
+	if fields[0] != request || expiryErr != nil || expiry < time.Now().Unix() || versionErr != nil ||
+		strconv.Itoa(version) != fields[3] || !validOOBSubject(subject) {
+		return OOBSubject{}, domain.ErrInvalidOob
+	}
+	return subject, nil
 }
 
 func (r *redisRepo) SaveSubjectOobCode(ctx context.Context, code string, subject OOBSubject, request string) error {

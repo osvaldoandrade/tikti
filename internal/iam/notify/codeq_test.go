@@ -111,10 +111,21 @@ func TestValidateCodeQEndpoint(t *testing.T) {
 	for raw, ok := range map[string]bool{
 		"https://codeq.example/v1/codeq/tasks":                  true,
 		"http://codeq.ns.svc.cluster.local:8080/v1/codeq/tasks": true,
+		"http://codeq.ns.svc/v1/codeq/tasks":                    true,
+		"http://127.0.0.1:8097/v1/codeq/tasks":                  true,
+		"http://localhost:8097/v1/codeq/tasks":                  true,
 		"http://codeq.example/v1/codeq/tasks":                   false,
-		"https://codeq.example/v1/codeq/tasks/batch":            false,
-		"https://user:pw@codeq.example/v1/codeq/tasks":          false,
-		"https://codeq.example/v1/codeq/tasks?x=1":              false,
+		// Plain http to a public host leaks producer tokens and reset links,
+		// with or without an explicit port.
+		"http://codeq.example:80/v1/codeq/tasks":       false,
+		"http://codeq.example:8080/v1/codeq/tasks":     false,
+		"http://codeq.svc.example/v1/codeq/tasks":      false,
+		"http://203.0.113.10:8080/v1/codeq/tasks":      false,
+		"ftp://codeq.ns.svc/v1/codeq/tasks":            false,
+		"http://codeq.ns.svc:8080/v1/codeq/tasks#x":    false,
+		"https://codeq.example/v1/codeq/tasks/batch":   false,
+		"https://user:pw@codeq.example/v1/codeq/tasks": false,
+		"https://codeq.example/v1/codeq/tasks?x=1":     false,
 	} {
 		if got := ValidateCodeQEndpoint(raw) == nil; got != ok {
 			t.Fatalf("%s: got %v", raw, got)

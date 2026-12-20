@@ -124,6 +124,13 @@ binding claim) and `idempotencyKey` = the event id. A notification worker
 claims the configured command and sends the e-mail. The one-time code appears
 only in the fragment of the event `actionUrl`.
 
+Every worker of the queue tenant can read those codes, so the queue tenant must
+be dedicated to identity notifications (the mail worker is its only worker);
+Tikti refuses the MASTER tenant. The endpoint must be https, or plain http only
+to loopback or an in-cluster `*.svc` name. Reset codes have their own type
+(`ACCOUNT_RECOVERY`): a `PASSWORD_RESET` code returned by the orchestrator route
+below can never reset a password through the recovery routes.
+
 Without those flags the previous contract applies: a trusted server-side
 workflow calls `POST /v1/tenants/{tenantId}/oob/send`, supplies the API key in
 `X-API-Key` and a strict RS256 Bearer carrying `code-admin:identity:write` with
