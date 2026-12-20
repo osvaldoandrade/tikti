@@ -29,6 +29,9 @@ type IAMConfig struct {
 	// AccountRecovery enables password reset and e-mail verification
 	// (docs/iam/10-account-recovery.md).
 	AccountRecovery AccountRecoveryConfig `yaml:"accountRecovery"`
+	// EmailSignIn controls how e-mail sign-in codes from
+	// /v1/tenants/{tenantId}/oob/send reach the user.
+	EmailSignIn EmailSignInConfig `yaml:"emailSignIn"`
 }
 
 // NotificationsConfig selects how identity notification events are delivered.
@@ -52,6 +55,17 @@ type AccountRecoveryConfig struct {
 	Enabled        bool   `yaml:"enabled"`
 	ResetURL       string `yaml:"resetUrl"`
 	VerifyEmailURL string `yaml:"verifyEmailUrl"`
+}
+
+// EmailSignInConfig makes Tikti deliver e-mail sign-in codes itself. With
+// Deliver, /v1/tenants/{tenantId}/oob/send publishes the code through
+// iam.notifications.codeq to the account's own address and its response
+// carries no oobCode; the caller never holds the credential.
+type EmailSignInConfig struct {
+	Deliver bool `yaml:"deliver"`
+	// SignInURL is the page that completes the sign-in; the code and the
+	// address travel in its fragment.
+	SignInURL string `yaml:"signInUrl"`
 }
 
 // JITConfig controls just-in-time elevation (docs/iam/09).
@@ -579,6 +593,14 @@ func (c *Config) validateAccountRecovery() error {
 			return fmt.Errorf("iam.notifications.codeq requires the RS256 signing key and issuer")
 		}
 	}
+	if s := c.IAM.EmailSignIn; s.Deliver {
+		if !q.Enabled {
+			return fmt.Errorf("iam.emailSignIn.deliver requires iam.notifications.codeq (codes are delivered only through events)")
+		}
+		if !validActionLink(s.SignInURL) {
+			return fmt.Errorf("iam.emailSignIn.signInUrl must be an https URL without fragment (http only for localhost)")
+		}
+	}
 	r := c.IAM.AccountRecovery
 	if !r.Enabled {
 		return nil
@@ -587,11 +609,18 @@ func (c *Config) validateAccountRecovery() error {
 		return fmt.Errorf("iam.accountRecovery requires iam.notifications.codeq (codes are delivered only through events)")
 	}
 	for name, link := range map[string]string{"resetUrl": r.ResetURL, "verifyEmailUrl": r.VerifyEmailURL} {
-		u, err := url.Parse(link)
-		local := err == nil && u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
-		if err != nil || u.Host == "" || u.User != nil || strings.Contains(link, "#") || (u.Scheme != "https" && !local) {
+		if !validActionLink(link) {
 			return fmt.Errorf("iam.accountRecovery.%s must be an https URL without fragment (http only for localhost)", name)
 		}
 	}
 	return nil
+}
+
+// validActionLink accepts an https URL without credentials or fragment;
+// plain http only for localhost development. Codes are appended in the
+// fragment, so the link itself must not carry one.
+func validActionLink(link string) bool {
+	u, err := url.Parse(link)
+	local := err == nil && u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
+	return err == nil && u.Host != "" && u.User == nil && !strings.Contains(link, "#") && (u.Scheme == "https" || local)
 }

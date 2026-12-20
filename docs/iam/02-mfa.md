@@ -30,8 +30,15 @@ Goals
 
 Non-goals (this PR)
 
-* SMS/e-mail OTP (phishable and SIM-swappable; intentionally excluded).
-* MFA for OOB e-mail sign-in and SAML (the IdP owns SAML MFA).
+* SMS/e-mail OTP as a second factor (phishable and SIM-swappable;
+  intentionally excluded).
+* MFA for SAML (the IdP owns SAML MFA).
+
+An OOB e-mail sign-in code is a first factor: `signInWithOobCode` applies the
+same gate as a password sign-in, and the session that completes the challenge
+carries `email` in place of `pwd` in its `amr` (`["email","mfa","otp"]` after
+TOTP). Those lists are not in `AuthenticationMethodLists`, so consumers that
+accept only password-based MFA sessions keep refusing them.
 
 ## 3. Flows
 

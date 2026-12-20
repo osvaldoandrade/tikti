@@ -2,10 +2,12 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -40,6 +42,11 @@ func (ctrl *oobSignInController) Handle(c *gin.Context) {
 	})
 	result := <-ch
 	if err, ok := result.(error); ok {
+		var challenge *domain.MFAChallengeError
+		if errors.As(err, &challenge) {
+			mfa.WriteChallenge(c, challenge)
+			return
+		}
 		switch err {
 		case domain.ErrRateLimited:
 			c.Header("Retry-After", "60")

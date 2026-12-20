@@ -9,6 +9,12 @@ var (
 	ErrInvalidCreds = errors.New("invalid credentials")
 	// ErrPasswordChangeRequired is returned without issuing a normal session.
 	ErrPasswordChangeRequired = errors.New("password change required")
+	// ErrReauthenticationRequired refuses a sensitive self-service change
+	// (e-mail, password, deletion) presented without the current password.
+	ErrReauthenticationRequired = errors.New("reauthentication required")
+	// ErrReauthenticationFailed reports a wrong current password for such a
+	// change; it is distinct from an invalid idToken.
+	ErrReauthenticationFailed = errors.New("reauthentication failed")
 	// ErrRateLimited rejects repeated authentication attempts without revealing
 	// whether the supplied principal exists.
 	ErrRateLimited = errors.New("too many attempts")

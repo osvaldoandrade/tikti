@@ -55,6 +55,15 @@ func (ctrl *oobDispatchController) Handle(c *gin.Context) {
 		}
 		return
 	}
+	if response, ok := result.(*domain.SendOobTenantResp); ok && response.OobCode == "" {
+		// Tikti delivers the code to the account's own address
+		// (iam.emailSignIn.deliver); the caller only learns it was accepted.
+		c.Header("Cache-Control", "no-store")
+		c.Header("Pragma", "no-cache")
+		c.Header(oobDeliveryContractHeader, "tikti")
+		c.JSON(http.StatusAccepted, response)
+		return
+	}
 	markExternalOOBDelivery(c)
 	c.JSON(http.StatusOK, result)
 }

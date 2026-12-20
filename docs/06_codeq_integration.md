@@ -131,6 +131,17 @@ to loopback or an in-cluster `*.svc` name. Reset codes have their own type
 (`ACCOUNT_RECOVERY`): a `PASSWORD_RESET` code returned by the orchestrator route
 below can never reset a password through the recovery routes.
 
+Self-service changes through `/v1/accounts/update` also publish, when the
+notifier is configured: `identity.password_changed` to the account and
+`identity.email_changed` to the previous address (no link).
+
+With `iam.emailSignIn.deliver` (and `iam.emailSignIn.signInUrl`), e-mail
+sign-in codes from `/v1/tenants/{tenantId}/oob/send` are delivered the same
+way, as `identity.email_signin.requested` events to the account's own address,
+and the route answers `202` without `oobCode`. Those deliveries run in the
+background on a bounded queue (four workers, 256 events); under overload an
+event is dropped and the response does not change.
+
 Without those flags the previous contract applies: a trusted server-side
 workflow calls `POST /v1/tenants/{tenantId}/oob/send`, supplies the API key in
 `X-API-Key` and a strict RS256 Bearer carrying `code-admin:identity:write` with

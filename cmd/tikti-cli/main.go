@@ -384,7 +384,12 @@ func userCmd(profileName *string, outputJSON *bool) *cobra.Command {
 			if token == "" {
 				return errors.New("idToken missing")
 			}
-			body := map[string]any{"idToken": token}
+			fromStdin, _ := cmd.Flags().GetBool("current-password-stdin")
+			currentPassword, err := readCurrentPassword(fromStdin)
+			if err != nil {
+				return err
+			}
+			body := map[string]any{"idToken": token, "currentPassword": currentPassword}
 			resp, err := doJSONWithAPIKey(http.MethodPost, prof.BaseURL+"/v1/accounts/delete", "", prof.ApiKey, body)
 			if err != nil {
 				return err
@@ -394,6 +399,7 @@ func userCmd(profileName *string, outputJSON *bool) *cobra.Command {
 	}
 	del.Flags().Bool("confirm", false, "Confirm deletion")
 	del.Flags().String("id-token", "", "Override idToken")
+	del.Flags().Bool("current-password-stdin", false, "Read the account's current password from standard input")
 	cmd.AddCommand(del)
 
 	suspend := &cobra.Command{
@@ -450,25 +456,35 @@ func userCmd(profileName *string, outputJSON *bool) *cobra.Command {
 }
 
 var readTemporaryPassword = func(fromStdin bool) (string, error) {
+	return readSecretInput("temporary password", "--temporary-password-stdin", fromStdin)
+}
+
+var readCurrentPassword = func(fromStdin bool) (string, error) {
+	return readSecretInput("current password", "--current-password-stdin", fromStdin)
+}
+
+// readSecretInput reads one secret line from standard input (fromStdin) or
+// from an interactive terminal without echo.
+func readSecretInput(name, stdinFlag string, fromStdin bool) (string, error) {
 	if fromStdin {
 		raw, err := io.ReadAll(io.LimitReader(os.Stdin, 1025))
 		if err != nil {
-			return "", errors.New("could not read temporary password from stdin")
+			return "", errors.New("could not read " + name + " from stdin")
 		}
 		value := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
 		if value == "" || len(value) > 1024 || strings.ContainsAny(value, "\r\n") {
-			return "", errors.New("temporary password from stdin is invalid")
+			return "", errors.New(name + " from stdin is invalid")
 		}
 		return value, nil
 	}
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		return "", errors.New("temporary password requires an interactive terminal or --temporary-password-stdin")
+		return "", errors.New(name + " requires an interactive terminal or " + stdinFlag)
 	}
-	fmt.Print("Temporary password: ")
+	fmt.Print(strings.ToUpper(name[:1]) + name[1:] + ": ")
 	raw, err := term.ReadPassword(int(os.Stdin.Fd()))
 	fmt.Println()
 	if err != nil || len(raw) == 0 {
-		return "", errors.New("temporary password is required")
+		return "", errors.New(name + " is required")
 	}
 	return string(raw), nil
 }

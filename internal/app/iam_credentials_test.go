@@ -63,12 +63,12 @@ func TestCredentialHardeningOnRealUserService(t *testing.T) {
 
 	// Self-service update: reuse and blocklist are refused; a good one passes.
 	for candidate, want := range map[string]string{"correct horse battery": "reused", "Welcome2026!": "blocklisted"} {
-		_, err := userService.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Password: candidate})
+		_, err := userService.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Password: candidate, CurrentPassword: "correct horse battery"})
 		if !errors.Is(err, domain.ErrInvalidArgument) || !strings.Contains(err.Error(), want) {
 			t.Fatalf("%q: %v", candidate, err)
 		}
 	}
-	if _, err := userService.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Password: "a fresh long pass phrase"}); err != nil {
+	if _, err := userService.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Password: "a fresh long pass phrase", CurrentPassword: "correct horse battery"}); err != nil {
 		t.Fatalf("valid update: %v", err)
 	}
 	if history, _ := client.LLen(t.Context(), "iam:cred:v1:history:u-alice").Result(); history != 1 {
@@ -84,7 +84,7 @@ func TestCredentialHardeningOnRealUserService(t *testing.T) {
 		t.Fatal(err)
 	}
 	for candidate, reason := range map[string]string{"Welcome2026!": "blocklisted", "short": "length"} {
-		body, _ := json.Marshal(domain.UpdateReq{IdToken: fresh.IdToken, Password: candidate})
+		body, _ := json.Marshal(domain.UpdateReq{IdToken: fresh.IdToken, Password: candidate, CurrentPassword: "a fresh long pass phrase"})
 		req := httptest.NewRequest(http.MethodPost, "/v1/accounts/update", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()

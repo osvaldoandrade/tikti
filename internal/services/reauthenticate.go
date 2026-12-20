@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -43,4 +44,34 @@ func (s *userService) ReauthenticatePassword(ctx context.Context, user *domain.U
 		s.credentialGuard.Success(ctx, email)
 	}
 	return nil
+}
+
+// reauthenticateAccountChange requires the current password for a
+// self-service change of the account's credentials, address or existence,
+// under the password sign-in throttle and lockout. It keeps one
+// cost-matched password operation on every refusal.
+func (s *userService) reauthenticateAccountChange(ctx context.Context, user *domain.User, currentPassword string) error {
+	if currentPassword == "" {
+		return domain.ErrReauthenticationRequired
+	}
+	if s.authenticationAttempts != nil {
+		limit := s.authenticationRateLimits.Login
+		window := time.Duration(limit.WindowSeconds) * time.Second
+		allowed, limitErr := s.allowAuthenticationAttempt(ctx, authenticationBucketPasswordIP, authenticationClientIP(ctx), limit.Requests, window)
+		if allowed && limitErr == nil {
+			allowed, limitErr = s.allowAuthenticationAttempt(ctx, authenticationBucketPasswordEmail, normalizeIdentityEmail(user.Email), limit.Requests, window)
+		}
+		if limitErr != nil || !allowed {
+			_ = s.verifyPassword(temporaryPasswordDummyHash, currentPassword)
+			if limitErr != nil {
+				return domain.ErrAuthenticationUnavailable
+			}
+			return domain.ErrRateLimited
+		}
+	}
+	err := s.ReauthenticatePassword(ctx, user, currentPassword)
+	if errors.Is(err, domain.ErrInvalidCreds) {
+		return domain.ErrReauthenticationFailed
+	}
+	return err
 }

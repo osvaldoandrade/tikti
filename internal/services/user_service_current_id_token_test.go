@@ -221,7 +221,7 @@ func TestUpdateUserCannotRevertConcurrentSuspensionAndRevocation(t *testing.T) {
 	token := signCurrentIDToken(t, "jwt-secret", user.Email, "https://issuer", "tikti", 0)
 
 	if response, err := service.UpdateUser(ctx, domain.UpdateReq{
-		IdToken: token, Password: "replacement-password-123",
+		IdToken: token, Password: "replacement-password-123", CurrentPassword: "old-password-123",
 	}); !errors.Is(err, domain.ErrVersionConflict) || response != nil {
 		t.Fatalf("stale update response=%#v err=%v", response, err)
 	}

@@ -97,7 +97,7 @@ tikti-cli user suspend --email user@company.com
 tikti-cli user activate --email user@company.com
 ```
 
-`user delete` deletes the current user (idToken owner). This maps to `POST /v1/accounts/delete`.
+`user delete` deletes the current user (idToken owner). This maps to `POST /v1/accounts/delete`, which also requires the account's current password: the CLI asks for it without echo, or reads it from standard input with `--current-password-stdin`.
 
 ```bash
 tikti-cli user delete --confirm

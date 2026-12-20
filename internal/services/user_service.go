@@ -59,12 +59,20 @@ func WithKeyring(keyring TokenKeyring) UserServiceOption {
 	return func(s *userService) { s.keyring = keyring }
 }
 
-// MFAGate decides, after a verified password, whether a second factor or a
-// forced enrolment must happen before a session is issued (docs/iam/02).
-// It returns nil when the session may be issued immediately.
+// MFAGate decides, after a verified first factor, whether a second factor
+// or a forced enrolment must happen before a session is issued
+// (docs/iam/02). It returns nil when the session may be issued immediately.
 type MFAGate interface {
 	BeginSignIn(ctx context.Context, user *domain.User) (*domain.MFAChallengeError, error)
+	// BeginSignInAfter is BeginSignIn after a first factor other than the
+	// password; firstFactor replaces "pwd" in the amr of the session that
+	// completes the challenge.
+	BeginSignInAfter(ctx context.Context, user *domain.User, firstFactor []string) (*domain.MFAChallengeError, error)
 }
+
+// emailSignInFactor is the amr recorded for an e-mail sign-in code when a
+// second factor completes the session.
+const emailSignInFactor = "email"
 
 // WithMFAGate enables the multi-factor step of password sign-in.
 func WithMFAGate(gate MFAGate) UserServiceOption {
@@ -80,6 +88,33 @@ type EmailChangeObserver interface {
 // WithEmailChangeObserver registers the observer of e-mail changes.
 func WithEmailChangeObserver(observer EmailChangeObserver) UserServiceOption {
 	return func(s *userService) { s.emailObserver = observer }
+}
+
+// EmailSignInDelivery sends an e-mail sign-in code to the account's own
+// address (iam.emailSignIn.deliver), so the caller of
+// /v1/tenants/{tenantId}/oob/send never holds the code. It must not block:
+// it queues the message and returns false only when it cannot.
+type EmailSignInDelivery interface {
+	DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) bool
+}
+
+// WithEmailSignInDelivery makes Tikti deliver e-mail sign-in codes itself.
+func WithEmailSignInDelivery(delivery EmailSignInDelivery) UserServiceOption {
+	return func(s *userService) { s.emailSignInDelivery = delivery }
+}
+
+// AccountChangeNotifier tells the owner of an account about a self-service
+// change of its password or e-mail. Implementations must not block.
+type AccountChangeNotifier interface {
+	NotifyPasswordChanged(ctx context.Context, user *domain.User)
+	// NotifyEmailChanged writes to previousEmail, the address the account
+	// no longer uses.
+	NotifyEmailChanged(ctx context.Context, user *domain.User, previousEmail string)
+}
+
+// WithAccountChangeNotifier registers the notifier of self-service changes.
+func WithAccountChangeNotifier(notifier AccountChangeNotifier) UserServiceOption {
+	return func(s *userService) { s.accountChanges = notifier }
 }
 
 // SessionStart describes a session created at idToken issuance.
@@ -139,6 +174,8 @@ type userService struct {
 	keyring                           TokenKeyring
 	mfaGate                           MFAGate
 	emailObserver                     EmailChangeObserver
+	emailSignInDelivery               EmailSignInDelivery
+	accountChanges                    AccountChangeNotifier
 	sessions                          SessionRegistry
 	requireSessionID                  bool
 	refresh                           RefreshTokenIssuer
@@ -447,6 +484,17 @@ func (s *userService) SignInWithOobCode(ctx context.Context, req domain.SignInWi
 	}
 	if u.PasswordChangeRequired {
 		return nil, domain.ErrPasswordChangeRequired
+	}
+	if s.mfaGate != nil {
+		// The code proves control of the mailbox, one factor: an account
+		// with a second factor, or one that must enrol, completes it first.
+		challenge, gateErr := s.mfaGate.BeginSignInAfter(ctx, u, []string{emailSignInFactor})
+		if gateErr != nil {
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+		if challenge != nil {
+			return nil, challenge
+		}
 	}
 
 	signed, expiresIn, tokenErr := s.issueIDToken(u, nil)
@@ -1616,14 +1664,33 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 		return nil, err
 	}
 	previousEmail := u.Email
-	if req.Email != "" {
-		u.Email = req.Email
+	newEmail := ""
+	if strings.TrimSpace(req.Email) != "" {
+		if newEmail = normalizeIdentityEmail(req.Email); newEmail == "" {
+			return nil, domain.ErrInvalidArgument
+		}
+		if newEmail == normalizeIdentityEmail(previousEmail) {
+			newEmail = ""
+		}
 	}
-	previousHash := ""
-	if req.Password != "" {
+	if newEmail != "" || req.Password != "" {
+		// Accounts without a Tikti password (federated principals) keep the
+		// address and credentials their identity provider asserts.
 		if !passwordCredentialEligible(u) {
 			return nil, domain.ErrInvalidArgument
 		}
+		// A bearer idToken alone does not change the credentials, nor the
+		// address that signs in and recovers the account. The step-up runs
+		// before the password policy, which compares with the current hash.
+		if err := s.reauthenticateAccountChange(ctx, u, req.CurrentPassword); err != nil {
+			return nil, err
+		}
+	}
+	if newEmail != "" {
+		u.Email = newEmail
+	}
+	previousHash := ""
+	if req.Password != "" {
 		if err := checkNewPasswordShape(req.Password); err != nil {
 			return nil, err
 		}
@@ -1638,6 +1705,10 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 		u.Password = string(hash)
 		u.PasswordChangeRequired = false
 		u.TokenVersion++
+	} else if newEmail != "" {
+		// Tokens, sessions, refresh families and pending codes issued under
+		// the previous address end with it.
+		u.TokenVersion++
 	}
 	if e2 := s.repo.UpdateUser(ctx, u); e2 != nil {
 		return nil, e2
@@ -1647,6 +1718,14 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 	}
 	if u.Email != previousEmail && s.emailObserver != nil {
 		s.emailObserver.EmailChanged(ctx, u.Id)
+	}
+	if s.accountChanges != nil {
+		if newEmail != "" {
+			s.accountChanges.NotifyEmailChanged(context.WithoutCancel(ctx), u, previousEmail)
+		}
+		if previousHash != "" {
+			s.accountChanges.NotifyPasswordChanged(context.WithoutCancel(ctx), u)
+		}
 	}
 	return &domain.UpdateResp{
 		LocalId: u.Id,
@@ -1665,6 +1744,9 @@ func (s *userService) DeleteUser(ctx context.Context, req domain.DeleteReq) erro
 	// safer than deleting an unrelated global user with the same address.
 	if u.AuthSource == domain.AuthSourceSAML {
 		return domain.ErrInvalidArgument
+	}
+	if err := s.reauthenticateAccountChange(ctx, u, req.CurrentPassword); err != nil {
+		return err
 	}
 	return s.repo.DeleteByEmail(ctx, u.Email)
 }
@@ -1744,14 +1826,18 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	if e != nil {
 		return nil, e
 	}
+	delivered := reqType == "EMAIL_SIGNIN" && s.emailSignInDelivery != nil
 	antiEnumerationResponse := func() (*domain.SendOobTenantResp, error) {
-		return &domain.SendOobTenantResp{
+		response := &domain.SendOobTenantResp{
 			Kind:        "tikti#SendOobResponse",
 			Email:       email,
 			RequestType: reqType,
 			ExpiresIn:   900,
-			OobCode:     uuid.NewString(),
-		}, nil
+		}
+		if !delivered {
+			response.OobCode = uuid.NewString()
+		}
+		return response, nil
 	}
 	if u == nil {
 		if reqType == "PASSWORD_RESET" {
@@ -1809,9 +1895,27 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 		return nil, domain.ErrInvalidTenant
 	}
 
+	if reqType == "EMAIL_SIGNIN" {
+		// A sign-in code requested for one tenant must not open a session
+		// that reaches another tenant or platform authority.
+		confined, confinedErr := s.accessConfinedToTenant(ctx, u, tenantID)
+		if confinedErr != nil {
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+		if !confined {
+			return antiEnumerationResponse()
+		}
+	}
+
 	code := uuid.NewString()
 	if err := s.saveAccountOOB(ctx, code, u, reqType); err != nil {
 		return nil, err
+	}
+	if delivered {
+		// The code goes to the account's own address only; the response is
+		// the same whether or not a message was queued.
+		s.emailSignInDelivery.DeliverEmailSignIn(context.WithoutCancel(ctx), tenantID, u, code, time.Now().Add(accountCodeTTL))
+		return antiEnumerationResponse()
 	}
 
 	return &domain.SendOobTenantResp{
@@ -1821,6 +1925,44 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 		ExpiresIn:   900,
 		OobCode:     code,
 	}, nil
+}
+
+// accessConfinedToTenant reports whether every access of u lies in
+// tenantID: no global ADMIN role, no legacy home in another tenant and no
+// effective access to another tenant. A truncated listing counts as access
+// elsewhere.
+func (s *userService) accessConfinedToTenant(ctx context.Context, u *domain.User, tenantID string) (bool, error) {
+	if u.Role == domain.RoleAdmin {
+		return false, nil
+	}
+	if u.CompanyId != nil {
+		if home := strings.TrimSpace(*u.CompanyId); home != "" && home != tenantID {
+			return false, nil
+		}
+	}
+	var (
+		tenants   []string
+		truncated bool
+		err       error
+	)
+	switch {
+	case s.directoryAccess != nil || s.exactMembershipRepo != nil:
+		tenants, truncated, err = s.accessTenantIDs(ctx, u.Id)
+	case s.membershipRepo != nil:
+		tenants, err = s.membershipRepo.ListTenantIDsByUser(ctx, u.Id)
+	}
+	if err != nil {
+		return false, err
+	}
+	if truncated {
+		return false, nil
+	}
+	for _, id := range tenants {
+		if strings.TrimSpace(id) != tenantID {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // ResetPassword updates only the immutable account generation bound to the OOB credential.

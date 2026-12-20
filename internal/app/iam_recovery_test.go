@@ -254,7 +254,7 @@ func TestEmailChangeVoidsTheVerification(t *testing.T) {
 		t.Fatal("not verified")
 	}
 	for _, email := range []string{"alice@other.example", "alice@example.com"} {
-		if _, err := f.service.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Email: email}); err != nil {
+		if _, err := f.service.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Email: email, CurrentPassword: "original pass phrase"}); err != nil {
 			t.Fatalf("update e-mail to %s: %v", email, err)
 		}
 		next, err := f.service.SignIn(t.Context(), domain.SignInReq{Email: email, Password: "original pass phrase"})
