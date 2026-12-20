@@ -2,6 +2,7 @@ package recovery
 
 import (
 	"context"
+	"log"
 	"sync"
 	"time"
 )
@@ -40,6 +41,12 @@ func (d *dispatcher) loop() {
 
 func (d *dispatcher) run(job func(context.Context)) {
 	defer d.pending.Done()
+	defer func() {
+		// A failing delivery must never take the process down.
+		if r := recover(); r != nil {
+			log.Printf("recovery: delivery job panicked")
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), jobTimeout)
 	defer cancel()
 	job(ctx)

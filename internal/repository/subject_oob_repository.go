@@ -56,12 +56,34 @@ func validOOBRequest(request string) bool {
 }
 
 // SubjectBoundOOBPeeker reads a live code without consuming it, so a caller
-// can validate the rest of a request before spending the code.
+// can validate the rest of a request before spending the code, and counts
+// rejected uses so the code dies after a few of them.
 type SubjectBoundOOBPeeker interface {
 	PeekSubjectOobCode(ctx context.Context, code, request string) (OOBSubject, error)
+	RejectSubjectOobCode(ctx context.Context, code, request string, maximum int) (int, error)
 }
 
 var _ SubjectBoundOOBPeeker = (*redisRepo)(nil)
+
+// rejectSubjectOobScript counts a rejected use of a live code (for example a
+// password the policy refused) and deletes the code at ARGV[2] rejections,
+// so a code holder cannot probe without bound. KEYS[1]: code. ARGV: request,
+// maximum. Returns the rejection count, or -1 when there is no such code.
+const rejectSubjectOobScript = `
+local request = redis.call("HGET", KEYS[1], "reqType")
+if not request or request ~= ARGV[1] then return -1 end
+local rejected = redis.call("HINCRBY", KEYS[1], "rejected", 1)
+if rejected >= tonumber(ARGV[2]) then redis.call("DEL", KEYS[1]) end
+return rejected
+`
+
+// RejectSubjectOobCode implements SubjectBoundOOBPeeker.
+func (r *redisRepo) RejectSubjectOobCode(ctx context.Context, code, request string, maximum int) (int, error) {
+	if strings.TrimSpace(code) == "" || !validOOBRequest(request) || maximum < 1 {
+		return 0, domain.ErrInvalidOob
+	}
+	return r.client.Eval(ctx, rejectSubjectOobScript, []string{oobKey(code)}, request, maximum).Int()
+}
 
 // PeekSubjectOobCode implements SubjectBoundOOBPeeker with the same checks as
 // the consume script, minus the delete.
@@ -71,7 +93,7 @@ func (r *redisRepo) PeekSubjectOobCode(ctx context.Context, code, request string
 	}
 	values, err := r.client.HMGet(ctx, oobKey(code), "reqType", "userId", "email", "tokenVersion", "expiresAt").Result()
 	if err != nil {
-		return OOBSubject{}, err
+		return OOBSubject{}, domain.ErrAuthenticationUnavailable
 	}
 	fields := make([]string, len(values))
 	for i, value := range values {

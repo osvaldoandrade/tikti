@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"errors"
 
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -60,6 +61,9 @@ func (s *userService) oobSubjectUser(ctx context.Context, proof repository.OOBSu
 		return nil, domain.ErrInvalidOob
 	}
 	user, err := subjects.FindByID(ctx, proof.UserID)
+	if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrInvalidArgument) {
+		return nil, domain.ErrInvalidOob
+	}
 	if err != nil {
 		return nil, err
 	}

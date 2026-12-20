@@ -541,6 +541,7 @@ func (c *Config) validateAccountRecovery() error {
 	if q.TokenTTLSeconds == 0 {
 		q.TokenTTLSeconds = 60
 	}
+	q.TenantID = strings.TrimSpace(q.TenantID)
 	if q.Enabled {
 		switch {
 		case !ValidCodeQEndpoint(q.Endpoint):
@@ -551,6 +552,8 @@ func (c *Config) validateAccountRecovery() error {
 			// Every worker of the queue tenant can read the codes in the
 			// payloads; MASTER is shared by the whole platform.
 			return fmt.Errorf("iam.notifications.codeq.tenantId must be a tenant dedicated to identity notifications, not the MASTER tenant")
+		case strings.TrimSpace(q.Audience) == strings.TrimSpace(c.DefaultAudience):
+			return fmt.Errorf("iam.notifications.codeq.audience must differ from defaultAudience (producer tokens are not user tokens)")
 		case q.TimeoutMs < 100 || q.TimeoutMs > 10000:
 			return fmt.Errorf("iam.notifications.codeq.timeoutMs must be between 100 and 10000")
 		case q.TokenTTLSeconds < 30 || q.TokenTTLSeconds > 300:

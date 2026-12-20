@@ -13,6 +13,7 @@ type Accounts interface {
 	FindAccountByID(ctx context.Context, userID string) (*domain.User, error)
 	IssueAccountCode(ctx context.Context, user *domain.User, purpose string) (string, time.Time, error)
 	PeekAccountCode(ctx context.Context, code, purpose string) (*domain.User, error)
+	RejectAccountCode(ctx context.Context, code, purpose string) error
 	ConsumeAccountCode(ctx context.Context, code, purpose string) (*domain.User, error)
 	CheckRecoveredPassword(ctx context.Context, user *domain.User, newPassword string) error
 	SetRecoveredPassword(ctx context.Context, user *domain.User, newPassword string) (*domain.User, error)
@@ -48,6 +49,8 @@ type CredentialRevoker interface {
 type VerificationStore interface {
 	Put(ctx context.Context, userID string, verification Verification) error
 	Get(ctx context.Context, userID string) (*Verification, error)
+	// Delete voids a verification (the account's e-mail changed).
+	Delete(ctx context.Context, userID string) error
 }
 
 // RateLimiter is satisfied by repository.AuthenticationAttemptLimiter.

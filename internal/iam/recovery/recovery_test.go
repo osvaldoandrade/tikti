@@ -22,9 +22,10 @@ func (policyError) Error() string        { return "invalid argument: password re
 func (policyError) PolicyReason() string { return "length" }
 
 type fakeAccounts struct {
-	mu    sync.Mutex
-	users map[string]*domain.User // by e-mail
-	codes map[string]string       // code -> email
+	mu       sync.Mutex
+	users    map[string]*domain.User // by e-mail
+	codes    map[string]string       // code -> email
+	rejected map[string]int
 }
 
 func (f *fakeAccounts) FindRecoverableAccount(_ context.Context, email string) (*domain.User, error) {
@@ -70,6 +71,18 @@ func (f *fakeAccounts) ConsumeAccountCode(ctx context.Context, code, purpose str
 	delete(f.codes, code)
 	f.mu.Unlock()
 	return u, nil
+}
+func (f *fakeAccounts) RejectAccountCode(_ context.Context, code, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rejected == nil {
+		f.rejected = map[string]int{}
+	}
+	f.rejected[code]++
+	if f.rejected[code] >= 3 {
+		delete(f.codes, code)
+	}
+	return nil
 }
 func (f *fakeAccounts) CheckRecoveredPassword(_ context.Context, _ *domain.User, password string) error {
 	if len(password) < 12 {
@@ -119,9 +132,12 @@ type recordingPublisher struct {
 	gate   chan struct{} // when set, Publish waits for it to close
 }
 
-func (p *recordingPublisher) Publish(_ context.Context, e notify.Event) error {
+func (p *recordingPublisher) Publish(ctx context.Context, e notify.Event) error {
 	if p.gate != nil {
 		<-p.gate
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -307,8 +323,9 @@ func TestResetRequestAnswersWithoutWaitingForDelivery(t *testing.T) {
 	if events := f.publisher.all(); len(events) != 1 || events[0].UserID != "u1" {
 		t.Fatalf("only the eligible account gets an event: %+v", events)
 	}
-	if f.metrics.get(FlowResetRequest+"/"+OutcomeNotEligible) != 2 || f.metrics.get(FlowResetRequest+"/"+OutcomeDelivered) != 1 {
-		t.Fatalf("metrics: %+v", f.metrics.counts)
+	// Nothing observable outside the audit trail depends on eligibility.
+	if len(f.metrics.counts) != 0 {
+		t.Fatalf("metrics split by eligibility: %+v", f.metrics.counts)
 	}
 }
 
@@ -344,8 +361,8 @@ func TestDeliveryFailureKeepsTheSameAnswer(t *testing.T) {
 			t.Fatalf("code leaked into audit: %+v", e)
 		}
 	}
-	if !failed || f.metrics.get(FlowResetRequest+"/"+OutcomeDeliveryFailed) != 1 {
-		t.Fatalf("delivery failure not recorded: %+v %+v", f.audit.all(), f.metrics.counts)
+	if !failed || len(f.metrics.counts) != 0 {
+		t.Fatalf("delivery failure must be audited, never counted by eligibility: %+v %+v", f.audit.all(), f.metrics.counts)
 	}
 	if err := f.svc.AdminRequestPasswordReset(context.Background(), "acme", "u1", "admin"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("administrators see delivery failures: %v", err)
@@ -432,6 +449,78 @@ func TestVerificationIsVoidedByAnEmailChange(t *testing.T) {
 	changed.Email = "alice@new.example"
 	if status, _ := f.svc.Status(ctx, &changed); status.Verified {
 		t.Fatal("verification of the previous address still counts")
+	}
+}
+
+// A code holder cannot use the policy answers ("reused", "breached") as a
+// password oracle: three refusals burn the code.
+func TestRejectedPasswordsBurnTheCodeAfterThreeTries(t *testing.T) {
+	f := newFixture(t, Policy{})
+	ctx := context.Background()
+	_ = f.svc.RequestPasswordReset(ctx, "alice@example.com", "ip")
+	f.svc.Drain()
+	for i := 0; i < 3; i++ {
+		if err := f.svc.ConfirmPasswordReset(ctx, "ACCOUNT_RECOVERY-u1", "short", "ip"); errors.Is(err, ErrInvalidCode) {
+			t.Fatalf("refusal %d: the code died early", i)
+		}
+	}
+	if err := f.svc.ConfirmPasswordReset(ctx, "ACCOUNT_RECOVERY-u1", "a long enough pass phrase", "ip"); !errors.Is(err, ErrInvalidCode) {
+		t.Fatalf("a code survived three refused passwords: %v", err)
+	}
+}
+
+func TestResetConfirmsAreLimitedPerAccount(t *testing.T) {
+	f := newFixture(t, Policy{ConfirmsPerAccount: 2})
+	ctx := context.Background()
+	_ = f.svc.RequestPasswordReset(ctx, "alice@example.com", "ip")
+	f.svc.Drain()
+	for i := 0; i < 2; i++ {
+		_ = f.svc.ConfirmPasswordReset(ctx, "ACCOUNT_RECOVERY-u1", "short", "ip-"+string(rune('a'+i)))
+	}
+	if err := f.svc.ConfirmPasswordReset(ctx, "ACCOUNT_RECOVERY-u1", "short", "ip-z"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("per-account confirm limit: %v", err)
+	}
+}
+
+// After the code is spent the remaining steps finish even if the client
+// disconnects: the "was this you?" notice is never lost.
+func TestPostWriteStepsSurviveAClientDisconnect(t *testing.T) {
+	f := newFixture(t, Policy{})
+	_ = f.svc.RequestPasswordReset(context.Background(), "alice@example.com", "ip")
+	f.svc.Drain()
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := f.svc.ConfirmPasswordReset(gone, "ACCOUNT_RECOVERY-u1", "new pass phrase", "ip"); err != nil {
+		t.Fatal(err)
+	}
+	if events := f.publisher.all(); len(events) != 2 || events[1].Type != notify.TypePasswordChanged {
+		t.Fatalf("password_changed lost on disconnect: %+v", events)
+	}
+	if len(f.effects.revoked) != 1 || len(f.effects.sessionsEnded) != 1 {
+		t.Fatalf("post-write effects: %+v", f.effects)
+	}
+}
+
+func TestVerificationRequestsAreLimitedPerClient(t *testing.T) {
+	f := newFixture(t, Policy{RequestsPerIP: 2, RequestsPerEmail: 5, ConfirmsPerIP: 10, Window: time.Minute})
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		_ = f.svc.RequestEmailVerification(ctx, "alice@example.com", "198.51.100.9")
+	}
+	if err := f.svc.RequestEmailVerification(ctx, "alice@example.com", "198.51.100.9"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("verification requests per client: %v", err)
+	}
+}
+
+func TestAnEmailChangeDeletesTheVerification(t *testing.T) {
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	store := NewRedisVerificationStore(client)
+	_ = store.Put(context.Background(), "u1", Verification{Email: "a@example.com", VerifiedAt: time.Now()})
+	store.EmailChanged(context.Background(), "u1")
+	if record, err := store.Get(context.Background(), "u1"); err != nil || record != nil {
+		t.Fatalf("a changed e-mail kept its verification (A→B→A would revive it): %+v %v", record, err)
 	}
 }
 

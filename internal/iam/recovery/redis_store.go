@@ -42,3 +42,14 @@ func (r *RedisVerificationStore) Get(ctx context.Context, userID string) (*Verif
 	}
 	return &verification, nil
 }
+
+// Delete implements VerificationStore.
+func (r *RedisVerificationStore) Delete(ctx context.Context, userID string) error {
+	return r.client.Del(ctx, verificationPrefix+userID).Err()
+}
+
+// EmailChanged voids the verification of an account whose e-mail changed,
+// so a later change back cannot revive it (services.EmailChangeObserver).
+func (r *RedisVerificationStore) EmailChanged(ctx context.Context, userID string) {
+	_ = r.Delete(ctx, userID)
+}

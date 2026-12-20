@@ -125,6 +125,16 @@ func newRecoveryMetrics(registerer prometheus.Registerer) recoveryMetrics {
 
 func (m recoveryMetrics) Count(flow, outcome string) { m.events.WithLabelValues(flow, outcome).Inc() }
 
+// lazyEmailObserver forwards e-mail changes to the verification store once
+// account recovery exists (UserService is built before the IAM features).
+type lazyEmailObserver struct{ target services.EmailChangeObserver }
+
+func (o *lazyEmailObserver) EmailChanged(ctx context.Context, userID string) {
+	if o != nil && o.target != nil {
+		o.target.EmailChanged(ctx, userID)
+	}
+}
+
 // sessionTerminator ends every registered session (IAM-04).
 type sessionTerminator struct{ sessions *session.Service }
 
@@ -148,10 +158,14 @@ func setupAccountRecovery(engine *gin.Engine, cfg *config.Config, deps iamDepend
 	if publisher == nil {
 		return errors.New("a notification publisher is required")
 	}
+	verifications := recovery.NewRedisVerificationStore(deps.redis)
+	if deps.emailObserver != nil {
+		deps.emailObserver.target = verifications
+	}
 	recoveryDeps := recovery.Dependencies{
 		Accounts: codes, Principals: idTokenPrincipals{cfg: cfg, users: deps.users, byID: deps.userByID},
 		Membership: directoryMembership{directory: deps.directory, byID: deps.userByID},
-		Publisher:  publisher, Verifications: recovery.NewRedisVerificationStore(deps.redis),
+		Publisher:  publisher, Verifications: verifications,
 		Limiter: deps.limiter, Audit: deps.audit, Metrics: newRecoveryMetrics(prometheus.DefaultRegisterer),
 		Background: deps.background,
 	}

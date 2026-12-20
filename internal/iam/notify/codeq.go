@@ -51,7 +51,13 @@ func NewCodeQPublisher(options CodeQOptions, minter TokenMinter, client *http.Cl
 		return nil, errors.New("notify: codeq publisher requires audience, tenant, command, timeout, token ttl and a minter")
 	}
 	if client == nil {
-		client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		if strings.HasPrefix(options.Endpoint, "http://") {
+			// The plain in-cluster hop carries the producer token and reset
+			// links: never route it through an environment proxy.
+			transport.Proxy = nil
+		}
+		client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	return &CodeQPublisher{options: options, minter: minter, client: client}, nil
 }

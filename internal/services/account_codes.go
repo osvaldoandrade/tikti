@@ -24,6 +24,10 @@ const (
 // accountCodeTTL mirrors the repository's fixed OOB lifetime.
 const accountCodeTTL = 15 * time.Minute
 
+// AccountCodeMaxRejections is how many refused uses (for example passwords
+// the policy rejected) a code survives.
+const AccountCodeMaxRejections = 3
+
 // AccountCodes is the narrow port account recovery uses (ISP: it does not
 // widen UserService). *userService implements it.
 type AccountCodes interface {
@@ -38,6 +42,9 @@ type AccountCodes interface {
 	// PeekAccountCode resolves a live code to its account without spending
 	// it, so the rest of a request can be validated first.
 	PeekAccountCode(ctx context.Context, code, purpose string) (*domain.User, error)
+	// RejectAccountCode counts a refused use of a live code; the code dies at
+	// AccountCodeMaxRejections, so a holder cannot probe without bound.
+	RejectAccountCode(ctx context.Context, code, purpose string) error
 	// ConsumeAccountCode redeems a code; any later revocation voids it.
 	ConsumeAccountCode(ctx context.Context, code, purpose string) (*domain.User, error)
 	// CheckRecoveredPassword applies the password rules without storing.
@@ -78,7 +85,7 @@ func (s *userService) FindAccountByID(ctx context.Context, userID string) (*doma
 	}
 	u, err := byID.FindByID(ctx, userID)
 	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
+		if errors.Is(err, domain.ErrNotFound) || errors.Is(err, domain.ErrInvalidArgument) {
 			return nil, nil
 		}
 		return nil, domain.ErrAuthenticationUnavailable
@@ -109,13 +116,26 @@ func (s *userService) PeekAccountCode(ctx context.Context, code, purpose string)
 		return nil, domain.ErrInvalidOob
 	}
 	u, err := s.peekAccountOOB(ctx, code, purpose)
-	if errors.Is(err, domain.ErrAuthenticationUnavailable) {
-		return nil, err
-	}
-	if err != nil || u == nil {
+	switch {
+	case errors.Is(err, domain.ErrInvalidOob) || err == nil && u == nil:
 		return nil, domain.ErrInvalidOob
+	case err != nil:
+		// Storage failures are not "invalid code": the caller must answer 503.
+		return nil, domain.ErrAuthenticationUnavailable
 	}
 	return u, nil
+}
+
+// RejectAccountCode implements AccountCodes.
+func (s *userService) RejectAccountCode(ctx context.Context, code, purpose string) error {
+	peeker, ok := s.repo.(repository.SubjectBoundOOBPeeker)
+	if !ok || !validAccountCodePurpose(purpose) {
+		return domain.ErrAuthenticationUnavailable
+	}
+	if _, err := peeker.RejectSubjectOobCode(ctx, strings.TrimSpace(code), purpose, AccountCodeMaxRejections); err != nil {
+		return domain.ErrAuthenticationUnavailable
+	}
+	return nil
 }
 
 // ConsumeAccountCode implements AccountCodes.

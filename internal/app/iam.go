@@ -60,6 +60,8 @@ type iamDependencies struct {
 	notifications notify.Publisher
 	// recoveryReady receives the recovery service (tests only: Drain).
 	recoveryReady func(*recovery.Service)
+	// emailObserver is bound to the verification store by account recovery.
+	emailObserver *lazyEmailObserver
 	// oidcHTTP overrides the SSRF-safe client (tests only).
 	oidcHTTP     *http.Client
 	oidcInsecure bool

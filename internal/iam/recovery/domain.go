@@ -53,8 +53,10 @@ type Policy struct {
 	// routes per client (IPv6 grouped by /64).
 	RequestsPerEmail int
 	RequestsPerIP    int
-	// ConfirmsPerIP bounds confirm routes per Window.
-	ConfirmsPerIP int
+	// ConfirmsPerIP bounds each confirm route per client and Window;
+	// ConfirmsPerAccount bounds reset confirms per account (default 10).
+	ConfirmsPerIP      int
+	ConfirmsPerAccount int
 	// AdminRequestsPerTarget and AdminRequestsPerActor bound administrator
 	// initiated resets per Window.
 	AdminRequestsPerTarget int
@@ -66,15 +68,14 @@ type Policy struct {
 	Queue   int
 }
 
-// Metric flows and outcomes (closed, low-cardinality label values).
+// Metric flows and outcomes (closed, low-cardinality label values). No
+// outcome may depend on whether an address has an account: /metrics may be
+// reachable, and a split by eligibility would be an enumeration oracle.
 const (
 	FlowResetRequest  = "reset_request"
 	FlowResetConfirm  = "reset_confirm"
 	FlowVerifyConfirm = "verify_confirm"
 
-	OutcomeDelivered      = "delivered"
-	OutcomeDeliveryFailed = "delivery_failed"
-	OutcomeNotEligible    = "not_eligible"
-	OutcomeInvalidCode    = "invalid_code"
-	OutcomeDropped        = "dropped"
+	OutcomeInvalidCode = "invalid_code"
+	OutcomeDropped     = "dropped"
 )

@@ -116,6 +116,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		return nil, err
 	}
 	mfaGate := &lazyMFAGate{}
+	emailObserver := &lazyEmailObserver{}
 	if cfg.TenantScopedTokenClaimsV1 || cfg.TenantTargetDiscoveryV2 {
 		if err := scopepolicy.ValidateCompiled(); err != nil {
 			return nil, fmt.Errorf("validate tenant scope policy: %w", err)
@@ -224,6 +225,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		keyringOption(tokenKeyring),
 		mfaGateOption(cfg, mfaGate),
 		sessionRegistryOption(cfg, sessionService),
+		services.WithEmailChangeObserver(emailObserver),
 	}
 	userServiceOptions = append(userServiceOptions, refreshOptions(cfg, refreshService)...)
 	userServiceOptions = append(userServiceOptions, credentialUserOptions(credentials)...)
@@ -391,7 +393,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		userByID: userRepo.(repository.UserIDRepository), mfaGate: mfaGate, userRepo: userRepo,
 		directory: directoryService, background: context.Background(),
 		audit: auditSink, auditChain: auditChain, sessions: sessionService, refresh: refreshService,
-		credentialGuard: credentialGuardOf(credentials),
+		credentialGuard: credentialGuardOf(credentials), emailObserver: emailObserver,
 	}); err != nil {
 		_ = redisClient.Close()
 		return nil, err

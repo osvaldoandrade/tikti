@@ -36,7 +36,13 @@ Related: IAM-04 (sessions), IAM-05 (refresh), IAM-06 (credential hardening), IAM
 2. **Confirm**: `POST /v1/accounts/password-reset/confirm {code, newPassword}`.
    * The code is read without being spent, the new password goes through
      the IAM-06 policy (`reason` in the 400 body), and only then is the code
-     consumed. A rejected password keeps the link usable.
+     consumed. A rejected password keeps the link usable, but the third
+     rejection burns the code: the policy answers (`reused`, `breached`)
+     must not become a password oracle for whoever holds a link. Confirms
+     are also limited per account (10 per window).
+   * Once the code is spent, the remaining steps run detached from the
+     client's request, so a disconnect cannot skip the revocations, the
+     notification or the audit.
    * Only `ACCOUNT_RECOVERY` codes are accepted. A `PASSWORD_RESET` code
      from the orchestrator route, which its caller has seen, can never reset
      a password, and neither can a `VERIFY_EMAIL` or `EMAIL_SIGNIN` code.
@@ -46,7 +52,8 @@ Related: IAM-04 (sessions), IAM-05 (refresh), IAM-06 (credential hardening), IAM
      * every registered session is ended (IAM-04);
      * the lockout counters for the account are cleared (IAM-06);
      * sign-in methods a compromised account must not keep are removed
-       (IAM-11 linked identities, through the optional `CredentialRevoker`);
+       first, before the new password exists (IAM-11 linked identities,
+       through the optional `CredentialRevoker`);
      * an `identity.password_changed` event is published so the user is
        warned ("was this you?").
    * MFA is untouched: the next sign-in still requires the second factor.
@@ -68,9 +75,10 @@ Related: IAM-04 (sessions), IAM-05 (refresh), IAM-06 (credential hardening), IAM
    * `POST /v1/accounts/email-verification/status {idToken}` returns
      `{email, verified, verifiedAt}`.
    * The verification is kept outside the user record:
-     `iam:recovery:v1:verified:{userId}` stores `{email, verifiedAt}`. It is
-     void as soon as the e-mail differs, so the exact stored-user contract
-     stays unchanged.
+     `iam:recovery:v1:verified:{userId}` stores `{email, verifiedAt}`. Any
+     e-mail change deletes it (the user service notifies an
+     `EmailChangeObserver`), so changing the address and back does not
+     revive it; it is also void whenever the stored e-mail differs.
 5. **Delivery**: events go to a **CodeQ topic** when
    `iam.notifications.codeq.enabled` (§4). Account recovery refuses to start
    without it, because a reset that nobody delivers only produces silent
@@ -138,14 +146,22 @@ carries the producer token and the reset link.
 
 A failed publish is audited as `notification.publish` with outcome `error`
 (never with the payload). The public request still answers 202, so a failure
-never becomes an enumeration oracle.
+never becomes an enumeration oracle. The producer `audience` must differ from
+Tikti's `defaultAudience`, and the plain-http in-cluster hop never goes
+through an environment proxy.
+
+Integrators: the notification worker must only send `actionUrl` values that
+start with the configured reset or verification URL, and the reset page must
+read the fragment before any redirect (browsers carry a fragment across
+redirects that have none).
 
 ### 4.1 Background delivery
 
 Public reset requests are delivered by a bounded worker pool (4 workers, a
-queue of 256, 15 s per job). The request path does the same work for every
-address: input checks, two rate-limit counters, one enqueue. Under overload
-the delivery is dropped and counted, never the request.
+queue of 256, 15 s per job, a panicking job is contained). The request path
+does the same work for every address: input checks, two rate-limit counters,
+one enqueue. Under overload the delivery is dropped and counted, never the
+request. Deliveries still queued at shutdown are lost; the user asks again.
 
 ## 5. Configuration
 
@@ -196,11 +212,16 @@ internal/app/            composition, Prometheus counter tikti_account_recovery_
   identities, but never MFA.
 * Rate limits: per e-mail and per IP on the request routes, with separate
   per-e-mail buckets for reset and verification so a stranger cannot block
-  the owner's verification; per IP on the confirm routes; per target and per
-  administrator on the admin route. IPv6 clients are grouped by /64.
-* Anonymous denials (unknown addresses, bad codes) are counted in
-  `tikti_account_recovery_events_total{flow,outcome}` and never written to
-  the audit trail, so anonymous traffic cannot rotate it.
+  the owner's verification; per IP (separately for reset and verification)
+  and per account on the confirm routes; per acting tenant and target, and
+  per administrator, on the admin route. IPv6 clients are grouped by /64.
+  Per-IP limits need `trustedProxyCIDRs` behind an ingress; otherwise every
+  client shares the ingress address.
+* Anonymous denials (unknown addresses, bad codes) never reach the audit
+  trail, so anonymous traffic cannot rotate it. Only bad codes and dropped
+  deliveries are counted in `tikti_account_recovery_events_total{flow,outcome}`;
+  no metric depends on whether an address has an account, because `/metrics`
+  may be reachable.
 
 ## 8. Tests
 

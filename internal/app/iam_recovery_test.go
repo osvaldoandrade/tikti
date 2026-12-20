@@ -110,7 +110,8 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	options := append([]services.UserServiceOption{sessionRegistryOption(cfg, sessions)}, credentialUserOptions(features)...)
+	observer := &lazyEmailObserver{}
+	options := append([]services.UserServiceOption{sessionRegistryOption(cfg, sessions), services.WithEmailChangeObserver(observer)}, credentialUserOptions(features)...)
 	real := services.NewUserService(users, nil, nil, nil, cfg.JwtSecret, cfg.IssuerBaseURL, cfg.DefaultAudience, cfg.JwksPrivateKey, cfg.JwksKeyID, options...)
 	publisher := &capturePublisher{}
 	fixture := &recoveryFixture{publisher: publisher, users: users, service: real, cfg: cfg}
@@ -119,7 +120,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		redis: client, users: recoveryUsers{UserService: real, AccountCodes: real.(services.AccountCodes)}, userByID: users.(repository.UserIDRepository),
 		userRepo: users, limiter: repository.NewIdentityDirectoryRepository(client), audit: audit.Discard, sessions: sessions,
 		credentialGuard: credentialGuardOf(features), notifications: publisher, clientIP: func(*gin.Context) string { return "203.0.113.9" },
-		recoveryReady: func(svc *recovery.Service) { fixture.recovery = svc },
+		recoveryReady: func(svc *recovery.Service) { fixture.recovery = svc }, emailObserver: observer,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -213,6 +214,57 @@ func TestOrchestratorResetCodeCannotResetPassword(t *testing.T) {
 	}
 	if _, err := f.service.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: "original pass phrase"}); err != nil {
 		t.Fatalf("the password changed: %v", err)
+	}
+}
+
+// Three passwords refused by the policy burn the code (the policy answers
+// must not become a password oracle for whoever holds a link).
+func TestRefusedPasswordsBurnTheResetCode(t *testing.T) {
+	f := newRecoveryFixture(t)
+	f.post("/v1/accounts/password-reset/request", map[string]string{"email": "alice@example.com"})
+	code := codeFrom(t, f.drain()[0], "https://app.example/reset")
+	for i := 0; i < 3; i++ {
+		if rec := f.post("/v1/accounts/password-reset/confirm", map[string]string{"code": code, "newPassword": "short"}); !strings.Contains(rec.Body.String(), `"reason"`) {
+			t.Fatalf("refusal %d: %d %s", i, rec.Code, rec.Body)
+		}
+	}
+	if rec := f.post("/v1/accounts/password-reset/confirm", map[string]string{"code": code, "newPassword": "a brand new pass phrase"}); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid or expired code") {
+		t.Fatalf("a code survived three refusals: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// Changing the e-mail voids its verification, and changing it back does
+// not revive it.
+func TestEmailChangeVoidsTheVerification(t *testing.T) {
+	f := newRecoveryFixture(t)
+	session, err := f.service.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: "original pass phrase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.post("/v1/accounts/email-verification/request", map[string]string{"idToken": session.IdToken})
+	code := codeFrom(t, f.publisher.take()[0], "https://app.example/verify")
+	if rec := f.post("/v1/accounts/email-verification/confirm", map[string]string{"code": code}); rec.Code != http.StatusOK {
+		t.Fatalf("confirm: %d", rec.Code)
+	}
+	verified := func(idToken string) bool {
+		rec := f.post("/v1/accounts/email-verification/status", map[string]string{"idToken": idToken})
+		return strings.Contains(rec.Body.String(), `"verified":true`)
+	}
+	if !verified(session.IdToken) {
+		t.Fatal("not verified")
+	}
+	for _, email := range []string{"alice@other.example", "alice@example.com"} {
+		if _, err := f.service.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Email: email}); err != nil {
+			t.Fatalf("update e-mail to %s: %v", email, err)
+		}
+		next, err := f.service.SignIn(t.Context(), domain.SignInReq{Email: email, Password: "original pass phrase"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		session = next
+		if verified(session.IdToken) {
+			t.Fatalf("verification survived a change to %s", email)
+		}
 	}
 }
 
@@ -347,6 +399,13 @@ func TestAccountRecoveryRequiresNotifications(t *testing.T) {
 	if err := cfg.ValidateIAM(); err == nil {
 		t.Fatal("public plain-http CodeQ endpoint accepted")
 	}
+	// Producer tokens must never be accepted as user tokens.
+	cfg.DefaultAudience = "codeq-producer"
+	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: "t"}
+	if err := cfg.ValidateIAM(); err == nil || !strings.Contains(err.Error(), "audience") {
+		t.Fatalf("producer audience equal to the default audience accepted: %v", err)
+	}
+	cfg.DefaultAudience = "tikti"
 	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: "t"}
 	cfg.IAM.AccountRecovery.ResetURL = "https://app.example/reset#frag"
 	if err := cfg.ValidateIAM(); err == nil {

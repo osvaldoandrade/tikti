@@ -19,13 +19,19 @@ import (
 // request flow has its own per-address bucket, so exhausting one (a stranger
 // asking for resets) cannot block the other (the owner verifying an e-mail).
 const (
-	bucketResetEmail  = "iam:recovery:reset-email"
-	bucketVerifyEmail = "iam:recovery:verify-email"
-	bucketRequestIP   = "iam:recovery:request-ip"
-	bucketConfirmIP   = "iam:recovery:confirm-ip"
-	bucketAdminTarget = "iam:recovery:admin-target"
-	bucketAdminActor  = "iam:recovery:admin-actor"
+	bucketResetEmail     = "iam:recovery:reset-email"
+	bucketVerifyEmail    = "iam:recovery:verify-email"
+	bucketRequestIP      = "iam:recovery:request-ip"
+	bucketResetConfirmIP = "iam:recovery:reset-confirm-ip"
+	bucketVerifyConfirm  = "iam:recovery:verify-confirm-ip"
+	bucketConfirmAccount = "iam:recovery:confirm-account"
+	bucketAdminTarget    = "iam:recovery:admin-target"
+	bucketAdminActor     = "iam:recovery:admin-actor"
 )
+
+// afterWriteTimeout bounds the steps that follow a committed password
+// change; they no longer follow the client's request context.
+const afterWriteTimeout = 15 * time.Second
 
 // Dependencies groups the collaborators; Sessions, Lockout, Revoker,
 // Metrics and Background are optional.
@@ -80,7 +86,10 @@ func NewService(deps Dependencies, policy Policy) (*Service, error) {
 	if policy.Queue == 0 {
 		policy.Queue = 256
 	}
-	if policy.RequestsPerEmail < 1 || policy.RequestsPerIP < 1 || policy.ConfirmsPerIP < 1 || policy.AdminRequestsPerTarget < 1 ||
+	if policy.ConfirmsPerAccount == 0 {
+		policy.ConfirmsPerAccount = 10
+	}
+	if policy.RequestsPerEmail < 1 || policy.RequestsPerIP < 1 || policy.ConfirmsPerIP < 1 || policy.ConfirmsPerAccount < 1 || policy.AdminRequestsPerTarget < 1 ||
 		policy.AdminRequestsPerActor < 1 || policy.Window <= 0 || policy.Workers < 1 || policy.Queue < 1 {
 		return nil, errors.New("recovery: rate limits and delivery workers must be positive")
 	}
@@ -158,23 +167,16 @@ func (s *Service) RequestPasswordReset(ctx context.Context, email, clientIP stri
 	return nil
 }
 
+// deliverReset runs off the request path. Unknown, suspended and federated
+// addresses leave no audit record (anonymous traffic must not rotate the
+// audit trail) and no metric: a metric split by eligibility would reveal
+// which addresses have accounts. Delivery failures are audited.
 func (s *Service) deliverReset(ctx context.Context, email, clientIP string) {
 	user, err := s.deps.Accounts.FindRecoverableAccount(ctx, email)
-	if err != nil {
-		s.deps.Metrics.Count(FlowResetRequest, OutcomeDeliveryFailed)
+	if err != nil || user == nil {
 		return
 	}
-	if user == nil {
-		// Unknown, suspended and federated addresses leave no audit record:
-		// anonymous traffic must not be able to rotate the audit trail.
-		s.deps.Metrics.Count(FlowResetRequest, OutcomeNotEligible)
-		return
-	}
-	if s.sendCode(ctx, user, PurposePasswordReset, notify.TypePasswordResetRequested, s.policy.ResetURL, "", homeTenant(user), clientIP) {
-		s.deps.Metrics.Count(FlowResetRequest, OutcomeDelivered)
-		return
-	}
-	s.deps.Metrics.Count(FlowResetRequest, OutcomeDeliveryFailed)
+	s.sendCode(ctx, user, PurposePasswordReset, notify.TypePasswordResetRequested, s.policy.ResetURL, "", homeTenant(user), clientIP)
 }
 
 // AdminRequestPasswordReset sends a reset link to a member of tenantID. The
@@ -197,7 +199,9 @@ func (s *Service) AdminRequestPasswordReset(ctx context.Context, tenantID, userI
 	if !member {
 		return ErrNotFound
 	}
-	if err := s.allow(ctx, bucketAdminTarget, user.Id, s.policy.AdminRequestsPerTarget); err != nil {
+	// Per acting tenant, so one tenant cannot exhaust another's budget for a
+	// shared account.
+	if err := s.allow(ctx, bucketAdminTarget, tenantID+"|"+user.Id, s.policy.AdminRequestsPerTarget); err != nil {
 		return err
 	}
 	if !s.sendCode(ctx, user, PurposePasswordReset, notify.TypePasswordResetRequested, s.policy.ResetURL, actor, tenantID, "") {
@@ -208,12 +212,13 @@ func (s *Service) AdminRequestPasswordReset(ctx context.Context, tenantID, userI
 
 // ConfirmPasswordReset redeems a reset code and sets the new password. The
 // password is checked before the code is spent, so a rejected password does
-// not burn the link.
+// not burn the link; after AccountCodeMaxRejections refusals the code dies,
+// so a code holder cannot use the policy answers as a password oracle.
 func (s *Service) ConfirmPasswordReset(ctx context.Context, code, newPassword, clientIP string) error {
 	if strings.TrimSpace(code) == "" || newPassword == "" {
 		return domain.ErrInvalidArgument
 	}
-	if err := s.allow(ctx, bucketConfirmIP, clientBucket(clientIP), s.policy.ConfirmsPerIP); err != nil {
+	if err := s.allow(ctx, bucketResetConfirmIP, clientBucket(clientIP), s.policy.ConfirmsPerIP); err != nil {
 		return err
 	}
 	holder, err := s.deps.Accounts.PeekAccountCode(ctx, code, PurposePasswordReset)
@@ -224,7 +229,11 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, code, newPassword, c
 		s.deps.Metrics.Count(FlowResetConfirm, OutcomeInvalidCode)
 		return ErrInvalidCode
 	}
+	if err := s.allow(ctx, bucketConfirmAccount, holder.Id, s.policy.ConfirmsPerAccount); err != nil {
+		return err
+	}
 	if err := s.deps.Accounts.CheckRecoveredPassword(ctx, holder, newPassword); err != nil {
+		_ = s.deps.Accounts.RejectAccountCode(ctx, code, PurposePasswordReset)
 		s.record(ctx, "recovery.reset_confirm", audit.OutcomeDenied, holder.Id, holder.Id, homeTenant(holder), clientIP, "password_rejected")
 		return err
 	}
@@ -232,6 +241,17 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, code, newPassword, c
 	if err != nil || user == nil || user.Id != holder.Id {
 		s.deps.Metrics.Count(FlowResetConfirm, OutcomeInvalidCode)
 		return ErrInvalidCode
+	}
+	// The code is spent: finish even if the client goes away, so the
+	// notification, the audit and the revocations are never skipped.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), afterWriteTimeout)
+	defer cancel()
+	if s.deps.Revoker != nil {
+		// Before the new password exists, so nothing linked by whoever had
+		// the account can sign in with it.
+		if _, err := s.deps.Revoker.RevokeAfterRecovery(ctx, user.Id); err != nil {
+			s.record(ctx, "recovery.revoke_credentials", audit.OutcomeError, user.Id, user.Id, homeTenant(user), clientIP, "unavailable")
+		}
 	}
 	updated, err := s.deps.Accounts.SetRecoveredPassword(ctx, user, newPassword)
 	if err != nil {
@@ -243,11 +263,6 @@ func (s *Service) ConfirmPasswordReset(ctx context.Context, code, newPassword, c
 	}
 	if s.deps.Lockout != nil {
 		s.deps.Lockout.Success(ctx, updated.Email)
-	}
-	if s.deps.Revoker != nil {
-		if _, err := s.deps.Revoker.RevokeAfterRecovery(ctx, updated.Id); err != nil {
-			s.record(ctx, "recovery.revoke_credentials", audit.OutcomeError, updated.Id, updated.Id, homeTenant(updated), clientIP, "unavailable")
-		}
 	}
 	s.publish(ctx, notify.Event{Type: notify.TypePasswordChanged, TenantID: homeTenant(updated), UserID: updated.Id, Email: updated.Email})
 	s.record(ctx, "recovery.reset_confirm", audit.OutcomeSuccess, updated.Id, updated.Id, homeTenant(updated), clientIP, "")
@@ -264,6 +279,9 @@ func (s *Service) RequestEmailVerification(ctx context.Context, idToken, clientI
 	}
 	if !(user.AuthSource == "" || user.AuthSource == domain.AuthSourcePassword) {
 		return ErrNotEligible
+	}
+	if err := s.allow(ctx, bucketRequestIP, clientBucket(clientIP), s.policy.RequestsPerIP); err != nil {
+		return err
 	}
 	if err := s.allow(ctx, bucketVerifyEmail, user.Email, s.policy.RequestsPerEmail); err != nil {
 		return err
@@ -282,7 +300,7 @@ func (s *Service) ConfirmEmailVerification(ctx context.Context, code, clientIP s
 	if strings.TrimSpace(code) == "" {
 		return domain.ErrInvalidArgument
 	}
-	if err := s.allow(ctx, bucketConfirmIP, clientBucket(clientIP), s.policy.ConfirmsPerIP); err != nil {
+	if err := s.allow(ctx, bucketVerifyConfirm, clientBucket(clientIP), s.policy.ConfirmsPerIP); err != nil {
 		return err
 	}
 	user, err := s.deps.Accounts.ConsumeAccountCode(ctx, code, PurposeVerifyEmail)
