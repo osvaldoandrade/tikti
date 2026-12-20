@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
 
 // IAMConfig groups the IAM roadmap features (docs/iam). Every feature is
@@ -23,6 +25,33 @@ type IAMConfig struct {
 	Introspection FeatureToggle       `yaml:"introspection"`
 	JIT           JITConfig           `yaml:"jit"`
 	AccessReviews AccessReviewsConfig `yaml:"accessReviews"`
+	Notifications NotificationsConfig `yaml:"notifications"`
+	// AccountRecovery enables password reset and e-mail verification
+	// (docs/iam/10-account-recovery.md).
+	AccountRecovery AccountRecoveryConfig `yaml:"accountRecovery"`
+}
+
+// NotificationsConfig selects how identity notification events are delivered.
+type NotificationsConfig struct {
+	CodeQ CodeQNotificationsConfig `yaml:"codeq"`
+}
+
+// CodeQNotificationsConfig publishes events as CodeQ tasks.
+type CodeQNotificationsConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	Endpoint        string `yaml:"endpoint"`
+	Audience        string `yaml:"audience"`
+	TenantID        string `yaml:"tenantId"`
+	Command         string `yaml:"command"`
+	TimeoutMs       int    `yaml:"timeoutMs"`
+	TokenTTLSeconds int    `yaml:"tokenTTLSeconds"`
+}
+
+// AccountRecoveryConfig configures the reset and verification links.
+type AccountRecoveryConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	ResetURL       string `yaml:"resetUrl"`
+	VerifyEmailURL string `yaml:"verifyEmailUrl"`
 }
 
 // JITConfig controls just-in-time elevation (docs/iam/09).
@@ -239,6 +268,9 @@ func (c *Config) ValidateIAM() error {
 		return err
 	}
 	if err := c.validateOIDC(); err != nil {
+		return err
+	}
+	if err := c.validateAccountRecovery(); err != nil {
 		return err
 	}
 	jit := &c.IAM.JIT
@@ -471,6 +503,78 @@ func (c *Config) validateOIDC() error {
 	}
 	if c.IssuerBaseURL == "" {
 		return fmt.Errorf("iam.oidc requires issuerBaseUrl for the redirect URI")
+	}
+	return nil
+}
+
+// ValidCodeQEndpoint accepts the CodeQ task endpoint: https, or plain http
+// only to loopback or an in-cluster service name (*.svc, *.svc.cluster.local),
+// whose path is exactly /v1/codeq/tasks. Producer tokens and reset links
+// travel in the request, so they must never cross a public network in clear.
+func ValidCodeQEndpoint(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/v1/codeq/tasks" {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return true
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		return host == "localhost" || host == "127.0.0.1" || host == "::1" ||
+			strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".svc.cluster.local")
+	}
+	return false
+}
+
+func (c *Config) validateAccountRecovery() error {
+	q := &c.IAM.Notifications.CodeQ
+	if q.Audience == "" {
+		q.Audience = "codeq-producer"
+	}
+	if q.Command == "" {
+		q.Command = "IDENTITY_NOTIFICATION"
+	}
+	if q.TimeoutMs == 0 {
+		q.TimeoutMs = 2000
+	}
+	if q.TokenTTLSeconds == 0 {
+		q.TokenTTLSeconds = 60
+	}
+	q.TenantID = strings.TrimSpace(q.TenantID)
+	if q.Enabled {
+		switch {
+		case !ValidCodeQEndpoint(q.Endpoint):
+			return fmt.Errorf("iam.notifications.codeq.endpoint must be https (http only for loopback or *.svc cluster hosts) ending in /v1/codeq/tasks")
+		case strings.TrimSpace(q.TenantID) == "":
+			return fmt.Errorf("iam.notifications.codeq.tenantId is required")
+		case strings.TrimSpace(q.TenantID) == domain.MasterTenantID:
+			// Every worker of the queue tenant can read the codes in the
+			// payloads; MASTER is shared by the whole platform.
+			return fmt.Errorf("iam.notifications.codeq.tenantId must be a tenant dedicated to identity notifications, not the MASTER tenant")
+		case strings.TrimSpace(q.Audience) == strings.TrimSpace(c.DefaultAudience):
+			return fmt.Errorf("iam.notifications.codeq.audience must differ from defaultAudience (producer tokens are not user tokens)")
+		case q.TimeoutMs < 100 || q.TimeoutMs > 10000:
+			return fmt.Errorf("iam.notifications.codeq.timeoutMs must be between 100 and 10000")
+		case q.TokenTTLSeconds < 30 || q.TokenTTLSeconds > 300:
+			return fmt.Errorf("iam.notifications.codeq.tokenTTLSeconds must be between 30 and 300")
+		case c.JwksPrivateKey == "" || c.IssuerBaseURL == "":
+			return fmt.Errorf("iam.notifications.codeq requires the RS256 signing key and issuer")
+		}
+	}
+	r := c.IAM.AccountRecovery
+	if !r.Enabled {
+		return nil
+	}
+	if !q.Enabled {
+		return fmt.Errorf("iam.accountRecovery requires iam.notifications.codeq (codes are delivered only through events)")
+	}
+	for name, link := range map[string]string{"resetUrl": r.ResetURL, "verifyEmailUrl": r.VerifyEmailURL} {
+		u, err := url.Parse(link)
+		local := err == nil && u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1")
+		if err != nil || u.Host == "" || u.User != nil || strings.Contains(link, "#") || (u.Scheme != "https" && !local) {
+			return fmt.Errorf("iam.accountRecovery.%s must be an https URL without fragment (http only for localhost)", name)
+		}
 	}
 	return nil
 }

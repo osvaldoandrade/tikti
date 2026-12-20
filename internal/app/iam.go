@@ -25,7 +25,9 @@ import (
 	"github.com/osvaldoandrade/tikti/internal/iam/jit"
 	"github.com/osvaldoandrade/tikti/internal/iam/keyring"
 	"github.com/osvaldoandrade/tikti/internal/iam/mfa"
+	"github.com/osvaldoandrade/tikti/internal/iam/notify"
 	"github.com/osvaldoandrade/tikti/internal/iam/oidc"
+	"github.com/osvaldoandrade/tikti/internal/iam/recovery"
 	"github.com/osvaldoandrade/tikti/internal/iam/refresh"
 	"github.com/osvaldoandrade/tikti/internal/iam/review"
 	"github.com/osvaldoandrade/tikti/internal/iam/scim"
@@ -52,6 +54,14 @@ type iamDependencies struct {
 	auditChain *audit.RedisChainSink
 	sessions   *session.Service
 	refresh    *refresh.Service
+	// credentialGuard clears lockout after a password reset (optional).
+	credentialGuard *credential.Guard
+	// notifications overrides the configured publisher (tests only).
+	notifications notify.Publisher
+	// recoveryReady receives the recovery service (tests only: Drain).
+	recoveryReady func(*recovery.Service)
+	// emailObserver is bound to the verification store by account recovery.
+	emailObserver *lazyEmailObserver
 	// oidcHTTP overrides the SSRF-safe client (tests only).
 	oidcHTTP     *http.Client
 	oidcInsecure bool
@@ -225,6 +235,11 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 	if cfg.IAM.MFA.Enabled {
 		if err := setupMFA(engine, cfg, deps); err != nil {
 			return fmt.Errorf("iam mfa: %w", err)
+		}
+	}
+	if cfg.IAM.AccountRecovery.Enabled {
+		if err := setupAccountRecovery(engine, cfg, deps); err != nil {
+			return fmt.Errorf("iam account recovery: %w", err)
 		}
 	}
 	return nil

@@ -71,6 +71,17 @@ func WithMFAGate(gate MFAGate) UserServiceOption {
 	return func(s *userService) { s.mfaGate = gate }
 }
 
+// EmailChangeObserver is told when an account's e-mail changes, so state
+// bound to the old address (an e-mail verification) can be voided.
+type EmailChangeObserver interface {
+	EmailChanged(ctx context.Context, userID string)
+}
+
+// WithEmailChangeObserver registers the observer of e-mail changes.
+func WithEmailChangeObserver(observer EmailChangeObserver) UserServiceOption {
+	return func(s *userService) { s.emailObserver = observer }
+}
+
 // SessionStart describes a session created at idToken issuance.
 type SessionStart struct {
 	UserID    string
@@ -127,6 +138,7 @@ const sessionRegistryTimeout = 2 * time.Second
 type userService struct {
 	keyring                           TokenKeyring
 	mfaGate                           MFAGate
+	emailObserver                     EmailChangeObserver
 	sessions                          SessionRegistry
 	requireSessionID                  bool
 	refresh                           RefreshTokenIssuer
@@ -1603,6 +1615,7 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 	if err != nil {
 		return nil, err
 	}
+	previousEmail := u.Email
 	if req.Email != "" {
 		u.Email = req.Email
 	}
@@ -1631,6 +1644,9 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 	}
 	if previousHash != "" && s.passwordPolicy != nil {
 		s.passwordPolicy.Replaced(ctx, u.Id, previousHash)
+	}
+	if u.Email != previousEmail && s.emailObserver != nil {
+		s.emailObserver.EmailChanged(ctx, u.Id)
 	}
 	return &domain.UpdateResp{
 		LocalId: u.Id,
@@ -1808,6 +1824,11 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 }
 
 // ResetPassword updates only the immutable account generation bound to the OOB credential.
+//
+// It is not mounted (CFP-096) and must not be mounted again: it consumes the
+// PASSWORD_RESET codes that /v1/tenants/{tid}/oob/send returns to its
+// caller, and it skips the session, lockout and notification steps. Public
+// password reset is the IAM-10 recovery flow (ACCOUNT_RECOVERY codes).
 func (s *userService) ResetPassword(ctx context.Context, req domain.ResetPwdReq) error {
 	code := strings.TrimSpace(req.OobCode)
 	newPassword := req.NewPassword
@@ -1828,27 +1849,8 @@ func (s *userService) ResetPassword(ctx context.Context, req domain.ResetPwdReq)
 	if u == nil {
 		return domain.ErrNotFound
 	}
-	if !passwordCredentialEligible(u) {
-		return domain.ErrNotFound
-	}
-	if err := validatePassword(ctx, s.passwordPolicy, PasswordSubject{UserID: u.Id, Email: u.Email, CurrentHash: u.Password}, newPassword); err != nil {
-		return err
-	}
-	hash, hashErr := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if hashErr != nil {
-		return domain.ErrInvalidArgument
-	}
-	previousHash := u.Password
-	u.Password = string(hash)
-	u.PasswordChangeRequired = false
-	u.TokenVersion++
-	if e3 := s.repo.UpdateUser(ctx, u); e3 != nil {
-		return e3
-	}
-	if s.passwordPolicy != nil && previousHash != "" {
-		s.passwordPolicy.Replaced(ctx, u.Id, previousHash)
-	}
-	return nil
+	_, err := s.SetRecoveredPassword(ctx, u, newPassword)
+	return err
 }
 
 func passwordCredentialEligible(user *domain.User) bool {
