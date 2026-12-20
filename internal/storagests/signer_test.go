@@ -100,6 +100,111 @@ func TestSignerCreatesOperationBoundAdministrativeMinIOAssertion(t *testing.T) {
 	}
 }
 
+func TestSignerScopesRetainedBucketPoliciesToBindings(t *testing.T) {
+	const (
+		bucketUID  = "10101010-1010-4010-8010-101010101010"
+		bindingUID = "20202020-2020-4020-8020-202020202020"
+	)
+	decision := allowDecision(ReadWriteAccess)
+	decision.Bucket.UID, decision.Binding.UID = bucketUID, bindingUID
+	approval := Approval{
+		Identity: domain.WorkloadSubject{
+			Subject: "system:serviceaccount:workload-payments:payments-api", ServiceAccount: "payments-api",
+			Namespace: "workload-payments", Issuer: "https://container.example.com/cluster/primary", ClusterRef: "primary",
+		},
+		Role:     Role{TenantID: "payments", Namespace: "workload-payments", BindingName: "invoices-retirement"},
+		Decision: decision,
+	}
+	bucket := domain.StorageRetainedBucket{
+		TenantID: approval.Role.TenantID, BucketUID: bucketUID, ProviderBucketName: decision.Bucket.ProviderBucketName,
+		RetirementBinding: domain.StorageRetirementBinding{
+			BindingName: approval.Role.BindingName, BindingUID: bindingUID, ClusterRef: approval.Identity.ClusterRef,
+			Issuer: approval.Identity.Issuer, Namespace: approval.Identity.Namespace, ServiceAccount: approval.Identity.ServiceAccount,
+		},
+	}
+	key, privatePEM := storageTestKey(t)
+	cfg := SigningConfig{
+		Issuer: "https://tikti.example.com", ServiceSubject: "tikti:object-storage-sts", KeyID: "tikti-key-1",
+		PrivateKeyPEM: privatePEM, ServiceAssertionTTL: time.Minute, CredentialTTL: 15 * time.Minute,
+		ReadOnlyPolicy: "code-admin-object-readonly-v1", ReadWritePolicy: "code-admin-object-readwrite-v1",
+		RetainedBuckets: []domain.StorageRetainedBucket{bucket},
+	}
+	signer, err := NewSigner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0).UTC()
+	subjects := make(map[string]string)
+	for _, tc := range []struct {
+		name, policy string
+		mutate       func(*Approval)
+	}{
+		{name: "retirement binding", policy: retireVersionsPolicy},
+		{name: "same service with another binding", policy: publishRetainedPolicy, mutate: func(a *Approval) {
+			a.Role.BindingName = "invoices-publisher"
+			a.Decision.Binding.UID = "30303030-3030-4030-8030-303030303030"
+		}},
+		{name: "different cluster issuer", policy: publishRetainedPolicy, mutate: func(a *Approval) {
+			a.Identity.Issuer = "https://container.example.com/cluster/other"
+		}},
+		{name: "different cluster", policy: publishRetainedPolicy, mutate: func(a *Approval) {
+			a.Identity.ClusterRef = "other-cluster"
+		}},
+		{name: "different service account", policy: publishRetainedPolicy, mutate: func(a *Approval) {
+			a.Identity.Subject = "system:serviceaccount:workload-payments:other"
+			a.Identity.ServiceAccount = "other"
+		}},
+		{name: "read-only binding stays read-only", policy: cfg.ReadOnlyPolicy, mutate: func(a *Approval) {
+			a.Decision.Binding.Policy = ReadOnlyAccess
+		}},
+		{name: "recreated bucket", mutate: func(a *Approval) {
+			a.Decision.Bucket.UID = "40404040-4040-4040-8040-404040404040"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := approval
+			b, object := *current.Decision.Binding, *current.Decision.Bucket
+			current.Decision.Binding, current.Decision.Bucket = &b, &object
+			if tc.mutate != nil {
+				tc.mutate(&current)
+			}
+			token, err := signer.SignMinIOAssertion(now, current)
+			if tc.policy == "" {
+				if err == nil || token != "" {
+					t.Fatal("retained bucket scope mismatch issued credentials")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			claims := parseStorageTestToken(t, key, token)
+			subject, ok := claims["sub"].(string)
+			if !ok || subject == "" || subject == current.Identity.Subject ||
+				claims["workload_subject"] != current.Identity.Subject || claims["policy"] != tc.policy {
+				t.Fatal("assertion lacks the exact retained-bucket policy and binding-scoped identity")
+			}
+			if former, duplicate := subjects[subject]; duplicate {
+				t.Fatalf("permission states %q and %q share a provider parent identity", former, tc.name)
+			}
+			subjects[subject] = tc.name
+		})
+	}
+
+	cfg.RetainedBuckets[0].RetirementBinding = domain.StorageRetirementBinding{}
+	withdrawn, err := NewSigner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := withdrawn.SignMinIOAssertion(now, approval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claims := parseStorageTestToken(t, key, token); claims["policy"] != publishRetainedPolicy {
+		t.Fatal("withdrawing the retirement grant must leave the scope protected")
+	}
+}
+
 func storageTestKey(t *testing.T) (*rsa.PrivateKey, string) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
