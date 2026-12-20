@@ -23,12 +23,35 @@ const (
 	PurposeEnroll = "enroll"
 )
 
-// RFC 8176 authentication method references.
+// RFC 8176 authentication method references. They assume a password first
+// factor; withFirstFactor replaces "pwd" when the challenge records another.
 var (
 	amrTOTP     = []string{"mfa", "otp", "pwd"}
 	amrRecovery = []string{"mfa", "pwd"}
 	amrWebAuthn = []string{"hwk", "mfa", "pwd"}
 )
+
+// withFirstFactor returns the session amr for a second factor completed
+// after firstFactor (for example ["fed","github"] after a social login). An
+// empty firstFactor keeps the password amr unchanged.
+func withFirstFactor(second, firstFactor []string) []string {
+	if len(firstFactor) == 0 {
+		return slices.Clone(second)
+	}
+	out := make([]string, 0, len(second)+len(firstFactor))
+	for _, method := range second {
+		if method != "pwd" {
+			out = append(out, method)
+		}
+	}
+	for _, method := range firstFactor {
+		if !slices.Contains(out, method) {
+			out = append(out, method)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
 
 // AuthenticationMethodLists returns copies of the exact amr lists a
 // completed second factor writes on a session, sorted as Tikti's token
@@ -83,6 +106,9 @@ type Challenge struct {
 	TokenVersion int       `json:"tokenVersion"`
 	Attempts     int       `json:"attempts"`
 	ExpiresAt    time.Time `json:"expiresAt"`
+	// FirstFactor is the amr of the first factor when it was not the
+	// password (federated sign-in); empty means "pwd".
+	FirstFactor []string `json:"firstFactor,omitempty"`
 }
 
 // Status is the self-service projection.

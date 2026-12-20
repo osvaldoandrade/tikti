@@ -127,10 +127,13 @@ func newOIDC(t *testing.T) (*Service, *fakeIdP, *fakePrincipals) {
 	return svc, idp, principals
 }
 
+// browser is the browser-binding hash of the test user agent.
+const browser = "browser-binding-1"
+
 // begin starts a login and wires the fake IdP to the generated PKCE/nonce.
 func begin(t *testing.T, svc *Service, idp *fakeIdP, returnTo string) string {
 	t.Helper()
-	target, err := svc.BeginLogin(context.Background(), "acme", returnTo)
+	target, err := svc.BeginLogin(context.Background(), "acme", returnTo, browser)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,14 +149,14 @@ func begin(t *testing.T, svc *Service, idp *fakeIdP, returnTo string) string {
 func TestLoginFlowProvisionsPrincipal(t *testing.T) {
 	svc, idp, principals := newOIDC(t)
 	state := begin(t, svc, idp, "/dashboard")
-	result, err := svc.Callback(context.Background(), "acme", state, "good-code")
+	result, err := svc.Callback(context.Background(), "acme", state, "good-code", browser)
 	if err != nil || result.ReturnTo != "/dashboard" || !strings.HasSuffix(result.IDToken, ":fed,oidc") {
 		t.Fatalf("callback: %+v %v", result, err)
 	}
 	if _, ok := principals.users["acme/oidc|"+idp.server.URL+"|idp-user-1"]; !ok {
 		t.Fatalf("principal not provisioned with namespaced subject: %v", principals.users)
 	}
-	if _, err := svc.Callback(context.Background(), "acme", state, "good-code"); !errors.Is(err, ErrInvalidState) {
+	if _, err := svc.Callback(context.Background(), "acme", state, "good-code", browser); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("state replay: %v", err)
 	}
 	view, _ := svc.Get(context.Background(), "acme")
@@ -178,7 +181,7 @@ func TestCallbackRejections(t *testing.T) {
 			svc, idp, _ := newOIDC(t)
 			state := begin(t, svc, idp, "")
 			idp.claims = override
-			if _, err := svc.Callback(context.Background(), "acme", state, "good-code"); !errors.Is(err, ErrDenied) {
+			if _, err := svc.Callback(context.Background(), "acme", state, "good-code", browser); !errors.Is(err, ErrDenied) {
 				t.Fatalf("accepted: %v", err)
 			}
 		})
@@ -188,21 +191,21 @@ func TestCallbackRejections(t *testing.T) {
 		state := begin(t, svc, idp, "")
 		idp.key, _ = rsa.GenerateKey(rand.Reader, 2048) // signs with a key not in the cached JWKS
 		idp.kid = "k1"
-		if _, err := svc.Callback(context.Background(), "acme", state, "good-code"); !errors.Is(err, ErrDenied) {
+		if _, err := svc.Callback(context.Background(), "acme", state, "good-code", browser); !errors.Is(err, ErrDenied) {
 			t.Fatalf("forged signature accepted: %v", err)
 		}
 	})
 	t.Run("wrong code / pkce", func(t *testing.T) {
 		svc, idp, _ := newOIDC(t)
 		state := begin(t, svc, idp, "")
-		if _, err := svc.Callback(context.Background(), "acme", state, "stolen-code"); !errors.Is(err, ErrDenied) {
+		if _, err := svc.Callback(context.Background(), "acme", state, "stolen-code", browser); !errors.Is(err, ErrDenied) {
 			t.Fatalf("bad code accepted: %v", err)
 		}
 	})
 	t.Run("foreign tenant state", func(t *testing.T) {
 		svc, idp, _ := newOIDC(t)
 		state := begin(t, svc, idp, "")
-		if _, err := svc.Callback(context.Background(), "globex", state, "good-code"); !errors.Is(err, ErrInvalidState) {
+		if _, err := svc.Callback(context.Background(), "globex", state, "good-code", browser); !errors.Is(err, ErrInvalidState) {
 			t.Fatalf("state used for another tenant: %v", err)
 		}
 	})
@@ -210,7 +213,7 @@ func TestCallbackRejections(t *testing.T) {
 		svc, idp, principals := newOIDC(t)
 		principals.users["acme/oidc|"+idp.server.URL+"|idp-user-1"] = &domain.User{Id: "u1", Status: domain.UserStatusSuspended}
 		state := begin(t, svc, idp, "")
-		if _, err := svc.Callback(context.Background(), "acme", state, "good-code"); !errors.Is(err, ErrDenied) {
+		if _, err := svc.Callback(context.Background(), "acme", state, "good-code", browser); !errors.Is(err, ErrDenied) {
 			t.Fatalf("suspended principal signed in: %v", err)
 		}
 	})
@@ -224,26 +227,68 @@ func TestKeyRolloverRefreshesJWKSOnce(t *testing.T) {
 	idp.kid = "k2"
 	idp.mu.Unlock()
 	svc.provider.now = func() time.Time { return time.Now().Add(2 * time.Minute) }
-	if _, err := svc.Callback(context.Background(), "acme", state, "good-code"); err != nil {
+	if _, err := svc.Callback(context.Background(), "acme", state, "good-code", browser); err != nil {
 		t.Fatalf("rotated IdP key not picked up: %v", err)
 	}
 }
 
 func TestReturnToAndConfigValidation(t *testing.T) {
 	svc, _, _ := newOIDC(t)
-	for _, target := range []string{"//evil.example", "https://evil.example/x", "javascript:alert(1)", "/\\evil"} {
-		if _, err := svc.BeginLogin(context.Background(), "acme", target); !errors.Is(err, ErrDenied) {
-			t.Fatalf("open redirect %q accepted", target)
+	// Browsers strip TAB, CR and LF from URLs, and Go's redirect does not
+	// normalize a target it cannot parse: "/\t/evil.example" would become
+	// "//evil.example" in the browser.
+	for _, target := range []string{
+		"//evil.example", "https://evil.example/x", "javascript:alert(1)", "/\\evil", "/\t/evil.example", "/\r/evil.example",
+		"/\n/evil.example", "/ /evil.example", "/\x7f/evil", "/caf\u00e9", "https://console.example@evil.example/",
+		"https://console.example.evil.example/", "http://console.example/", "https:console.example", "/path#frag",
+		"https://console.example/x#frag", "///evil.example", "data:text/html,x",
+	} {
+		if _, err := svc.BeginLogin(context.Background(), "acme", target, browser); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("open redirect %q accepted: %v", target, err)
 		}
 	}
-	if _, err := svc.BeginLogin(context.Background(), "acme", "https://console.example/home"); err != nil {
-		t.Fatalf("allowlisted origin rejected: %v", err)
+	for _, target := range []string{"https://console.example/home", "/dashboard?tab=1", "/%09/stays-on-this-origin"} {
+		if _, err := svc.BeginLogin(context.Background(), "acme", target, browser); err != nil {
+			t.Fatalf("safe target %q rejected: %v", target, err)
+		}
 	}
-	if _, err := svc.BeginLogin(context.Background(), "globex", ""); !errors.Is(err, ErrNotConfigured) {
+	if got, ok := svc.cleanReturnTo("/%09/x", false); !ok || got != "/%09/x" {
+		t.Fatalf("encoded tab must stay encoded: %q", got)
+	}
+	if _, err := svc.BeginLogin(context.Background(), "acme", "", ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("login without a browser binding: %v", err)
+	}
+	if _, err := svc.BeginLogin(context.Background(), "globex", "", browser); !errors.Is(err, ErrNotConfigured) {
 		t.Fatalf("unconfigured tenant: %v", err)
 	}
 	if _, err := svc.Configure(context.Background(), ConfigureCommand{TenantID: "acme", Actor: "a", Issuer: "ftp://x", ClientID: "c", ClientSecret: "s"}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("bad issuer accepted: %v", err)
+	}
+	// The IAM-08 provider keeps its contract.
+	for name, cmd := range map[string]ConfigureCommand{
+		"preset":    {Preset: PresetGitHub},
+		"signup":    {Signup: SignupOpen},
+		"directory": {DirectoryTenant: "contoso.com"},
+	} {
+		cmd.TenantID, cmd.Actor, cmd.ClientID, cmd.ClientSecret = "acme", "a", "c", "s"
+		if _, err := svc.Configure(context.Background(), cmd); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("IAM-08 provider accepted %s: %v", name, err)
+		}
+	}
+}
+
+// A login completed in another browser is refused (login CSRF): an attacker
+// cannot plant their own callback URL in a victim's browser.
+func TestCallbackFromAnotherBrowserIsRefused(t *testing.T) {
+	svc, idp, principals := newOIDC(t)
+	for _, binding := range []string{"", "browser-binding-2"} {
+		state := begin(t, svc, idp, "")
+		if _, err := svc.Callback(context.Background(), "acme", state, "good-code", binding); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("callback with binding %q accepted: %v", binding, err)
+		}
+	}
+	if len(principals.users) != 0 {
+		t.Fatalf("a refused callback provisioned a principal: %v", principals.users)
 	}
 }
 

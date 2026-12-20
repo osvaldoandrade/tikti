@@ -32,3 +32,7 @@ func canonicalDirectoryIDPath(value string) bool {
 	}
 	return true
 }
+
+// ValidTenantIDPath reports whether value is a canonical tenant id, for
+// feature packages that read the tenant from public route paths.
+func ValidTenantIDPath(value string) bool { return canonicalTenantIDPath(value) }

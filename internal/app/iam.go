@@ -58,12 +58,15 @@ type iamDependencies struct {
 	credentialGuard *credential.Guard
 	// notifications overrides the configured publisher (tests only).
 	notifications notify.Publisher
+	// tenants answers tenant status for federation (optional).
+	tenants repository.TenantRepository
 	// recoveryReady receives the recovery service (tests only: Drain).
 	recoveryReady func(*recovery.Service)
 	// emailObserver is bound to the verification store by account recovery.
 	emailObserver *lazyEmailObserver
 	// oidcHTTP overrides the SSRF-safe client (tests only).
 	oidcHTTP     *http.Client
+	oidcPresets  map[string]oidc.Preset
 	oidcInsecure bool
 	directory    services.IdentityDirectoryService
 	// background is the lifetime context for background workers.
@@ -255,6 +258,21 @@ func (g *lazyMFAGate) BeginSignIn(ctx context.Context, user *domain.User) (*doma
 		return nil, errors.New("mfa gate is not bound")
 	}
 	return g.target.BeginSignIn(ctx, user)
+}
+
+// BeginSignInAfter starts the second factor after a non-password first
+// factor, so the resulting session's amr names that factor.
+func (g *lazyMFAGate) BeginSignInAfter(ctx context.Context, user *domain.User, firstFactor []string) (*domain.MFAChallengeError, error) {
+	if g == nil || g.target == nil {
+		return nil, errors.New("mfa gate is not bound")
+	}
+	after, ok := g.target.(interface {
+		BeginSignInAfter(context.Context, *domain.User, []string) (*domain.MFAChallengeError, error)
+	})
+	if !ok {
+		return nil, errors.New("mfa gate cannot record the first factor")
+	}
+	return after.BeginSignInAfter(ctx, user, firstFactor)
 }
 
 // mfaGateOption returns the UserService option for an enabled MFA feature.
@@ -584,6 +602,15 @@ func setupSCIM(engine *gin.Engine, cfg *config.Config, deps iamDependencies) err
 // federatedProvisioner adapts the SAML principal store for OIDC principals.
 type federatedProvisioner struct{ users repository.UserRepository }
 
+// FindFederated implements oidc.FederatedLookup (signup=existing, linking).
+func (p federatedProvisioner) FindFederated(ctx context.Context, tenantID, subject string) (*domain.User, error) {
+	lookup, ok := p.users.(repository.ExternalSubjectRepository)
+	if !ok {
+		return nil, errors.New("federated lookup unavailable")
+	}
+	return lookup.FindByExternalSubject(ctx, tenantID, subject)
+}
+
 func (p federatedProvisioner) ProvisionFederated(ctx context.Context, tenantID, subject, email, name string) (*domain.User, error) {
 	user, _, err := p.users.UpsertFromSAML(ctx, tenantID, subject, email, name, nil, domain.MergeStrategyExternalSubject)
 	if err != nil {
@@ -611,15 +638,34 @@ func setupOIDC(engine *gin.Engine, cfg *config.Config, deps iamDependencies) err
 	svc, err := oidc.NewService(
 		oidc.NewRedisStore(deps.redis), oidc.NewProviderClient(client, deps.oidcInsecure),
 		federatedProvisioner{users: deps.userRepo}, issuer, deps.audit,
-		oidc.Options{BaseURL: cfg.IssuerBaseURL, EncryptionKey: []byte(key), AllowedReturnOrigins: cfg.IAM.OIDC.AllowedReturnOrigins, ClockSkew: time.Duration(cfg.IAM.OIDC.ClockSkewSeconds) * time.Second},
+		oidc.Options{BaseURL: cfg.IssuerBaseURL, EncryptionKey: []byte(key), AllowedReturnOrigins: cfg.IAM.OIDC.AllowedReturnOrigins, ClockSkew: time.Duration(cfg.IAM.OIDC.ClockSkewSeconds) * time.Second, Presets: deps.oidcPresets},
 	)
 	if err != nil {
 		return err
 	}
-	handler := oidc.NewHandler(svc, oidc.CookieOptions{Name: cfg.IAM.OIDC.CookieName, Domain: cfg.IAM.OIDC.CookieDomain}, controllers.CurrentAdminSubject)
-	engine.GET("/oidc/:tenantId/login", handler.Login)
-	engine.GET("/oidc/:tenantId/callback", handler.Callback)
+	guards := oidc.GuardDeps{}
+	if deps.limiter != nil {
+		guards.Limiter = deps.limiter
+	}
+	if deps.tenants != nil {
+		guards.Tenants = activeTenants{tenants: deps.tenants}
+	}
+	svc.EnableGuards(guards)
+	handler := oidc.NewHandler(svc, oidc.CookieOptions{Name: cfg.IAM.OIDC.CookieName, Domain: cfg.IAM.OIDC.CookieDomain}, controllers.CurrentAdminSubject, deps.clientIP)
+	tenantPath := canonicalTenantParam()
+	engine.GET("/oidc/:tenantId/login", tenantPath, handler.Login)
+	engine.GET("/oidc/:tenantId/callback", tenantPath, handler.Callback)
+	engine.GET("/federation/:tenantId/:provider/login", tenantPath, handler.ProviderLogin)
+	engine.GET("/federation/:tenantId/:provider/callback", tenantPath, handler.ProviderCallback)
+	if err := enableFederatedAccounts(svc, cfg, deps); err != nil {
+		return err
+	}
+	handler.RegisterAccounts(engine.Group("/v1/accounts"))
 	admin := []gin.HandlerFunc{installationAPIKey(cfg), controllers.RequireCurrentAdminToken(deps.users, cfg)}
+	engine.GET("/v1/admin/tenants/:tenantId/identity-providers", append(admin, controllers.RequireTenantIdentityAuthority(cfg, false), handler.List)...)
+	engine.GET("/v1/admin/tenants/:tenantId/identity-providers/:provider", append(admin, controllers.RequireTenantIdentityAuthority(cfg, false), handler.Get)...)
+	engine.PUT("/v1/admin/tenants/:tenantId/identity-providers/:provider", append(admin, controllers.RequireTenantIdentityAuthority(cfg, true), handler.Put)...)
+	engine.DELETE("/v1/admin/tenants/:tenantId/identity-providers/:provider", append(admin, controllers.RequireTenantIdentityAuthority(cfg, true), handler.Delete)...)
 	engine.GET("/v1/admin/tenants/:tenantId/oidc/idp", append(admin, controllers.RequireTenantIdentityAuthority(cfg, false), handler.Get)...)
 	engine.PUT("/v1/admin/tenants/:tenantId/oidc/idp", append(admin, controllers.RequireTenantIdentityAuthority(cfg, true), handler.Put)...)
 	engine.DELETE("/v1/admin/tenants/:tenantId/oidc/idp", append(admin, controllers.RequireTenantIdentityAuthority(cfg, true), handler.Delete)...)

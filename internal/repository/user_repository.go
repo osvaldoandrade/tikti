@@ -458,6 +458,17 @@ func samlSubjectKey(tid, externalSubject string) string {
 	return samlSubjectKeyNS + tid + ":" + externalSubject
 }
 
+// ExternalSubjectRepository finds a federated principal by its tenant-local
+// external subject without creating it.
+type ExternalSubjectRepository interface {
+	FindByExternalSubject(ctx context.Context, tid, externalSubject string) (*domain.User, error)
+}
+
+// FindByExternalSubject implements ExternalSubjectRepository.
+func (r *redisRepo) FindByExternalSubject(ctx context.Context, tid, externalSubject string) (*domain.User, error) {
+	return r.findByExternalSubject(ctx, tid, externalSubject)
+}
+
 // findByExternalSubject looks up a user by the SAML (tenant, externalSubject) pair.
 func (r *redisRepo) findByExternalSubject(ctx context.Context, tid, externalSubject string) (*domain.User, error) {
 	userID, err := r.client.Get(ctx, samlSubjectKey(tid, externalSubject)).Result()

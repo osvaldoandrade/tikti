@@ -211,7 +211,7 @@ func (s *Service) FinishWebAuthnRegistrationWithTicket(ctx context.Context, tick
 	if consumed, consumeErr := s.challenges.Consume(ctx, ticket); consumeErr != nil || !consumed {
 		return nil, nil, ErrInvalidChallenge
 	}
-	session, err := s.sessions.IssueMFASession(ctx, user.Id, challenge.TokenVersion, slices.Clone(amrWebAuthn))
+	session, err := s.sessions.IssueMFASession(ctx, user.Id, challenge.TokenVersion, withFirstFactor(amrWebAuthn, challenge.FirstFactor))
 	if err != nil {
 		return nil, nil, err
 	}

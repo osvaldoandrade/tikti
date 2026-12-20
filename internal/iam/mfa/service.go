@@ -77,22 +77,29 @@ func (s *Service) requiredFor(user *domain.User) bool {
 	return s.policy.RequiredForAdmins && user != nil && user.Role == domain.RoleAdmin
 }
 
-// BeginSignIn implements services.MFAGate.
+// BeginSignIn implements services.MFAGate for a password first factor.
 func (s *Service) BeginSignIn(ctx context.Context, user *domain.User) (*domain.MFAChallengeError, error) {
+	return s.BeginSignInAfter(ctx, user, nil)
+}
+
+// BeginSignInAfter is BeginSignIn after another first factor: the session
+// that completes the challenge carries firstFactor in its amr instead of
+// "pwd" (federated sign-in of a linked account, docs/iam/11-social-login.md).
+func (s *Service) BeginSignInAfter(ctx context.Context, user *domain.User, firstFactor []string) (*domain.MFAChallengeError, error) {
 	enrollment, err := s.store.Get(ctx, user.Id)
 	if err != nil {
 		return nil, err
 	}
 	switch {
 	case enrollment.Enrolled():
-		id, err := s.newChallenge(ctx, PurposeSignIn, user)
+		id, err := s.newChallenge(ctx, PurposeSignIn, user, firstFactor)
 		if err != nil {
 			return nil, err
 		}
 		methods := s.methods(enrollment)
 		return &domain.MFAChallengeError{Kind: domain.MFAChallengeRequired, Credential: id, Methods: methods}, nil
 	case s.requiredFor(user):
-		id, err := s.newChallenge(ctx, PurposeEnroll, user)
+		id, err := s.newChallenge(ctx, PurposeEnroll, user, firstFactor)
 		if err != nil {
 			return nil, err
 		}
@@ -101,13 +108,14 @@ func (s *Service) BeginSignIn(ctx context.Context, user *domain.User) (*domain.M
 	return nil, nil
 }
 
-func (s *Service) newChallenge(ctx context.Context, purpose string, user *domain.User) (string, error) {
+func (s *Service) newChallenge(ctx context.Context, purpose string, user *domain.User, firstFactor []string) (string, error) {
 	raw := make([]byte, 32)
 	if _, err := io.ReadFull(s.random, raw); err != nil {
 		return "", ErrUnavailable
 	}
 	id := base64.RawURLEncoding.EncodeToString(raw)
-	challenge := &Challenge{ID: id, Purpose: purpose, UserID: user.Id, TokenVersion: user.TokenVersion, ExpiresAt: s.now().Add(s.policy.ChallengeTTL)}
+	challenge := &Challenge{ID: id, Purpose: purpose, UserID: user.Id, TokenVersion: user.TokenVersion, ExpiresAt: s.now().Add(s.policy.ChallengeTTL),
+		FirstFactor: slices.Clone(firstFactor)}
 	if err := s.challenges.Create(ctx, challenge, s.policy.ChallengeTTL); err != nil {
 		return "", ErrUnavailable
 	}
@@ -167,7 +175,7 @@ func (s *Service) Finalize(ctx context.Context, challengeID, method, code string
 	if err != nil || !consumed {
 		return nil, ErrInvalidChallenge
 	}
-	session, err := s.sessions.IssueMFASession(ctx, challenge.UserID, challenge.TokenVersion, amr)
+	session, err := s.sessions.IssueMFASession(ctx, challenge.UserID, challenge.TokenVersion, withFirstFactor(amr, challenge.FirstFactor))
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +352,7 @@ func (s *Service) ActivateWithTicket(ctx context.Context, ticket, code string) (
 	if consumed, consumeErr := s.challenges.Consume(ctx, ticket); consumeErr != nil || !consumed {
 		return nil, nil, ErrInvalidChallenge
 	}
-	session, err := s.sessions.IssueMFASession(ctx, user.Id, challenge.TokenVersion, slices.Clone(amrTOTP))
+	session, err := s.sessions.IssueMFASession(ctx, user.Id, challenge.TokenVersion, withFirstFactor(amrTOTP, challenge.FirstFactor))
 	if err != nil {
 		return nil, nil, err
 	}

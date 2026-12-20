@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -83,11 +84,16 @@ func NewRedisChallengeStore(client redis.UniversalClient) *RedisChallengeStore {
 func (r *RedisChallengeStore) Create(ctx context.Context, challenge *Challenge, ttl time.Duration) error {
 	key := challengeRedisKey(challenge.ID)
 	pipe := r.client.TxPipeline()
-	pipe.HSet(ctx, key, map[string]any{
+	fields := map[string]any{
 		"purpose": challenge.Purpose, "userId": challenge.UserID,
 		"tokenVersion": challenge.TokenVersion, "attempts": 0,
 		"expiresAt": challenge.ExpiresAt.UTC().Format(time.RFC3339Nano),
-	})
+	}
+	if len(challenge.FirstFactor) > 0 {
+		// amr values are RFC 8176 tokens and never contain a comma.
+		fields["firstFactor"] = strings.Join(challenge.FirstFactor, ",")
+	}
+	pipe.HSet(ctx, key, fields)
 	pipe.Expire(ctx, key, ttl)
 	_, err := pipe.Exec(ctx)
 	return err
@@ -108,7 +114,11 @@ func (r *RedisChallengeStore) Get(ctx context.Context, id string) (*Challenge, e
 	if versionErr != nil || attemptsErr != nil || expiresErr != nil {
 		return nil, ErrInvalidChallenge
 	}
-	return &Challenge{ID: id, Purpose: values["purpose"], UserID: values["userId"], TokenVersion: version, Attempts: attempts, ExpiresAt: expires}, nil
+	challenge := &Challenge{ID: id, Purpose: values["purpose"], UserID: values["userId"], TokenVersion: version, Attempts: attempts, ExpiresAt: expires}
+	if first := values["firstFactor"]; first != "" {
+		challenge.FirstFactor = strings.Split(first, ",")
+	}
+	return challenge, nil
 }
 
 // RecordFailure implements ChallengeStore.
