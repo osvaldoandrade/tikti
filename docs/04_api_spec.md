@@ -374,7 +374,7 @@ Request:
 }
 ```
 
-The server verifies the `idToken` using HS256 or RS256 depending on configuration. The access-token subject is always copied from that authenticated identity; callers cannot override it. `tenantId` must have current effective access for the token subject. `audience` must be a registered client identifier. `scopes` must be a subset of the union of effective role permissions and client-allowed scopes. `eventTypes` are validated against tenant or client policy.
+The server verifies the `idToken` using HS256 or RS256 depending on configuration. The access-token subject is always copied from that authenticated identity; callers cannot override it. `tenantId` must have current effective access for the token subject. `audience` must be a registered client identifier. `scopes` must be a subset of the union of effective role permissions and client-allowed scopes. `eventTypes` are required for the audience `codeq-worker`. A name that begins with `cf-` is a reserved platform command (CFP-122) and is refused with 403.
 
 Response 200:
 
