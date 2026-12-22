@@ -1968,16 +1968,22 @@ const (
 // administrator and per tenant, so one tenant cannot crowd the shared
 // delivery queue.
 func (s *userService) allowTenantOOBVolume(ctx context.Context, tenantID string) error {
-	checks := []struct {
+	// The caller's own budget comes first: requests it is refused never
+	// reach, so never spend, the budget its tenant shares with other callers.
+	var checks []struct {
 		bucket, subject string
 		limit           int
-	}{{authenticationBucketOOBTenant, tenantID, oobTenantRequests}}
+	}
 	if caller := OOBCaller(ctx); caller != "" {
 		checks = append(checks, struct {
 			bucket, subject string
 			limit           int
 		}{authenticationBucketOOBCaller, caller, oobCallerRequests})
 	}
+	checks = append(checks, struct {
+		bucket, subject string
+		limit           int
+	}{authenticationBucketOOBTenant, tenantID, oobTenantRequests})
 	for _, check := range checks {
 		allowed, err := s.allowAuthenticationAttempt(ctx, check.bucket, check.subject, check.limit, oobVolumeWindow)
 		if err != nil {

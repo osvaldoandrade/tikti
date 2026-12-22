@@ -127,7 +127,7 @@ The response includes `role` when the user has one. When multi-tenant mode is ac
 
 ### POST /v1/accounts/update
 
-Updates email or password (or both) for the authenticated user. The idToken in the payload identifies the caller. Changing either also requires `currentPassword`, the account's current password: an idToken alone does not change the credentials or the address that signs in and recovers the account. The step-up is throttled per client IP and per account (the sign-in rate per minute, and 20 per hour); a wrong password counts toward the sign-in lockout, but a lockout that others caused by guessing at the address does not block the owner's step-up.
+Updates email or password (or both) for the authenticated user. The idToken in the payload identifies the caller. Changing either also requires `currentPassword`, the account's current password: an idToken alone does not change the credentials or the address that signs in and recovers the account. The step-up is throttled per client IP and per account (the sign-in rate per minute, and 20 per hour) and locked out with the sign-in policy on a key of its own per account, which only session holders can reach. A wrong password also counts toward the sign-in lockout, but a lockout that others caused by guessing at the address does not block the owner's step-up.
 
 Request:
 

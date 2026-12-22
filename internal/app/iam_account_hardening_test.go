@@ -284,3 +284,62 @@ func TestSignInFloodCannotCrowdOutWarningsOrOtherTenants(t *testing.T) {
 	}
 	t.Fatal("the e-mail change warning must not wait behind sign-in links")
 }
+
+// The step-up is locked out like sign-in, on a key of its own per account:
+// a session holder guessing the password slows down as at sign-in, and
+// strangers locking the address do not block the owner.
+func TestStepUpLockoutMatchesSignInWithTheRealGuard(t *testing.T) {
+	cfg := &config.Config{JwtSecret: strings.Repeat("s", 32), IssuerBaseURL: "https://issuer.example", DefaultAudience: "tikti"}
+	cfg.IAM.Credentials.Enabled = true
+	cfg.IAM.Credentials.Lockout.Threshold = 3
+	cfg.IAM.Credentials.Lockout.BaseSeconds = 60
+	if err := cfg.ValidateIAM(); err != nil {
+		t.Fatal(err)
+	}
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	users := hardeningUsers(t, client)
+	features, err := newCredentialFeatures(cfg, client, audit.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userService := services.NewUserService(users, nil, nil, nil, cfg.JwtSecret, cfg.IssuerBaseURL, cfg.DefaultAudience, "", "", credentialUserOptions(features)...)
+	session, err := userService.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: "correct horse battery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Strangers lock the address at sign-in; the owner still changes the
+	// password with the session and the right current password.
+	for i := 0; i < 3; i++ {
+		_, _ = userService.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: fmt.Sprintf("guess-%d", i)})
+	}
+	if _, err := userService.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: "correct horse battery"}); !errors.Is(err, domain.ErrRateLimited) {
+		t.Fatalf("the address should be locked at sign-in: %v", err)
+	}
+	if _, err := userService.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Password: "a fresh long pass phrase", CurrentPassword: "correct horse battery"}); err != nil {
+		t.Fatalf("the owner's step-up must survive a lockout others caused: %v", err)
+	}
+
+	// A session holder guessing the current password is locked out.
+	fresh, err := userService.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: "a fresh long pass phrase"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := userService.DeleteUser(t.Context(), domain.DeleteReq{IdToken: fresh.IdToken, CurrentPassword: fmt.Sprintf("guess-%d", i)}); !errors.Is(err, domain.ErrReauthenticationFailed) {
+			t.Fatalf("guess %d: %v", i, err)
+		}
+	}
+	if err := userService.DeleteUser(t.Context(), domain.DeleteReq{IdToken: fresh.IdToken, CurrentPassword: "a fresh long pass phrase"}); !errors.Is(err, domain.ErrRateLimited) {
+		t.Fatalf("a locked step-up refuses even the right password: %v", err)
+	}
+	mini.FastForward(61 * time.Second)
+	if _, err := userService.Lookup(t.Context(), domain.LookupReq{IdToken: fresh.IdToken}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := userService.UpdateUser(t.Context(), domain.UpdateReq{IdToken: fresh.IdToken, Email: "alice.moved@example.com", CurrentPassword: "a fresh long pass phrase"}); err != nil {
+		t.Fatalf("the lock expires like the sign-in lock: %v", err)
+	}
+}

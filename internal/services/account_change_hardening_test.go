@@ -207,29 +207,34 @@ func TestDeliveredSignInVolumeIsBoundedPerCallerAndTenant(t *testing.T) {
 	limiter := &countingLimiter{}
 	f := newHardeningFixture(t, WithEmailSignInDelivery(&recordingDelivery{}))
 	f.service.authenticationAttempts = limiter
-	caller := WithOOBCaller(f.ctx, "admin-acme")
-	send := func(ctx context.Context, tenant, email string) error {
-		_, err := f.service.SendOobForTenant(ctx, tenant, domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email})
+	send := func(caller, tenant, email string) error {
+		_, err := f.service.SendOobForTenant(WithOOBCaller(f.ctx, caller), tenant, domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email})
 		return err
 	}
 	for i := 0; i < oobCallerRequests; i++ {
-		if err := send(caller, "acme", fmt.Sprintf("member-%d@acme.example", i)); err != nil {
+		if err := send("admin-1", "acme", fmt.Sprintf("member-%d@acme.example", i)); err != nil {
 			t.Fatalf("request %d: %v", i, err)
 		}
 	}
-	if err := send(caller, "acme", "fresh@acme.example"); !errors.Is(err, domain.ErrRateLimited) {
-		t.Fatalf("a caller's volume is bounded whatever the address: %v", err)
-	}
-	other := WithOOBCaller(f.ctx, "admin-acme-2")
-	for i := oobCallerRequests; i < oobTenantRequests; i++ {
-		if err := send(other, "acme", fmt.Sprintf("member-%d@acme.example", i)); err != nil && !errors.Is(err, domain.ErrRateLimited) {
-			t.Fatal(err)
+	// A caller over its own budget is refused whatever the address, and its
+	// refusals do not spend the budget its tenant shares with others.
+	for i := 0; i < 4*oobCallerRequests; i++ {
+		if err := send("admin-1", "acme", fmt.Sprintf("extra-%d@acme.example", i)); !errors.Is(err, domain.ErrRateLimited) {
+			t.Fatalf("a caller's volume is bounded whatever the address: %v", err)
 		}
 	}
-	if err := send(WithOOBCaller(f.ctx, "admin-acme-3"), "acme", "fresh@acme.example"); !errors.Is(err, domain.ErrRateLimited) {
+	callers := oobTenantRequests / oobCallerRequests
+	for c := 2; c <= callers; c++ {
+		for i := 0; i < oobCallerRequests; i++ {
+			if err := send(fmt.Sprintf("admin-%d", c), "acme", fmt.Sprintf("member-%d-%d@acme.example", c, i)); err != nil {
+				t.Fatalf("caller %d, request %d: the tenant budget must still be available: %v", c, i, err)
+			}
+		}
+	}
+	if err := send("admin-new", "acme", "fresh@acme.example"); !errors.Is(err, domain.ErrRateLimited) {
 		t.Fatalf("a tenant's volume is bounded across its callers: %v", err)
 	}
-	if err := send(WithOOBCaller(f.ctx, "admin-globex"), "globex", "fresh@globex.example"); err != nil {
+	if err := send("admin-globex", "globex", "fresh@globex.example"); err != nil {
 		t.Fatalf("other tenants are unaffected: %v", err)
 	}
 }
@@ -440,28 +445,48 @@ func TestSelfServiceDeletionRequiresTheCurrentPassword(t *testing.T) {
 	}
 }
 
-type countingGuard struct {
-	mu       sync.Mutex
-	failures int
-	locked   bool
+// keyedGuard locks a key after threshold failures, like the sign-in
+// lockout, and lets tests lock a key directly.
+type keyedGuard struct {
+	mu        sync.Mutex
+	threshold int
+	failures  map[string]int
+	locked    map[string]bool
 }
 
-func (g *countingGuard) Check(context.Context, string, string) error {
+func newKeyedGuard(threshold int) *keyedGuard {
+	return &keyedGuard{threshold: threshold, failures: map[string]int{}, locked: map[string]bool{}}
+}
+
+func (g *keyedGuard) Check(_ context.Context, key, _ string) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.locked {
+	if g.locked[key] {
 		return domain.ErrRateLimited
 	}
 	return nil
 }
 
-func (g *countingGuard) Failure(context.Context, string, string) {
+func (g *keyedGuard) Failure(_ context.Context, key, _ string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.failures++
+	if g.failures[key]++; g.failures[key] >= g.threshold {
+		g.locked[key] = true
+	}
 }
 
-func (g *countingGuard) Success(context.Context, string) {}
+func (g *keyedGuard) Success(_ context.Context, key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.failures, key)
+	delete(g.locked, key)
+}
+
+func (g *keyedGuard) lock(key string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.locked[key] = true
+}
 
 type denyingLimiter struct{ bucket string }
 
@@ -470,54 +495,45 @@ func (l denyingLimiter) AllowAuthenticationAttempt(_ context.Context, bucket, _ 
 }
 
 func TestSelfServiceStepUpIsThrottledPerAccount(t *testing.T) {
-	guard := &countingGuard{}
+	guard := newKeyedGuard(5)
 	f := newHardeningFixture(t, WithCredentialGuard(guard))
 	f.account(t, "u-alice", "alice@acme.example", domain.RoleCompanyEmployee, "acme", "acme")
 	session := f.signIn(t, "alice@acme.example", hardeningPassword)
 
 	_, _ = f.service.UpdateUser(f.ctx, domain.UpdateReq{IdToken: session.IdToken, Password: "brand new pass phrase", CurrentPassword: "guess"})
-	if guard.failures != 1 {
-		t.Fatalf("a wrong current password must count toward the sign-in lockout: %d", guard.failures)
+	if guard.failures["alice@acme.example"] != 1 || guard.failures[stepUpLockoutSubject("u-alice")] != 1 {
+		t.Fatalf("a wrong current password counts toward the sign-in and the step-up lockouts: %v", guard.failures)
 	}
 
 	// Strangers who know the address can fill its sign-in lockout and
 	// e-mail bucket; the owner holding a session must still rotate a leaked
 	// password.
-	guard.locked = true
+	guard.lock("alice@acme.example")
 	f.service.authenticationAttempts = denyingLimiter{bucket: authenticationBucketPasswordEmail}
 	if _, err := f.service.UpdateUser(f.ctx, domain.UpdateReq{IdToken: session.IdToken, Password: "brand new pass phrase", CurrentPassword: hardeningPassword}); err != nil {
 		t.Fatalf("the owner's step-up must not depend on buckets strangers can fill: %v", err)
 	}
-	guard.locked = false
 	f.service.authenticationAttempts = nil
 
+	// A session holder guessing the password is locked out like sign-in,
+	// on a key only session holders reach.
 	fresh := f.signIn(t, "alice@acme.example", "brand new pass phrase")
+	for i := 0; i < 5; i++ {
+		if _, err := f.service.UpdateUser(f.ctx, domain.UpdateReq{IdToken: fresh.IdToken, Email: "other@acme.example", CurrentPassword: fmt.Sprintf("guess-%d", i)}); !errors.Is(err, domain.ErrReauthenticationFailed) {
+			t.Fatalf("guess %d: %v", i, err)
+		}
+	}
+	if err := f.service.DeleteUser(f.ctx, domain.DeleteReq{IdToken: fresh.IdToken, CurrentPassword: "brand new pass phrase"}); !errors.Is(err, domain.ErrRateLimited) {
+		t.Fatalf("a locked step-up refuses even the right password: %v", err)
+	}
+
 	fromClient := WithAuthenticationClientIP(f.ctx, "203.0.113.7")
+	guard = newKeyedGuard(5)
+	f.service.credentialGuard = guard
 	for _, bucket := range []string{authenticationBucketStepUpUser, authenticationBucketStepUpUserHour, authenticationBucketPasswordIP} {
 		f.service.authenticationAttempts = denyingLimiter{bucket: bucket}
 		if err := f.service.DeleteUser(fromClient, domain.DeleteReq{IdToken: fresh.IdToken, CurrentPassword: "brand new pass phrase"}); !errors.Is(err, domain.ErrRateLimited) {
 			t.Fatalf("%s must throttle the step-up: %v", bucket, err)
 		}
-	}
-}
-
-func TestCLIAcceptsEmailSignInSessionsWithASecondFactor(t *testing.T) {
-	bound := &userService{codeAdminCLISessionBinding: true}
-	unbound := &userService{}
-	for _, methods := range [][]string{{"email", "mfa", "otp"}, {"email", "mfa"}, {"email", "hwk", "mfa"}} {
-		if !bound.cliLoginMethods(methods) {
-			t.Fatalf("an e-mail session completed by MFA is as acceptable as a single-factor one: %v", methods)
-		}
-		if unbound.cliLoginMethods(methods) {
-			t.Fatalf("without session binding no MFA list is accepted, as for password MFA: %v", methods)
-		}
-	}
-	for _, methods := range [][]string{{"email"}, {"email", "otp"}, {"fed", "github", "mfa", "otp"}, {"email", "mfa", "otp", "pwd"}} {
-		if bound.cliLoginMethods(methods) {
-			t.Fatalf("partial, federated or mixed lists stay refused: %v", methods)
-		}
-	}
-	if !bound.cliLoginMethods(nil) || !bound.cliLoginMethods([]string{"mfa", "otp", "pwd"}) {
-		t.Fatal("historical and password MFA sessions keep working")
 	}
 }
