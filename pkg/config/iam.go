@@ -437,7 +437,7 @@ func (c *Config) validateRefreshTokens() error {
 	if r.IdleTimeoutHours == 0 {
 		r.IdleTimeoutHours = 168
 	}
-	if !r.Enabled {
+	if !r.Enabled && !c.WorkloadAccountBFF.RefreshTokensRequested() {
 		return nil
 	}
 	switch {

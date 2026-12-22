@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -74,10 +76,11 @@ type iamDependencies struct {
 	clientIP   func(*gin.Context) string
 }
 
-// newRefreshService returns the refresh-token service when enabled. The
-// session issuer is bound after UserService exists.
+// newRefreshService returns the refresh-token service when interactive
+// refresh tokens are enabled or a workload account broker client opted into
+// bound families. The session issuer is bound after UserService exists.
 func newRefreshService(cfg *config.Config, client redis.UniversalClient, sessions *session.Service, sink audit.Sink) (*refresh.Service, error) {
-	if cfg == nil || !cfg.IAM.RefreshTokens.Enabled {
+	if cfg == nil || !cfg.IAM.RefreshTokens.Enabled && !cfg.WorkloadAccountBFF.RefreshTokensRequested() {
 		return nil, nil
 	}
 	var revoker refresh.SessionRevoker
@@ -87,28 +90,68 @@ func newRefreshService(cfg *config.Config, client redis.UniversalClient, session
 	return refresh.NewService(refresh.NewRedisStore(client), revoker, sink, refresh.Policy{
 		AbsoluteLifetime: time.Duration(cfg.IAM.RefreshTokens.AbsoluteLifetimeHours) * time.Hour,
 		IdleTimeout:      time.Duration(cfg.IAM.RefreshTokens.IdleTimeoutHours) * time.Hour,
-	})
+	}, refresh.WithSuccessorKeySource(func() [][]byte { return refreshSuccessorKeys(cfg) }))
 }
 
-// refreshOptions returns the UserService options for refresh tokens.
+// refreshSuccessorKeys derives the bound-family successor keys: from the
+// active jwtSecret first, then from each previous one still accepted by the
+// key rotation (docs/iam/01), so a retry served by a replica on the other
+// secret during a rotation is recognized. It is read on every refresh, so a
+// previous secret stops counting at its notAfter.
+func refreshSuccessorKeys(cfg *config.Config) [][]byte {
+	secrets := [][]byte{[]byte(cfg.JwtSecret)}
+	if ring, err := keyring.ForConfig(cfg); err == nil && ring != nil {
+		secrets = ring.HMACSecrets()
+	}
+	keys := make([][]byte, 0, len(secrets))
+	for _, secret := range secrets {
+		if key := refreshSuccessorKey(string(secret)); key != nil {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// refreshSuccessorKey derives the key of bound-family successors from the
+// server secret, separated from its token-signing use by a fixed label.
+func refreshSuccessorKey(secret string) []byte {
+	if secret == "" {
+		return nil
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("tikti/refresh/successor-key/v1"))
+	return mac.Sum(nil)
+}
+
+// refreshOptions returns the UserService options for refresh tokens. Bound
+// families serve broker clients that opted in; interactive sign-ins receive
+// refresh tokens (and the shorter lifetimes) only with iam.refreshTokens.
 func refreshOptions(cfg *config.Config, svc *refresh.Service) []services.UserServiceOption {
 	if svc == nil {
 		return []services.UserServiceOption{services.WithRefreshTokens(nil)}
 	}
+	options := []services.UserServiceOption{services.WithBoundRefreshTokens(svc)}
+	if !cfg.IAM.RefreshTokens.Enabled {
+		return append(options, services.WithRefreshTokens(nil))
+	}
 	r := cfg.IAM.RefreshTokens
-	return []services.UserServiceOption{
+	return append(options,
 		services.WithRefreshTokens(svc),
 		services.WithTokenLifetimes(time.Duration(r.IDTokenTTLSeconds)*time.Second, time.Duration(r.AccessTokenMaxTTLSeconds)*time.Second),
-	}
+	)
 }
 
-func setupRefresh(engine *gin.Engine, deps iamDependencies) error {
+func setupRefresh(engine *gin.Engine, cfg *config.Config, deps iamDependencies) error {
 	issuer, ok := deps.users.(refresh.SessionIssuer)
 	if !ok {
 		return errors.New("token authority cannot issue refreshed sessions")
 	}
 	deps.refresh.BindSessionIssuer(issuer)
-	refresh.NewHandler(deps.refresh).Register(engine.Group("/v1/accounts"))
+	if cfg.IAM.RefreshTokens.Enabled {
+		// Broker-only families rotate through the broker; the public
+		// endpoints exist only when interactive refresh tokens are on.
+		refresh.NewHandler(deps.refresh).Register(engine.Group("/v1/accounts"))
+	}
 	return nil
 }
 
@@ -204,7 +247,7 @@ func setupIAMFeatures(engine *gin.Engine, cfg *config.Config, deps iamDependenci
 		}
 	}
 	if deps.refresh != nil {
-		if err := setupRefresh(engine, deps); err != nil {
+		if err := setupRefresh(engine, cfg, deps); err != nil {
 			return fmt.Errorf("iam refresh tokens: %w", err)
 		}
 	}

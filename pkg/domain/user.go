@@ -104,6 +104,12 @@ type SignInReq struct {
 	Email             string `json:"email"`
 	Password          string `json:"password"`
 	ReturnSecureToken bool   `json:"returnSecureToken"`
+	// RefreshBinding and WithoutRefreshToken are set only by in-process
+	// callers such as the workload account broker; JSON can never set them.
+	// A binding starts a refresh family that only that caller can rotate
+	// (docs/iam/05); WithoutRefreshToken starts none.
+	RefreshBinding      string `json:"-"`
+	WithoutRefreshToken bool   `json:"-"`
 }
 
 // SignInWithOobCodeReq authenticates a user using an out-of-band code sent via email.

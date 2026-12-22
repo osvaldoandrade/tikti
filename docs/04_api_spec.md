@@ -541,6 +541,82 @@ Responses never expose storage or token-validation detail.
 | 413 | Request body exceeds the bounded size. |
 | 503 | Identity storage, membership write, or token issuance is unavailable. |
 
+A client configured with `refreshTokens: true` also receives a rotating
+refresh token bound to that client (docs/iam/05-refresh-tokens.md). Every
+other client keeps the exact five-field response above.
+
+```json
+{
+  "accessToken": "<rs256-jwt>",
+  "tokenType": "Bearer",
+  "localId": "<uuid>",
+  "email": "reader@example.com",
+  "expiresIn": 900,
+  "refreshToken": "rtb_<family>.<secret>",
+  "refreshExpiresIn": 604800
+}
+```
+
+`refreshExpiresIn` counts seconds until the family's idle expiry, which slides
+on every refresh up to the absolute lifetime. The BFF keeps the refresh token
+only in its own HttpOnly cookie or server-side session and never logs it.
+
+### POST /v1/workloads/accounts/session/refresh
+
+Production-edge alias: `POST /identity/v1/workloads/accounts/session/refresh`.
+
+Renews a session without the password. Only a client configured with
+`refreshTokens: true` may call it, with the same projected-token Bearer as the
+other broker endpoints. The body holds exactly the refresh token:
+
+```json
+{ "refreshToken": "rtb_<family>.<secret>" }
+```
+
+Tikti rotates the token (the presented one stops working), re-validates the
+user (active, same token version, no forced password change, live session),
+re-reads the user's effective tenant roles and exchanges a new idToken for
+the client's audience, scopes and lifetime. The rotation is stored only after
+the access token exists, so a failed exchange never consumes the token the BFF
+still holds. The response has the shape of an opted-in session.
+
+A family is bound to the client that started it: another broker client, or
+the public `/v1/accounts/token/refresh`, cannot rotate it.
+
+| Status | `error` | Condition |
+|--------|---------|-----------|
+| 400 | `invalid account request` | Request shape or refresh token is invalid. |
+| 401 | `invalid_grant` | The refresh token is unknown, expired, revoked, reused or bound elsewhere. |
+| 401 | `authentication failed` | The projected JWT failed. |
+| 403 | `refresh_not_enabled` | The client did not opt into refresh tokens. |
+| 403 | `access_denied` | The user no longer holds a tenant role; the family is revoked. |
+| 409 | `concurrent_refresh` | The family is alive but moved on: a parallel rotation within 10 seconds that the replica cannot answer with the stored successor, or a repeat of the previous token overtaken by a later rotation. Retry with the newest token. |
+| 413 | `request too large` | Request body exceeds the bounded size. |
+| 503 | `workload account service unavailable` | Storage or token issuance is unavailable. The token is usually not consumed; when the rotation was stored before the failure, presenting the same token again within 60 seconds recovers the successor, so retry promptly. |
+
+A BFF must end the browser session only on the coded `401`/`403` answers,
+never on another answer with the same status.
+
+Within 60 seconds of a rotation, presenting the previous token again returns
+the same successor with fresh credentials (a lost response is recoverable).
+Presenting any older token, or the previous one later, is reuse: Tikti
+revokes the whole family and its session (OAuth 2.0 Security BCP §4.14).
+
+### POST /v1/workloads/accounts/session/revoke
+
+Production-edge alias: `POST /identity/v1/workloads/accounts/session/revoke`.
+
+Ends the client's family on logout. The body is the same as refresh. Like
+RFC 7009, a token that is unknown, expired, already revoked or bound to
+another client is accepted without effect; the response is `204` either way.
+
+| Status | Condition |
+|--------|-----------|
+| 204 | The family is gone, or never belonged to this client. |
+| 400 | Request shape is invalid. |
+| 401 | Projected JWT validation failed. |
+| 503 | Refresh storage is unavailable. |
+
 ## JWKS
 
 ### GET /.well-known/jwks.json

@@ -265,3 +265,20 @@ func TestConfigValidationRejectsPastNotAfterAndDuplicates(t *testing.T) {
 		t.Fatal("entry without material accepted")
 	}
 }
+
+func TestHMACSecretsListsTheActiveThenLivePreviousSecrets(t *testing.T) {
+	now := t0
+	ring := newRing(t, &now)
+	secrets := ring.HMACSecrets()
+	if len(secrets) != 2 || string(secrets[0]) != activeSecret || string(secrets[1]) != oldSecret {
+		t.Fatalf("secrets = %q", secrets)
+	}
+	secrets[0][0] = 'X'
+	if string(ring.HMACSecrets()[0]) != activeSecret {
+		t.Fatal("callers must receive copies")
+	}
+	now = t0.Add(2 * time.Hour)
+	if secrets := ring.HMACSecrets(); len(secrets) != 1 || string(secrets[0]) != activeSecret {
+		t.Fatalf("a previous secret past notAfter must be dropped: %q", secrets)
+	}
+}

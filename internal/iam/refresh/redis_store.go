@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -14,6 +15,18 @@ const redisPrefix = "iam:refresh:v1:"
 
 func familyKey(id string) string   { return redisPrefix + "f:" + id }
 func userKey(userID string) string { return redisPrefix + "u:" + userID }
+
+// boundFamilyKey keeps bound families out of the key space that images
+// predating them read, so a rollback can neither rotate nor revoke one.
+func boundFamilyKey(id string) string { return redisPrefix + "b:" + id }
+
+// keyOf returns the family's key and its member in the user index.
+func keyOf(family *Family) (key, member string) {
+	if family.Binding != "" {
+		return boundFamilyKey(family.ID), "b:" + family.ID
+	}
+	return familyKey(family.ID), family.ID
+}
 
 // saveScript is a compare-and-swap on revision. KEYS: family. ARGV: expected
 // revision, json, ttl ms.
@@ -36,17 +49,22 @@ func (r *RedisStore) Create(ctx context.Context, family *Family) error {
 	if err != nil {
 		return err
 	}
+	key, member := keyOf(family)
 	pipe := r.client.TxPipeline()
-	pipe.SetNX(ctx, familyKey(family.ID), raw, time.Until(family.AbsoluteExpiry))
-	pipe.SAdd(ctx, userKey(family.UserID), family.ID)
+	pipe.SetNX(ctx, key, raw, time.Until(family.AbsoluteExpiry))
+	pipe.SAdd(ctx, userKey(family.UserID), member)
 	pipe.ExpireAt(ctx, userKey(family.UserID), family.AbsoluteExpiry)
 	_, err = pipe.Exec(ctx)
 	return err
 }
 
 // Get implements Store.
-func (r *RedisStore) Get(ctx context.Context, familyID string) (*Family, error) {
-	raw, err := r.client.Get(ctx, familyKey(familyID)).Bytes()
+func (r *RedisStore) Get(ctx context.Context, familyID string, bound bool) (*Family, error) {
+	key := familyKey(familyID)
+	if bound {
+		key = boundFamilyKey(familyID)
+	}
+	raw, err := r.client.Get(ctx, key).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return nil, ErrInvalidGrant
 	}
@@ -54,7 +72,7 @@ func (r *RedisStore) Get(ctx context.Context, familyID string) (*Family, error) 
 		return nil, ErrUnavailable
 	}
 	var family Family
-	if err := json.Unmarshal(raw, &family); err != nil || family.ID != familyID {
+	if err := json.Unmarshal(raw, &family); err != nil || family.ID != familyID || (family.Binding != "") != bound {
 		return nil, ErrUnavailable
 	}
 	return &family, nil
@@ -72,7 +90,11 @@ func (r *RedisStore) Save(ctx context.Context, family *Family) error {
 	if ttl <= 0 {
 		return ErrInvalidGrant
 	}
-	result, err := saveScript.Run(ctx, r.client, []string{familyKey(family.ID)}, strconv.Itoa(family.Revision), raw, ttl).Int()
+	// Use EVAL directly: Kvrocks 2.7 prefixes EVALSHA cache misses with
+	// "ERR NOSCRIPT", which go-redis v8 does not recognise, so Script.Run
+	// never falls back and every rotation would fail as unavailable.
+	key, _ := keyOf(family)
+	result, err := saveScript.Eval(ctx, r.client, []string{key}, strconv.Itoa(family.Revision), raw, ttl).Int()
 	if err != nil {
 		return ErrUnavailable
 	}
@@ -88,9 +110,10 @@ func (r *RedisStore) Save(ctx context.Context, family *Family) error {
 
 // Delete implements Store.
 func (r *RedisStore) Delete(ctx context.Context, family *Family) error {
+	key, member := keyOf(family)
 	pipe := r.client.TxPipeline()
-	pipe.Del(ctx, familyKey(family.ID))
-	pipe.SRem(ctx, userKey(family.UserID), family.ID)
+	pipe.Del(ctx, key)
+	pipe.SRem(ctx, userKey(family.UserID), member)
 	_, err := pipe.Exec(ctx)
 	return err
 }
@@ -102,8 +125,12 @@ func (r *RedisStore) DeleteUser(ctx context.Context, userID string) (int, error)
 		return 0, err
 	}
 	deleted := 0
-	for _, id := range ids {
-		n, err := r.client.Del(ctx, familyKey(id)).Result()
+	for _, member := range ids {
+		key := familyKey(member)
+		if id, bound := strings.CutPrefix(member, "b:"); bound {
+			key = boundFamilyKey(id)
+		}
+		n, err := r.client.Del(ctx, key).Result()
 		if err != nil {
 			return deleted, err
 		}

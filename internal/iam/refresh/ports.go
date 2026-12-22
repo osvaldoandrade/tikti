@@ -10,7 +10,9 @@ import (
 // Store persists families. Save is a compare-and-swap on Revision.
 type Store interface {
 	Create(ctx context.Context, family *Family) error
-	Get(ctx context.Context, familyID string) (*Family, error)
+	// Get reads an interactive family, or a bound one when bound is set:
+	// the two live in separate key spaces.
+	Get(ctx context.Context, familyID string, bound bool) (*Family, error)
 	Save(ctx context.Context, family *Family) error
 	Delete(ctx context.Context, family *Family) error
 	DeleteUser(ctx context.Context, userID string) (int, error)

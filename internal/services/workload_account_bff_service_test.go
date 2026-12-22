@@ -129,7 +129,11 @@ func (f *workloadAccountDeletion) Delete(_ context.Context, tenantID, userID, em
 
 func (f *workloadAccountTokens) SignIn(_ context.Context, request domain.SignInReq) (*domain.SignInResp, error) {
 	f.signIn = request
-	return &domain.SignInResp{IdToken: "identity-token", LocalId: "user-1", Email: request.Email, ExpiresIn: 3600}, nil
+	resp := &domain.SignInResp{IdToken: "identity-token", LocalId: "user-1", Email: request.Email, ExpiresIn: 3600}
+	if request.RefreshBinding != "" {
+		resp.RefreshToken, resp.RefreshExpiresIn = "rt_issued.secret", 604800
+	}
+	return resp, nil
 }
 func (f *workloadAccountTokens) TokenExchange(_ context.Context, request domain.TokenExchangeReq) (*domain.TokenExchangeResp, error) {
 	f.exchange = request

@@ -141,6 +141,14 @@ func (applicationWorkloadAccountService) Session(context.Context, string, domain
 	return nil, domain.ErrWorkloadTokenInvalid
 }
 
+func (applicationWorkloadAccountService) Refresh(context.Context, string, domain.WorkloadAccountRefreshReq) (*domain.WorkloadAccountSessionResp, error) {
+	return nil, domain.ErrWorkloadTokenInvalid
+}
+
+func (applicationWorkloadAccountService) Revoke(context.Context, string, domain.WorkloadAccountRefreshReq) error {
+	return domain.ErrWorkloadTokenInvalid
+}
+
 func (applicationWorkloadAccountService) Delete(context.Context, string, domain.WorkloadAccountCredentials) error {
 	return domain.ErrWorkloadTokenInvalid
 }
@@ -158,9 +166,13 @@ func TestSetupMappingsRegistersExactWorkloadAccountEdgeAliases(t *testing.T) {
 	for _, route := range []string{
 		"POST /v1/workloads/accounts/register",
 		"POST /v1/workloads/accounts/session",
+		"POST /v1/workloads/accounts/session/refresh",
+		"POST /v1/workloads/accounts/session/revoke",
 		"POST /v1/workloads/accounts/delete",
 		"POST /identity/v1/workloads/accounts/register",
 		"POST /identity/v1/workloads/accounts/session",
+		"POST /identity/v1/workloads/accounts/session/refresh",
+		"POST /identity/v1/workloads/accounts/session/revoke",
 		"POST /identity/v1/workloads/accounts/delete",
 	} {
 		if !routes[route] {
@@ -175,6 +187,8 @@ func TestSetupMappingsRegistersExactWorkloadAccountEdgeAliases(t *testing.T) {
 	for _, path := range []string{
 		"/identity/v1/workloads/accounts/register",
 		"/identity/v1/workloads/accounts/session",
+		"/identity/v1/workloads/accounts/session/refresh",
+		"/identity/v1/workloads/accounts/session/revoke",
 		"/identity/v1/workloads/accounts/delete",
 	} {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))

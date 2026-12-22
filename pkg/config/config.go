@@ -205,6 +205,25 @@ type WorkloadAccountBFFClientConfig struct {
 	PreviousBaseRoleScopes []string                       `json:"previousBaseRoleScopes,omitempty" yaml:"previousBaseRoleScopes"`
 	AdditionalRoles        []WorkloadAccountBFFRoleConfig `json:"additionalRoles,omitempty" yaml:"additionalRoles"`
 	TTLSeconds             int                            `json:"ttlSeconds" yaml:"ttlSeconds"`
+	// RefreshTokens opts this client into rotating refresh tokens bound to it
+	// (docs/iam/05): sessions also return a refresh token, and the client may
+	// call the broker's session refresh and revoke operations. Default off;
+	// the family lifetimes come from iam.refreshTokens.
+	RefreshTokens bool `json:"refreshTokens,omitempty" yaml:"refreshTokens"`
+}
+
+// RefreshTokensRequested reports whether an enabled broker has at least one
+// client that opted into refresh tokens.
+func (c WorkloadAccountBFFConfig) RefreshTokensRequested() bool {
+	if !c.Enabled {
+		return false
+	}
+	for _, client := range c.Clients {
+		if client.RefreshTokens {
+			return true
+		}
+	}
+	return false
 }
 
 // WorkloadAccountBFFRoleConfig grants scopes only when the user has this
