@@ -90,12 +90,15 @@ func WithEmailChangeObserver(observer EmailChangeObserver) UserServiceOption {
 	return func(s *userService) { s.emailObserver = observer }
 }
 
-// EmailSignInDelivery sends an e-mail sign-in code to the account's own
+// EmailSignInDelivery sends e-mail sign-in codes to the account's own
 // address (iam.emailSignIn.deliver), so the caller of
-// /v1/tenants/{tenantId}/oob/send never holds the code. It must not block:
-// it queues the message and returns false only when it cannot.
+// /v1/tenants/{tenantId}/oob/send never holds the code.
 type EmailSignInDelivery interface {
-	DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) bool
+	// Go runs job off the request path without blocking; false when it
+	// cannot be queued.
+	Go(job func(ctx context.Context)) bool
+	// DeliverEmailSignIn publishes the sign-in link; it runs inside a job.
+	DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) error
 }
 
 // WithEmailSignInDelivery makes Tikti deliver e-mail sign-in codes itself.
@@ -1813,31 +1816,42 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	if email == "" {
 		return nil, domain.ErrInvalidArgument
 	}
+	// A code is a credential for the account. Only Tikti's own delivery to
+	// the account's address, or a provenance-bound platform operator, may
+	// receive one; a tenant administrator never does.
+	delivered := reqType == "EMAIL_SIGNIN" && s.emailSignInDelivery != nil
+	if !delivered && !PlatformOOBCaller(ctx) {
+		return nil, domain.ErrOOBCodeWithheld
+	}
+	// Per tenant and address: one tenant cannot spend another tenant's
+	// budget for the same account.
 	limit := s.authenticationRateLimits.OOB
-	allowed, limitErr := s.allowAuthenticationAttempt(ctx, authenticationBucketOOBEmail, email, limit.Requests, time.Duration(limit.WindowSeconds)*time.Second)
+	allowed, limitErr := s.allowAuthenticationAttempt(ctx, authenticationBucketOOBEmail, tenantID+"|"+email, limit.Requests, time.Duration(limit.WindowSeconds)*time.Second)
 	if limitErr != nil {
 		return nil, domain.ErrAuthenticationUnavailable
 	}
 	if !allowed {
 		return nil, domain.ErrRateLimited
 	}
+	if delivered {
+		// The lookup, the code and the message run off the request path, so
+		// the answer and its cost are the same for every address.
+		s.emailSignInDelivery.Go(func(job context.Context) { s.deliverTenantEmailSignIn(job, tenantID, email) })
+		return &domain.SendOobTenantResp{Kind: "tikti#SendOobResponse", Email: email, RequestType: reqType, ExpiresIn: 900}, nil
+	}
 
 	u, e := s.repo.FindByEmail(ctx, email)
 	if e != nil {
 		return nil, e
 	}
-	delivered := reqType == "EMAIL_SIGNIN" && s.emailSignInDelivery != nil
 	antiEnumerationResponse := func() (*domain.SendOobTenantResp, error) {
-		response := &domain.SendOobTenantResp{
+		return &domain.SendOobTenantResp{
 			Kind:        "tikti#SendOobResponse",
 			Email:       email,
 			RequestType: reqType,
 			ExpiresIn:   900,
-		}
-		if !delivered {
-			response.OobCode = uuid.NewString()
-		}
-		return response, nil
+			OobCode:     uuid.NewString(),
+		}, nil
 	}
 	if u == nil {
 		if reqType == "PASSWORD_RESET" {
@@ -1866,56 +1880,20 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	// authorized by canonical effective access or the user's exact legacy
 	// company. The latter remains a read-only migration fallback.
 	// This check deliberately happens before the OOB code is generated or saved.
-	if s.directoryAccess != nil {
-		roles, _, accessErr := s.directoryAccess.GetEffectiveTenantRoles(ctx, u.Id, tenantID)
-		if accessErr != nil {
-			return nil, accessErr
-		}
-		if len(roles) == 0 && (u.CompanyId == nil || *u.CompanyId != tenantID) {
-			if reqType == "EMAIL_SIGNIN" {
-				return antiEnumerationResponse()
-			}
-			return nil, domain.ErrInvalidTenant
-		}
-	} else if s.membershipRepo != nil {
-		membership, err := s.membershipRepo.Get(ctx, tenantID, u.Id)
-		if err != nil {
-			return nil, err
-		}
-		if membership == nil && (u.CompanyId == nil || *u.CompanyId != tenantID) {
-			if reqType == "EMAIL_SIGNIN" {
-				return antiEnumerationResponse()
-			}
-			return nil, domain.ErrInvalidTenant
-		}
-	} else if u.CompanyId == nil || *u.CompanyId != tenantID {
+	member, memberErr := s.tenantOOBMember(ctx, u, tenantID)
+	if memberErr != nil {
+		return nil, memberErr
+	}
+	if !member {
 		if reqType == "EMAIL_SIGNIN" {
 			return antiEnumerationResponse()
 		}
 		return nil, domain.ErrInvalidTenant
 	}
 
-	if reqType == "EMAIL_SIGNIN" {
-		// A sign-in code requested for one tenant must not open a session
-		// that reaches another tenant or platform authority.
-		confined, confinedErr := s.accessConfinedToTenant(ctx, u, tenantID)
-		if confinedErr != nil {
-			return nil, domain.ErrAuthenticationUnavailable
-		}
-		if !confined {
-			return antiEnumerationResponse()
-		}
-	}
-
 	code := uuid.NewString()
 	if err := s.saveAccountOOB(ctx, code, u, reqType); err != nil {
 		return nil, err
-	}
-	if delivered {
-		// The code goes to the account's own address only; the response is
-		// the same whether or not a message was queued.
-		s.emailSignInDelivery.DeliverEmailSignIn(context.WithoutCancel(ctx), tenantID, u, code, time.Now().Add(accountCodeTTL))
-		return antiEnumerationResponse()
 	}
 
 	return &domain.SendOobTenantResp{
@@ -1927,42 +1905,60 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	}, nil
 }
 
-// accessConfinedToTenant reports whether every access of u lies in
-// tenantID: no global ADMIN role, no legacy home in another tenant and no
-// effective access to another tenant. A truncated listing counts as access
-// elsewhere.
-func (s *userService) accessConfinedToTenant(ctx context.Context, u *domain.User, tenantID string) (bool, error) {
-	if u.Role == domain.RoleAdmin {
-		return false, nil
+// deliverTenantEmailSignIn issues an e-mail sign-in code and sends it to
+// the account's own address when the address is an active password account
+// with access to tenantID. It runs in the background: every refusal and
+// failure ends silently, as the request already had its uniform answer.
+func (s *userService) deliverTenantEmailSignIn(ctx context.Context, tenantID, email string) {
+	u, err := s.repo.FindByEmail(ctx, email)
+	if err != nil || u == nil || u.Status != domain.UserStatusActive || !passwordCredentialEligible(u) {
+		return
 	}
-	if u.CompanyId != nil {
-		if home := strings.TrimSpace(*u.CompanyId); home != "" && home != tenantID {
-			return false, nil
-		}
+	if member, memberErr := s.tenantOOBMember(ctx, u, tenantID); memberErr != nil || !member {
+		return
 	}
-	var (
-		tenants   []string
-		truncated bool
-		err       error
-	)
+	code := uuid.NewString()
+	if s.saveAccountOOB(ctx, code, u, "EMAIL_SIGNIN") != nil {
+		return
+	}
+	_ = s.emailSignInDelivery.DeliverEmailSignIn(ctx, tenantID, u, code, time.Now().Add(accountCodeTTL))
+}
+
+// tenantOOBMember reports whether u has access to tenantID: canonical
+// effective access, a legacy membership, or its exact legacy company.
+func (s *userService) tenantOOBMember(ctx context.Context, u *domain.User, tenantID string) (bool, error) {
+	home := u.CompanyId != nil && *u.CompanyId == tenantID
 	switch {
-	case s.directoryAccess != nil || s.exactMembershipRepo != nil:
-		tenants, truncated, err = s.accessTenantIDs(ctx, u.Id)
-	case s.membershipRepo != nil:
-		tenants, err = s.membershipRepo.ListTenantIDsByUser(ctx, u.Id)
-	}
-	if err != nil {
-		return false, err
-	}
-	if truncated {
-		return false, nil
-	}
-	for _, id := range tenants {
-		if strings.TrimSpace(id) != tenantID {
-			return false, nil
+	case s.directoryAccess != nil:
+		roles, _, err := s.directoryAccess.GetEffectiveTenantRoles(ctx, u.Id, tenantID)
+		if err != nil {
+			return false, err
 		}
+		return len(roles) > 0 || home, nil
+	case s.membershipRepo != nil:
+		membership, err := s.membershipRepo.Get(ctx, tenantID, u.Id)
+		if err != nil {
+			return false, err
+		}
+		return membership != nil || home, nil
+	default:
+		return home, nil
 	}
-	return true, nil
+}
+
+type platformOOBCallerKey struct{}
+
+// WithPlatformOOBCaller marks a /v1/tenants/{tenantId}/oob/send request made
+// by a provenance-bound platform operator, the only caller that may still
+// receive a code (compatibility contract of the orchestrator).
+func WithPlatformOOBCaller(ctx context.Context) context.Context {
+	return context.WithValue(ctx, platformOOBCallerKey{}, true)
+}
+
+// PlatformOOBCaller reports whether ctx carries that mark.
+func PlatformOOBCaller(ctx context.Context) bool {
+	marked, _ := ctx.Value(platformOOBCallerKey{}).(bool)
+	return marked
 }
 
 // ResetPassword updates only the immutable account generation bound to the OOB credential.

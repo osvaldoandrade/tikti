@@ -66,7 +66,7 @@ func TestEmailSignInWithMFAEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	emailCode := func(email string) string {
-		resp, err := userService.SendOobForTenant(t.Context(), "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email})
+		resp, err := userService.SendOobForTenant(services.WithPlatformOOBCaller(t.Context()), "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email})
 		if err != nil || resp.OobCode == "" {
 			t.Fatalf("send %s: %#v %v", email, resp, err)
 		}
@@ -99,13 +99,10 @@ func TestEmailSignInWithMFAEndToEnd(t *testing.T) {
 		t.Fatalf("the session must record the e-mail first factor and never claim a password: %v", amr)
 	}
 
-	// A global ADMIN account gets no usable e-mail sign-in code.
-	resp, err := userService.SendOobForTenant(t.Context(), "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "root@example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec, _ := postJSON(router, "/v1/accounts/signInWithOobCode", map[string]string{"email": "root@example.com", "oobCode": resp.OobCode}); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("ADMIN e-mail sign-in: %d", rec.Code)
+	// requiredForAdmins forces an ADMIN through enrolment after the code.
+	rec, body = postJSON(router, "/v1/accounts/signInWithOobCode", map[string]string{"email": "root@example.com", "oobCode": emailCode("root@example.com")})
+	if rec.Code != http.StatusForbidden || body["code"] != domain.MFAChallengeEnrollmentRequired || body["idToken"] != nil {
+		t.Fatalf("ADMIN e-mail sign-in must go through forced enrolment: %d %v", rec.Code, body)
 	}
 }
 

@@ -22,6 +22,7 @@ const hardeningPassword = "current pass phrase"
 // identity directory as access authority.
 type hardeningFixture struct {
 	ctx       context.Context
+	redis     *miniredis.Miniredis
 	users     repository.UserRepository
 	directory repository.IdentityDirectoryRepository
 	service   *userService
@@ -36,7 +37,7 @@ func newHardeningFixture(t *testing.T, options ...UserServiceOption) *hardeningF
 	directory := repository.NewIdentityDirectoryRepository(client)
 	all := append([]UserServiceOption{WithIdentityDirectoryAccess(directory)}, options...)
 	service := NewUserService(users, repository.NewMembershipRepo(client), nil, nil, strings.Repeat("j", 32), "https://tikti", "tikti", makePEMKey(t), "kid", all...).(*userService)
-	return &hardeningFixture{ctx: context.Background(), users: users, directory: directory, service: service}
+	return &hardeningFixture{ctx: context.Background(), redis: server, users: users, directory: directory, service: service}
 }
 
 // account creates an active password account with direct access to tenants.
@@ -75,98 +76,157 @@ func (f *hardeningFixture) stored(t *testing.T, email string) *domain.User {
 	return u
 }
 
-func TestTenantEmailSignInCodeOnlyForAccountsConfinedToTheTenant(t *testing.T) {
+func TestTenantOOBCodesAreWithheldFromTenantAdministrators(t *testing.T) {
 	f := newHardeningFixture(t)
 	f.account(t, "u-local", "local@acme.example", domain.RoleCompanyEmployee, "acme", "acme")
 	f.account(t, "u-shared", "shared@acme.example", domain.RoleCompanyEmployee, "acme", "acme", "globex")
-	f.account(t, "u-guest", "guest@globex.example", domain.RoleCompanyEmployee, "globex", "acme")
-	f.account(t, "u-admin", "admin@acme.example", domain.RoleAdmin, "acme", "acme")
 
-	signInWith := func(email, code string) error {
-		_, err := f.service.SignInWithOobCode(f.ctx, domain.SignInWithOobCodeReq{Email: email, OobCode: code})
-		return err
-	}
-	for _, refused := range []struct{ name, email string }{
-		{"access to another tenant", "shared@acme.example"},
-		{"legacy home in another tenant", "guest@globex.example"},
-		{"global ADMIN role", "admin@acme.example"},
-	} {
-		resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: refused.email})
-		if err != nil || resp == nil || resp.OobCode == "" {
-			t.Fatalf("%s: the refusal must keep the anti-enumeration shape: %#v %v", refused.name, resp, err)
-		}
-		if err := signInWith(refused.email, resp.OobCode); !errors.Is(err, domain.ErrInvalidOob) {
-			t.Fatalf("%s: the returned code must not sign in: %v", refused.name, err)
+	for _, requestType := range []string{"EMAIL_SIGNIN", "PASSWORD_RESET"} {
+		for _, email := range []string{"local@acme.example", "shared@acme.example", "nobody@acme.example"} {
+			resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: requestType, Email: email})
+			if !errors.Is(err, domain.ErrOOBCodeWithheld) || resp != nil {
+				t.Fatalf("%s %s: a tenant administrator must never receive a code: %#v %v", requestType, email, resp, err)
+			}
 		}
 	}
 
-	resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "local@acme.example"})
-	if err != nil || resp.OobCode == "" {
-		t.Fatalf("confined account: %#v %v", resp, err)
+	// The provenance-bound platform operator keeps the compatibility
+	// contract of the orchestrator.
+	platform := WithPlatformOOBCaller(f.ctx)
+	if !PlatformOOBCaller(platform) || PlatformOOBCaller(f.ctx) {
+		t.Fatal("the caller mark must be explicit")
 	}
-	if err := signInWith("local@acme.example", resp.OobCode); err != nil {
-		t.Fatalf("confined account must keep e-mail sign-in: %v", err)
-	}
-
-	// Access granted elsewhere after the code was issued: the code was
-	// checked at issuance, so the grant must come before; a fresh request is
-	// refused once the account reaches another tenant.
-	if _, _, err := f.directory.PutAccessAssignment(f.ctx, "globex", domain.AccessPrincipalUser, "u-local", []string{"VIEWER"}, ""); err != nil {
-		t.Fatal(err)
-	}
-	later, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "local@acme.example"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := signInWith("local@acme.example", later.OobCode); !errors.Is(err, domain.ErrInvalidOob) {
-		t.Fatalf("an account that gained another tenant must not get a usable code: %v", err)
+	for _, email := range []string{"local@acme.example", "shared@acme.example"} {
+		resp, err := f.service.SendOobForTenant(platform, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email})
+		if err != nil || resp.OobCode == "" {
+			t.Fatalf("%s: platform compatibility response: %#v %v", email, resp, err)
+		}
+		if _, err := f.service.SignInWithOobCode(f.ctx, domain.SignInWithOobCodeReq{Email: email, OobCode: resp.OobCode}); err != nil {
+			t.Fatalf("%s: the platform operator's code signs in: %v", email, err)
+		}
 	}
 }
 
 type recordingDelivery struct {
 	mu    sync.Mutex
+	jobs  []func(context.Context)
 	codes []string
 	users []string
 	full  bool
 }
 
-func (d *recordingDelivery) DeliverEmailSignIn(_ context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) bool {
+func (d *recordingDelivery) Go(job func(context.Context)) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.full {
 		return false
 	}
-	if tenantID == "" || time.Until(expiresAt) <= 0 {
-		panic("delivery without tenant or with an expired deadline")
-	}
-	d.codes = append(d.codes, code)
-	d.users = append(d.users, user.Id)
+	d.jobs = append(d.jobs, job)
 	return true
 }
 
-func TestTenantEmailSignInDeliveredByTiktiNeverReturnsTheCode(t *testing.T) {
+// run executes the queued jobs, as the background workers would.
+func (d *recordingDelivery) run(ctx context.Context) {
+	d.mu.Lock()
+	jobs := d.jobs
+	d.jobs = nil
+	d.mu.Unlock()
+	for _, job := range jobs {
+		job(ctx)
+	}
+}
+
+func (d *recordingDelivery) DeliverEmailSignIn(_ context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if tenantID == "" || time.Until(expiresAt) <= 0 {
+		return errors.New("delivery without tenant or with an expired deadline")
+	}
+	d.codes = append(d.codes, code)
+	d.users = append(d.users, user.Id)
+	return nil
+}
+
+func TestTenantEmailSignInIsDeliveredInTheBackgroundOnly(t *testing.T) {
 	delivery := &recordingDelivery{}
 	f := newHardeningFixture(t, WithEmailSignInDelivery(delivery))
 	f.account(t, "u-local", "local@acme.example", domain.RoleCompanyEmployee, "acme", "acme")
 	f.account(t, "u-shared", "shared@acme.example", domain.RoleCompanyEmployee, "acme", "acme", "globex")
+	f.account(t, "u-outside", "outside@globex.example", domain.RoleCompanyEmployee, "globex", "globex")
 
-	for _, email := range []string{"local@acme.example", "shared@acme.example", "nobody@acme.example"} {
+	commands := map[string]int{}
+	for _, email := range []string{"local@acme.example", "shared@acme.example", "outside@globex.example", "nobody@acme.example"} {
+		before := f.redis.CommandCount()
 		resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email})
-		if err != nil || resp == nil || resp.OobCode != "" || resp.ExpiresIn != 900 || resp.RequestType != "EMAIL_SIGNIN" {
-			t.Fatalf("%s: a delivered request must answer without a code, the same way for every address: %#v %v", email, resp, err)
+		commands[email] = f.redis.CommandCount() - before
+		if err != nil || resp == nil || resp.OobCode != "" || resp.ExpiresIn != 900 || resp.RequestType != "EMAIL_SIGNIN" || resp.Email != email {
+			t.Fatalf("%s: a delivered request answers without a code, the same way for every address: %#v %v", email, resp, err)
 		}
 	}
-	if len(delivery.codes) != 1 || delivery.users[0] != "u-local" {
-		t.Fatalf("only the confined account gets a message: %#v", delivery.users)
+	for email, count := range commands {
+		if count != commands["nobody@acme.example"] {
+			t.Fatalf("the request path must cost the same for every address: %v (%s)", commands, email)
+		}
 	}
-	if _, err := f.service.SignInWithOobCode(f.ctx, domain.SignInWithOobCodeReq{Email: "local@acme.example", OobCode: delivery.codes[0]}); err != nil {
-		t.Fatalf("the delivered code signs in: %v", err)
+	if len(delivery.codes) != 0 {
+		t.Fatal("no lookup, code or message may happen on the request path")
 	}
 
+	delivery.run(f.ctx)
+	if len(delivery.users) != 2 || delivery.users[0] != "u-local" || delivery.users[1] != "u-shared" {
+		t.Fatalf("every member of the tenant, and only members, get the link in their own mailbox: %v", delivery.users)
+	}
+	for index, email := range []string{"local@acme.example", "shared@acme.example"} {
+		if _, err := f.service.SignInWithOobCode(f.ctx, domain.SignInWithOobCodeReq{Email: email, OobCode: delivery.codes[index]}); err != nil {
+			t.Fatalf("%s: the delivered code signs in: %v", email, err)
+		}
+	}
+
+	// A platform operator gets no code either once Tikti delivers.
+	resp, err := f.service.SendOobForTenant(WithPlatformOOBCaller(f.ctx), "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "local@acme.example"})
+	if err != nil || resp.OobCode != "" {
+		t.Fatalf("delivery applies to every caller: %#v %v", resp, err)
+	}
 	delivery.full = true
 	if resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "local@acme.example"}); err != nil || resp.OobCode != "" {
-		t.Fatalf("a full delivery queue answers the same way: %#v %v", resp, err)
+		t.Fatalf("a full queue answers the same way: %#v %v", resp, err)
 	}
+}
+
+func TestTenantOOBThrottleIsPerTenantAndAddress(t *testing.T) {
+	limiter := &countingLimiter{limit: 1}
+	f := newHardeningFixture(t, WithEmailSignInDelivery(&recordingDelivery{}))
+	f.service.authenticationAttempts = limiter
+	f.account(t, "u-shared", "shared@acme.example", domain.RoleCompanyEmployee, "acme", "acme", "globex")
+	send := func(tenant string) error {
+		_, err := f.service.SendOobForTenant(f.ctx, tenant, domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "shared@acme.example"})
+		return err
+	}
+	if err := send("acme"); err != nil {
+		t.Fatal(err)
+	}
+	if err := send("acme"); !errors.Is(err, domain.ErrRateLimited) {
+		t.Fatalf("the per-address budget applies within a tenant: %v", err)
+	}
+	if err := send("globex"); err != nil {
+		t.Fatalf("one tenant must not spend another tenant's budget for the same address: %v", err)
+	}
+}
+
+type countingLimiter struct {
+	mu     sync.Mutex
+	limit  int
+	counts map[string]int
+}
+
+func (l *countingLimiter) AllowAuthenticationAttempt(_ context.Context, bucket, subject string, _ int, _ time.Duration) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.counts == nil {
+		l.counts = map[string]int{}
+	}
+	l.counts[bucket+"\x00"+subject]++
+	return l.counts[bucket+"\x00"+subject] <= l.limit, nil
 }
 
 type recordingGate struct {
@@ -189,7 +249,7 @@ func TestEmailSignInCompletesTheSecondFactorFirst(t *testing.T) {
 	f := newHardeningFixture(t, WithMFAGate(gate))
 	f.account(t, "u-local", "local@acme.example", domain.RoleCompanyEmployee, "acme", "acme")
 	code := func() string {
-		resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "local@acme.example"})
+		resp, err := f.service.SendOobForTenant(WithPlatformOOBCaller(f.ctx), "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "local@acme.example"})
 		if err != nil || resp.OobCode == "" {
 			t.Fatal(resp, err)
 		}
@@ -365,5 +425,26 @@ func TestSelfServiceStepUpIsThrottledLikeSignIn(t *testing.T) {
 	f.service.authenticationAttempts = denyingLimiter{bucket: authenticationBucketPasswordEmail}
 	if err := f.service.DeleteUser(f.ctx, domain.DeleteReq{IdToken: session.IdToken, CurrentPassword: hardeningPassword}); !errors.Is(err, domain.ErrRateLimited) {
 		t.Fatalf("the per-address password throttle must cover the step-up: %v", err)
+	}
+}
+
+func TestCLIAcceptsEmailSignInSessionsWithASecondFactor(t *testing.T) {
+	bound := &userService{codeAdminCLISessionBinding: true}
+	unbound := &userService{}
+	for _, methods := range [][]string{{"email", "mfa", "otp"}, {"email", "mfa"}, {"email", "hwk", "mfa"}} {
+		if !bound.cliLoginMethods(methods) {
+			t.Fatalf("an e-mail session completed by MFA is as acceptable as a single-factor one: %v", methods)
+		}
+		if unbound.cliLoginMethods(methods) {
+			t.Fatalf("without session binding no MFA list is accepted, as for password MFA: %v", methods)
+		}
+	}
+	for _, methods := range [][]string{{"email"}, {"email", "otp"}, {"fed", "github", "mfa", "otp"}, {"email", "mfa", "otp", "pwd"}} {
+		if bound.cliLoginMethods(methods) {
+			t.Fatalf("partial, federated or mixed lists stay refused: %v", methods)
+		}
+	}
+	if !bound.cliLoginMethods(nil) || !bound.cliLoginMethods([]string{"mfa", "otp", "pwd"}) {
+		t.Fatal("historical and password MFA sessions keep working")
 	}
 }

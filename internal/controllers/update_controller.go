@@ -31,7 +31,9 @@ func (ctrl *updateController) Handle(c *gin.Context) {
 		return
 	}
 	preventSensitiveResponseCaching(c)
-	authContext := authenticationRequestContext(c, ctrl.cfg)
+	// The client IP reaches the step-up throttle; the change and its side
+	// effects (password history, notifications) outlive a disconnect.
+	authContext := context.WithoutCancel(authenticationRequestContext(c, ctrl.cfg))
 	ch := runCommandAsync(func(context.Context) (interface{}, error) {
 		return ctrl.userSvc.UpdateUser(authContext, req)
 	})

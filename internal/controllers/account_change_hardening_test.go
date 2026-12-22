@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 
+	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -24,8 +26,10 @@ func TestSelfServiceChangesAnswerTheStepUpDistinctly(t *testing.T) {
 		status int
 		code   string
 	}{
-		{domain.ErrReauthenticationRequired, http.StatusUnauthorized, "REAUTHENTICATION_REQUIRED"},
-		{domain.ErrReauthenticationFailed, http.StatusUnauthorized, "REAUTHENTICATION_FAILED"},
+		// 403, not 401: the idToken was valid, so a client that signs out on
+		// 401 keeps the session after a mistyped password.
+		{domain.ErrReauthenticationRequired, http.StatusForbidden, "REAUTHENTICATION_REQUIRED"},
+		{domain.ErrReauthenticationFailed, http.StatusForbidden, "REAUTHENTICATION_FAILED"},
 		{domain.ErrRateLimited, http.StatusTooManyRequests, ""},
 	} {
 		var seen domain.UpdateReq
@@ -92,5 +96,40 @@ func TestTenantEmailSignInDeliveredByTiktiAnswersAccepted(t *testing.T) {
 	rec = performJSON(t, r, http.MethodPost, "/v1/tenants/acme/oob/send", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "user@example.com"}, "")
 	if rec.Code != http.StatusOK || rec.Header().Get(oobDeliveryContractHeader) != "external-required" {
 		t.Fatalf("the compatibility response is unchanged without delivery: %d %v", rec.Code, rec.Header())
+	}
+}
+
+func TestTenantOOBSendWithholdsCodesFromTenantAdministrators(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	var platformCaller bool
+	svc := &fakeUserService{sendOobForTenantFn: func(ctx context.Context, _ string, _ domain.SendOobReq) (*domain.SendOobTenantResp, error) {
+		platformCaller = services.PlatformOOBCaller(ctx)
+		if !platformCaller {
+			return nil, domain.ErrOOBCodeWithheld
+		}
+		return &domain.SendOobTenantResp{Kind: "tikti#SendOobResponse", Email: "user@example.com", RequestType: "EMAIL_SIGNIN", ExpiresIn: 900, OobCode: "code"}, nil
+	}}
+	route := func(claims jwt.MapClaims) *gin.Engine {
+		r := gin.New()
+		r.POST("/v1/tenants/:tenantId/oob/send", func(c *gin.Context) {
+			c.Set(currentAdminClaimsKey, claims)
+			c.Next()
+		}, NewOobDispatchController(svc, &config.Config{}).Handle)
+		return r
+	}
+	body := domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "user@example.com"}
+
+	local := jwt.MapClaims{"sub": "admin", "tid": "acme", "scope": tenantIdentityWriteScope}
+	rec := performJSON(t, route(local), http.MethodPost, "/v1/tenants/acme/oob/send", body, "")
+	var answer map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &answer)
+	if platformCaller || rec.Code != http.StatusForbidden || answer["code"] != "OOB_DELIVERY_REQUIRED" || answer["oobCode"] != nil {
+		t.Fatalf("a tenant administrator gets no code: %d %s", rec.Code, rec.Body)
+	}
+
+	platform := jwt.MapClaims{"sub": "operator", "tid": "home", "scope": platformTenantAdminScope, "role": string(domain.RoleAdmin), domain.PlatformPrivilegeClaim: domain.PlatformPrivilegeAdmin}
+	rec = performJSON(t, route(platform), http.MethodPost, "/v1/tenants/acme/oob/send", body, "")
+	if !platformCaller || rec.Code != http.StatusOK || rec.Header().Get(oobDeliveryContractHeader) != "external-required" {
+		t.Fatalf("the platform operator keeps the compatibility contract: %d %v", rec.Code, rec.Header())
 	}
 }

@@ -908,22 +908,22 @@ func TestUserService_StatusRevokeOobAndReset(t *testing.T) {
 		t.Fatalf("expected nil error, got %v", err)
 	}
 
-	if _, err := svc.SendOobForTenant(context.Background(), " ", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err != domain.ErrInvalidTenant {
+	if _, err := svc.SendOobForTenant(WithPlatformOOBCaller(context.Background()), " ", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err != domain.ErrInvalidTenant {
 		t.Fatalf("expected ErrInvalidTenant, got %v", err)
 	}
-	if _, err := svc.SendOobForTenant(context.Background(), "t1", domain.SendOobReq{RequestType: "BAD", Email: "u@x.com"}); err != domain.ErrInvalidArgument {
+	if _, err := svc.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "t1", domain.SendOobReq{RequestType: "BAD", Email: "u@x.com"}); err != domain.ErrInvalidArgument {
 		t.Fatalf("expected ErrInvalidArgument, got %v", err)
 	}
-	if _, err := svc.SendOobForTenant(context.Background(), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: ""}); err != domain.ErrInvalidArgument {
+	if _, err := svc.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: ""}); err != domain.ErrInvalidArgument {
 		t.Fatalf("expected ErrInvalidArgument, got %v", err)
 	}
 	repo.findByEmailFn = func(ctx context.Context, email string) (*domain.User, error) { return nil, errors.New("find-fail") }
-	if _, err := svc.SendOobForTenant(context.Background(), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err == nil {
+	if _, err := svc.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err == nil {
 		t.Fatalf("expected find error")
 	}
 
 	repo.findByEmailFn = func(ctx context.Context, email string) (*domain.User, error) { return nil, nil }
-	if _, err := svc.SendOobForTenant(context.Background(), "t1", domain.SendOobReq{RequestType: "PASSWORD_RESET", Email: "u@x.com"}); err != domain.ErrNotFound {
+	if _, err := svc.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "t1", domain.SendOobReq{RequestType: "PASSWORD_RESET", Email: "u@x.com"}); err != domain.ErrNotFound {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 
@@ -936,7 +936,7 @@ func TestUserService_StatusRevokeOobAndReset(t *testing.T) {
 		saved = true
 		return nil
 	}
-	resp, err := svc.SendOobForTenant(context.Background(), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "new@x.com"})
+	resp, err := svc.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "new@x.com"})
 	if err != nil || resp.OobCode == "" {
 		t.Fatalf("unexpected send oob tenant response: %+v err=%v", resp, err)
 	}
@@ -949,12 +949,12 @@ func TestUserService_StatusRevokeOobAndReset(t *testing.T) {
 		return &domain.User{Id: "u1", Email: email, Status: domain.UserStatusActive, CompanyId: &otherTenant}, nil
 	}
 	membership.getFn = func(ctx context.Context, tenantID string, userID string) (*domain.Membership, error) { return nil, nil }
-	if response, err := svc.SendOobForTenant(context.Background(), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err != nil || response == nil || response.OobCode == "" {
+	if response, err := svc.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err != nil || response == nil || response.OobCode == "" {
 		t.Fatalf("foreign EMAIL_SIGNIN leaked tenant access: response=%+v err=%v", response, err)
 	}
 
 	svcNoMembership := NewUserService(repo, nil, nil, nil, "secret", "https://issuer", "tikti", makePEMKey(t), "kid").(*userService)
-	if response, err := svcNoMembership.SendOobForTenant(context.Background(), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err != nil || response == nil || response.OobCode == "" {
+	if response, err := svcNoMembership.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "t1", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "u@x.com"}); err != nil || response == nil || response.OobCode == "" {
 		t.Fatalf("unassigned EMAIL_SIGNIN leaked tenant access: response=%+v err=%v", response, err)
 	}
 
@@ -1008,7 +1008,7 @@ func TestSendOobForTenantRejectsForeignPasswordResetBeforeSavingCode(t *testing.
 	}
 	service := NewUserService(repo, memberships, nil, nil, "secret", "https://issuer", "tikti", makePEMKey(t), "kid").(*userService)
 
-	_, err := service.SendOobForTenant(context.Background(), "requested-tenant", domain.SendOobReq{
+	_, err := service.SendOobForTenant(WithPlatformOOBCaller(context.Background()), "requested-tenant", domain.SendOobReq{
 		RequestType: "PASSWORD_RESET",
 		Email:       "foreign@example.com",
 	})

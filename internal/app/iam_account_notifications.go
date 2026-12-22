@@ -35,7 +35,7 @@ func accountNotificationOptions(cfg *config.Config, publisher notify.Publisher, 
 	dispatcher := notify.NewDispatcher(background, publisher, accountNotificationWorkers, accountNotificationQueue, accountNotificationTimeout)
 	options := []services.UserServiceOption{services.WithAccountChangeNotifier(accountChangeNotifier{dispatch: dispatcher})}
 	if cfg.IAM.EmailSignIn.Deliver {
-		options = append(options, services.WithEmailSignInDelivery(emailSignInDelivery{dispatch: dispatcher, link: cfg.IAM.EmailSignIn.SignInURL}))
+		options = append(options, services.WithEmailSignInDelivery(emailSignInDelivery{dispatch: dispatcher, publisher: publisher, link: cfg.IAM.EmailSignIn.SignInURL}))
 	}
 	return options
 }
@@ -55,23 +55,26 @@ func (n accountChangeNotifier) NotifyEmailChanged(_ context.Context, user *domai
 	}
 }
 
-// emailSignInDelivery implements services.EmailSignInDelivery: the code
-// travels only in the fragment of the sign-in link, to the account's own
-// address.
+// emailSignInDelivery implements services.EmailSignInDelivery: requests run
+// on the background dispatcher, and the code travels only in the fragment of
+// the sign-in link, to the account's own address.
 type emailSignInDelivery struct {
-	dispatch *notify.Dispatcher
-	link     string
+	dispatch  *notify.Dispatcher
+	publisher notify.Publisher
+	link      string
 }
 
-func (d emailSignInDelivery) DeliverEmailSignIn(_ context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) bool {
+func (d emailSignInDelivery) Go(job func(context.Context)) bool { return d.dispatch.Go(job) }
+
+func (d emailSignInDelivery) DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) error {
 	if user == nil || code == "" {
-		return false
+		return notify.ErrUnavailable
 	}
 	event := accountEvent(notify.TypeEmailSignInRequested, user, user.Email)
 	event.TenantID = tenantID
 	event.ActionURL = d.link + "#" + url.Values{"oobCode": {code}, "email": {user.Email}}.Encode()
 	event.ExpiresAt = expiresAt.UTC()
-	return d.dispatch.Submit(event)
+	return d.publisher.Publish(ctx, event)
 }
 
 func accountEvent(eventType string, user *domain.User, email string) notify.Event {

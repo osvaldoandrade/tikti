@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 
 	"github.com/osvaldoandrade/tikti/internal/services"
 	"github.com/osvaldoandrade/tikti/pkg/config"
@@ -35,12 +36,17 @@ func (ctrl *oobDispatchController) Handle(c *gin.Context) {
 	}
 
 	authContext := authenticationAPIRequestContext(c, ctrl.cfg)
+	if platformOperatorCaller(c) {
+		authContext = services.WithPlatformOOBCaller(authContext)
+	}
 	ch := runCommandAsync(func(context.Context) (interface{}, error) {
 		return ctrl.userSvc.SendOobForTenant(authContext, tenantID, req)
 	})
 	result := <-ch
 	if err, ok := result.(error); ok {
 		switch err {
+		case domain.ErrOOBCodeWithheld:
+			c.JSON(http.StatusForbidden, gin.H{"error": err.Error(), "code": "OOB_DELIVERY_REQUIRED"})
 		case domain.ErrRateLimited:
 			c.Header("Retry-After", "3600")
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": domain.ErrRateLimited.Error()})
@@ -66,4 +72,16 @@ func (ctrl *oobDispatchController) Handle(c *gin.Context) {
 	}
 	markExternalOOBDelivery(c)
 	c.JSON(http.StatusOK, result)
+}
+
+// platformOperatorCaller reports whether the administrator token validated
+// for this request carries provenance-bound platform-admin authority, the
+// only caller that may still receive a code from this route.
+func platformOperatorCaller(c *gin.Context) bool {
+	value, exists := c.Get(currentAdminClaimsKey)
+	if !exists {
+		return false
+	}
+	claims, ok := value.(jwt.MapClaims)
+	return ok && hasPlatformTenantAdminProvenance(claims)
 }

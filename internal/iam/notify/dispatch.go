@@ -7,15 +7,15 @@ import (
 	"time"
 )
 
-// Dispatcher publishes events off the request path with a bounded queue and
-// a fixed number of workers, so the caller's response time does not depend
-// on whether an event was published. Under overload an event is dropped,
-// never the request.
+// Dispatcher runs jobs, such as event publications, off the request path
+// with a bounded queue and a fixed number of workers, so the caller's
+// response time does not depend on what the job does. Under overload a job
+// is dropped, never the request.
 type Dispatcher struct {
 	ctx       context.Context
 	publisher Publisher
 	timeout   time.Duration
-	events    chan Event
+	jobs      chan func(context.Context)
 	pending   sync.WaitGroup
 }
 
@@ -31,7 +31,7 @@ func NewDispatcher(ctx context.Context, publisher Publisher, workers, queue int,
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	d := &Dispatcher{ctx: ctx, publisher: publisher, timeout: timeout, events: make(chan Event, queue)}
+	d := &Dispatcher{ctx: ctx, publisher: publisher, timeout: timeout, jobs: make(chan func(context.Context), queue)}
 	for i := 0; i < workers; i++ {
 		go d.loop()
 	}
@@ -43,41 +43,54 @@ func (d *Dispatcher) loop() {
 		select {
 		case <-d.ctx.Done():
 			return
-		case event := <-d.events:
-			d.publish(event)
+		case job := <-d.jobs:
+			d.run(job)
 		}
 	}
 }
 
-func (d *Dispatcher) publish(event Event) {
+func (d *Dispatcher) run(job func(context.Context)) {
 	defer d.pending.Done()
 	defer func() {
-		// A failing delivery must never take the process down.
+		// A failing job must never take the process down; its payload may
+		// carry a code, so nothing of it is logged.
 		if r := recover(); r != nil {
-			log.Printf("notify: publication of %s panicked", event.Type)
+			log.Printf("notify: background job panicked")
 		}
 	}()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(d.ctx), d.timeout)
 	defer cancel()
-	if err := d.publisher.Publish(ctx, event); err != nil {
-		// The event may carry a code: log its type only.
-		log.Printf("notify: %s not delivered", event.Type)
-	}
+	job(ctx)
 }
 
-// Submit enqueues event without blocking; false when the queue is full.
-func (d *Dispatcher) Submit(event Event) bool {
-	if d == nil || d.publisher == nil {
+// Go enqueues job without blocking; false when the queue is full. The job
+// gets its own timeout, detached from the request.
+func (d *Dispatcher) Go(job func(context.Context)) bool {
+	if d == nil || job == nil {
 		return false
 	}
 	d.pending.Add(1)
 	select {
-	case d.events <- event:
+	case d.jobs <- job:
 		return true
 	default:
 		d.pending.Done()
 		return false
 	}
+}
+
+// Submit enqueues the publication of event without blocking; false when the
+// queue is full.
+func (d *Dispatcher) Submit(event Event) bool {
+	if d == nil || d.publisher == nil {
+		return false
+	}
+	return d.Go(func(ctx context.Context) {
+		if err := d.publisher.Publish(ctx, event); err != nil {
+			// The event may carry a code: log its type only.
+			log.Printf("notify: %s not delivered", event.Type)
+		}
+	})
 }
 
 // Wait blocks until every accepted event has been handled (tests, graceful

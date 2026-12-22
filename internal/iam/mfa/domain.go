@@ -61,6 +61,17 @@ func AuthenticationMethodLists() [][]string {
 	return [][]string{slices.Clone(amrWebAuthn), slices.Clone(amrTOTP), slices.Clone(amrRecovery)}
 }
 
+// AuthenticationMethodListsAfter returns the exact amr lists a completed
+// second factor writes after firstFactor (for example ["email"] after an
+// e-mail sign-in code), sorted like AuthenticationMethodLists.
+func AuthenticationMethodListsAfter(firstFactor []string) [][]string {
+	lists := AuthenticationMethodLists()
+	for index, list := range lists {
+		lists[index] = withFirstFactor(list, firstFactor)
+	}
+	return lists
+}
+
 // Errors returned by the use cases.
 var (
 	ErrNotEnrolled      = errors.New("mfa is not enrolled")

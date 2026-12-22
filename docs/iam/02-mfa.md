@@ -37,8 +37,9 @@ Non-goals (this PR)
 An OOB e-mail sign-in code is a first factor: `signInWithOobCode` applies the
 same gate as a password sign-in, and the session that completes the challenge
 carries `email` in place of `pwd` in its `amr` (`["email","mfa","otp"]` after
-TOTP). Those lists are not in `AuthenticationMethodLists`, so consumers that
-accept only password-based MFA sessions keep refusing them.
+TOTP). `AuthenticationMethodListsAfter(["email"])` returns those lists: the
+code-admin CLI accepts them with session binding, as it accepts single-factor
+e-mail sessions, while `AuthenticationMethodLists` stays password-only.
 
 ## 3. Flows
 

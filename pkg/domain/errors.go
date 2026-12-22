@@ -15,6 +15,11 @@ var (
 	// ErrReauthenticationFailed reports a wrong current password for such a
 	// change; it is distinct from an invalid idToken.
 	ErrReauthenticationFailed = errors.New("reauthentication failed")
+	// ErrOOBCodeWithheld refuses to hand an out-of-band code to a tenant
+	// administrator: Tikti delivers e-mail sign-in codes itself
+	// (iam.emailSignIn.deliver), and only a provenance-bound platform
+	// operator keeps the code-bearing compatibility contract.
+	ErrOOBCodeWithheld = errors.New("out-of-band codes are not returned to tenant administrators")
 	// ErrRateLimited rejects repeated authentication attempts without revealing
 	// whether the supplied principal exists.
 	ErrRateLimited = errors.New("too many attempts")
