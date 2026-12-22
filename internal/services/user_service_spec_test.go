@@ -583,6 +583,26 @@ func TestUserServiceSpec_TokenExchange_EventTypesContract(t *testing.T) {
 		t.Fatalf("expected success with non-empty event types, got %v", err)
 	}
 
+	// Reserved platform commands (CFP-122) are never issued to a person,
+	// alone, beside an allowed type, in another case, or for another audience.
+	for _, refused := range []struct {
+		audience   string
+		eventTypes []string
+	}{
+		{"codeq-worker", []string{"cf-communications"}},
+		{"codeq-worker", []string{"cf-logs"}},
+		{"codeq-worker", []string{"render_video", " CF-Communications "}},
+		{"codeq-producer", []string{"cf-communications"}},
+	} {
+		reserved, reservedErr := svc.TokenExchange(context.Background(), domain.TokenExchangeReq{
+			IdToken: idToken, Audience: refused.audience, Scopes: []string{"codeq:claim"},
+			EventTypes: refused.eventTypes, TenantID: "tenant-1",
+		})
+		if reserved != nil || !errors.Is(reservedErr, domain.ErrUnauthorizedScope) {
+			t.Fatalf("%s %q must be refused as unauthorized, got err=%v", refused.audience, refused.eventTypes, reservedErr)
+		}
+	}
+
 	key, err := svc.getRSAPrivateKey()
 	if err != nil {
 		t.Fatalf("get key: %v", err)

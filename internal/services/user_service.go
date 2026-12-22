@@ -676,6 +676,13 @@ func (s *userService) TokenExchange(ctx context.Context, req domain.TokenExchang
 	if req.Audience == "codeq-worker" && len(eventTypes) == 0 {
 		return nil, domain.ErrInvalidArgument
 	}
+	// "cf-*" commands are reserved platform commands (CFP-122). A person's token
+	// never names one: CodeQ honours an explicit event type, so the holder could
+	// claim and discard the tenant's own email. The WorkloadBinding path has the
+	// same rule in workloadEventTypesAllowed.
+	if slices.ContainsFunc(eventTypes, communications.ReservedTopicName) {
+		return nil, domain.ErrUnauthorizedScope
+	}
 
 	ttl := req.TTLSeconds
 	if ttl <= 0 {
