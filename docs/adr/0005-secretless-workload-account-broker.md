@@ -209,9 +209,13 @@ families stay stored until their absolute expiry (720 h by default): turning
 the flag back on within their idle window revives them. A user's families end
 at their next use once the user's token version changes (password change,
 suspension, account deletion, global revocation); no endpoint deletes every
-family at once. An image older than this amendment refuses bound tokens
-outright: they carry their own `rtb_` prefix, which it does not parse, so a
-rollback cannot rotate a bound family as an interactive one.
+family at once. Bound families live under their own Redis keys
+(`iam:refresh:v1:b:<id>`, tokens prefixed `rtb_`), which an image older than
+this amendment never reads: after a rollback it can neither rotate a bound
+family as an interactive one nor revoke it, even when the token is relabelled
+`rt_`. Each bound family records a fingerprint of the key that derived its
+current secret; once that jwtSecret leaves the key rotation, the family ends
+at its next use, so retiring a leaked secret also cuts the chains it derived.
 
 ## Rollout
 

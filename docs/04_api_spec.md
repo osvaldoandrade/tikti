@@ -581,9 +581,9 @@ the public `/v1/accounts/token/refresh`, cannot rotate it.
 | 401 | `authentication failed` | The projected JWT failed. |
 | 403 | `refresh_not_enabled` | The client did not opt into refresh tokens. |
 | 403 | `access_denied` | The user no longer holds a tenant role; the family is revoked. |
-| 409 | `concurrent_refresh` | A family without derived successors was rotated in parallel within 10 seconds. |
+| 409 | `concurrent_refresh` | The family is alive but moved on: a parallel rotation within 10 seconds that the replica cannot answer with the stored successor, or a repeat of the previous token overtaken by a later rotation. Retry with the newest token. |
 | 413 | `request too large` | Request body exceeds the bounded size. |
-| 503 | `workload account service unavailable` | Storage or token issuance is unavailable; the token is not consumed. |
+| 503 | `workload account service unavailable` | Storage or token issuance is unavailable. The token is usually not consumed; when the rotation was stored before the failure, presenting the same token again within 60 seconds recovers the successor, so retry promptly. |
 
 A BFF must end the browser session only on the coded `401`/`403` answers,
 never on another answer with the same status.

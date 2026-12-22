@@ -108,20 +108,22 @@ The store's compare-and-swap runs through direct `EVAL`, as the other
 Kvrocks scripts do, because Kvrocks 2.7 answers EVALSHA cache misses with
 `ERR NOSCRIPT` and go-redis v8 does not fall back.
 
-With `WithSuccessorKey` (always set by the application, derived from the JWT
-secret), a bound family's successor is `HMAC(key, family, generation,
+With `WithSuccessorKeys` (always set by the application, derived from the
+JWT secrets), a bound family's successor is `HMAC(key, family, generation,
 replaced secret)`. Presenting the previous token within 60 s returns that same
 successor (`refresh.replay` audit event) without changing the family; a
 parallel rotation that loses the compare-and-swap returns it as well. Only the
 server can derive successors, so an old token never reveals a later one.
 Interactive families keep random successors and the 10 s `409` grace.
 
-Bound tokens use the `rtb_` prefix; a token whose prefix does not match its
-family is an invalid grant. The public revoke endpoint ignores bound tokens.
-A repeat of the previous token re-reads the family after the exchange and is
-refused if it was revoked or rotated again meanwhile. Successor keys come
-from the active jwtSecret and from each previous secret the key rotation
-still accepts, so a retry served by a replica on the other secret recovers.
+Bound tokens use the `rtb_` prefix and bound families their own key space
+(`iam:refresh:v1:b:<id>`); a token whose prefix does not match its family is
+an invalid grant. The public revoke endpoint ignores bound tokens. A repeat of
+the previous token re-reads the family after the exchange: a revocation meanwhile
+is an invalid grant, a later rotation a `409`. Successor keys come from the
+active jwtSecret and from each previous secret the key rotation still accepts,
+so a retry served by a replica on the other secret recovers; a family whose
+current secret a retired key derived ends at its next use.
 
 ## 8. Test plan
 

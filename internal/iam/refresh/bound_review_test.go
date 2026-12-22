@@ -71,8 +71,89 @@ func TestBoundReplayRefusesAFamilyRevokedDuringTheExchange(t *testing.T) {
 		_, err := g.svc.RefreshBound(ctx, reviewBinding, next.RefreshToken, nil)
 		return err
 	}
-	if resp, err := g.svc.RefreshBound(ctx, reviewBinding, start, rotateDuringExchange); !errors.Is(err, ErrInvalidGrant) || resp != nil {
+	// The family lives on with the cookie the other tab just set: 409, not
+	// the session-ending invalid grant.
+	if resp, err := g.svc.RefreshBound(ctx, reviewBinding, start, rotateDuringExchange); !errors.Is(err, ErrConcurrentRefresh) || resp != nil {
 		t.Fatalf("a replay overtaken by a later rotation is stale: %#v %v", resp, err)
+	}
+}
+
+func TestBoundFamiliesLiveOutsideTheInteractiveKeySpace(t *testing.T) {
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	svc, err := NewService(NewRedisStore(client), &fakeRevoker{}, nil, Policy{AbsoluteLifetime: 30 * 24 * time.Hour, IdleTimeout: 7 * 24 * time.Hour},
+		WithSuccessorKeys([]byte("successor-key-for-tests-32-bytes!")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.BindSessionIssuer(&fakeIssuer{})
+	ctx := context.Background()
+	bound, _, _ := svc.IssueBoundFamily(ctx, reviewBinding, "alice", 0, nil, "")
+	interactive, _, _ := svc.IssueFamily(ctx, "alice", 0, nil, "")
+	boundID, _, _, _ := parseToken(bound)
+	interactiveID, _, _, _ := parseToken(interactive)
+	// An image that predates bound families reads only "f:" keys: it can
+	// neither rotate nor revoke a bound family after a rollback.
+	if mini.Exists(familyKey(boundID)) || !mini.Exists(boundFamilyKey(boundID)) || !mini.Exists(familyKey(interactiveID)) {
+		t.Fatalf("keys: %v", mini.Keys())
+	}
+	if n, err := svc.RevokeUser(ctx, "alice"); err != nil || n != 2 || len(mini.Keys()) != 0 {
+		t.Fatalf("ending a user's families covers both key spaces: %d %v %v", n, err, mini.Keys())
+	}
+}
+
+func TestRetiringASuccessorKeyEndsTheChainsItDerived(t *testing.T) {
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	now := time.Now()
+	policy := Policy{AbsoluteLifetime: 30 * 24 * time.Hour, IdleTimeout: 7 * 24 * time.Hour}
+	replica := func(keys ...[]byte) *Service {
+		svc, err := NewService(NewRedisStore(client), &fakeRevoker{}, nil, policy, WithClock(func() time.Time { return now }), WithSuccessorKeys(keys...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.BindSessionIssuer(&fakeIssuer{})
+		return svc
+	}
+	leaked, fresh := []byte("leaked-jwt-secret-derived-key-32b"), []byte("fresh-jwt-secret-derived-key-32by")
+	ctx := context.Background()
+	old := replica(leaked)
+	first, _, _ := old.IssueBoundFamily(ctx, reviewBinding, "alice", 0, nil, "")
+	now = now.Add(time.Minute)
+	current, err := old.RefreshBound(ctx, reviewBinding, first, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	// During the overlap the old key is still known and the chain works.
+	overlap := replica(fresh, leaked)
+	if current, err = overlap.RefreshBound(ctx, reviewBinding, current.RefreshToken, nil); err != nil {
+		t.Fatalf("overlap: %v", err)
+	}
+	// The overlap rotation derived with the fresh key: retiring the leaked
+	// one does not end this family.
+	now = now.Add(time.Minute)
+	retired := replica(fresh)
+	if current, err = retired.RefreshBound(ctx, reviewBinding, current.RefreshToken, nil); err != nil {
+		t.Fatalf("a family re-derived with the fresh key survives the retirement: %v", err)
+	}
+
+	// A family whose current secret the leaked key derived ends once the key
+	// is retired, whoever presents its token.
+	stale, _, _ := old.IssueBoundFamily(ctx, reviewBinding, "bob", 0, nil, "")
+	now = now.Add(time.Minute)
+	staleCurrent, err := old.RefreshBound(ctx, reviewBinding, stale, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if _, err := retired.RefreshBound(ctx, reviewBinding, staleCurrent.RefreshToken, nil); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("a chain derived with a retired key must end: %v", err)
+	}
+	if _, err := overlap.RefreshBound(ctx, reviewBinding, staleCurrent.RefreshToken, nil); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("and stay ended: %v", err)
 	}
 }
 

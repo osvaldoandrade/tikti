@@ -36,6 +36,10 @@ type Family struct {
 	PreviousHash   []byte    `json:"previousHash,omitempty"`
 	RotatedAt      time.Time `json:"rotatedAt,omitempty"`
 	Revision       int       `json:"revision"`
+	// SuccessorKey fingerprints the key that derived the current secret of a
+	// bound family (empty for a random secret). A family whose key is no
+	// longer known ends: retiring a leaked jwtSecret cuts its chains.
+	SuccessorKey string `json:"successorKey,omitempty"`
 }
 
 // Live reports whether the family can still be used at now.

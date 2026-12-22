@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"io"
 	"slices"
@@ -161,7 +162,7 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 	if !ok || bound != (binding != "") {
 		return nil, ErrInvalidGrant
 	}
-	family, err := s.store.Get(ctx, familyID)
+	family, err := s.store.Get(ctx, familyID, bound)
 	if errors.Is(err, ErrInvalidGrant) {
 		return nil, ErrInvalidGrant
 	}
@@ -172,7 +173,8 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		return nil, ErrInvalidGrant
 	}
 	now := s.now().UTC()
-	if !family.Live(now) {
+	if !family.Live(now) || !s.knownSuccessorKey(family) {
+		// A retired successor key ends the chains it derived.
 		_ = s.store.Delete(ctx, family)
 		return nil, ErrInvalidGrant
 	}
@@ -215,7 +217,7 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		// credentials. The family does not change, but it must still be the
 		// one this replay was checked against: a revocation (logout, reuse,
 		// role loss) or a later rotation during the exchange wins.
-		current, err := s.store.Get(ctx, family.ID)
+		current, err := s.store.Get(ctx, family.ID, true)
 		if err != nil {
 			if errors.Is(err, ErrInvalidGrant) {
 				return nil, ErrInvalidGrant
@@ -223,7 +225,9 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 			return nil, ErrUnavailable
 		}
 		if current.Revision != family.Revision || !equal(current.CurrentHash, family.CurrentHash) {
-			return nil, ErrInvalidGrant
+			// The family lives on: another refresh rotated it meanwhile.
+			// 409 lets the client retry with the cookie it now holds.
+			return nil, ErrConcurrentRefresh
 		}
 		session.RefreshToken = formatToken(family.ID, replayed, true)
 		session.RefreshExpiresIn = int(family.IdleExpiry.Sub(now) / time.Second)
@@ -235,6 +239,9 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		return nil, ErrUnavailable
 	}
 	family.PreviousHash, family.CurrentHash = family.CurrentHash, hashSecret(nextSecret)
+	if s.derives(family) {
+		family.SuccessorKey = keyFingerprint(s.successorKeys[0])
+	}
 	family.Generation++
 	family.RotatedAt = now
 	family.IdleExpiry = minTime(now.Add(s.policy.IdleTimeout), family.AbsoluteExpiry)
@@ -277,6 +284,27 @@ func (s *Service) nextSecret(family *Family, secret string) (string, error) {
 	return randomString(s.random, secretBytes)
 }
 
+// keyFingerprint names a successor key without revealing it.
+func keyFingerprint(key []byte) string {
+	sum := sha256.Sum256(key)
+	return hex.EncodeToString(sum[:8])
+}
+
+// knownSuccessorKey reports whether the key that derived the family's current
+// secret is still known; a random secret (generation one, interactive
+// families) needs none.
+func (s *Service) knownSuccessorKey(family *Family) bool {
+	if family.SuccessorKey == "" {
+		return true
+	}
+	for _, key := range s.successorKeys {
+		if keyFingerprint(key) == family.SuccessorKey {
+			return true
+		}
+	}
+	return false
+}
+
 // storedSuccessor returns the successor of secret at generation that any
 // known key derives and whose hash is stored, if one does.
 func (s *Service) storedSuccessor(familyID string, generation int, secret string, stored []byte) (string, bool) {
@@ -303,7 +331,7 @@ func (s *Service) replayable(family *Family, secret string, presented []byte, no
 // generation, into a successor of secret that a known key derives, as a
 // parallel refresh of a derived family does, and returns it.
 func (s *Service) sameSuccessor(ctx context.Context, familyID string, generation int, presented []byte, secret string) (*Family, string, bool) {
-	winner, err := s.store.Get(ctx, familyID)
+	winner, err := s.store.Get(ctx, familyID, true)
 	if err != nil || winner.Generation != generation+1 || !equal(winner.PreviousHash, presented) {
 		return nil, "", false
 	}
@@ -335,7 +363,7 @@ func (s *Service) revoke(ctx context.Context, token string, owned func(*Family, 
 	if !ok {
 		return nil
 	}
-	family, err := s.store.Get(ctx, familyID)
+	family, err := s.store.Get(ctx, familyID, bound)
 	if err != nil {
 		if errors.Is(err, ErrInvalidGrant) {
 			return nil

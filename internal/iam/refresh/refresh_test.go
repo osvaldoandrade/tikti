@@ -397,7 +397,7 @@ func TestParallelBoundRefreshesShareTheSuccessor(t *testing.T) {
 // storeDown fails every read, as Kvrocks does in a timeout spike.
 type storeDown struct{ Store }
 
-func (storeDown) Get(context.Context, string) (*Family, error) { return nil, ErrUnavailable }
+func (storeDown) Get(context.Context, string, bool) (*Family, error) { return nil, ErrUnavailable }
 
 func TestStoreFailuresNeverEndAFamily(t *testing.T) {
 	mini := miniredis.RunT(t)
