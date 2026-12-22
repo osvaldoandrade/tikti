@@ -15,6 +15,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/osvaldoandrade/tikti/internal/communications"
 	"github.com/osvaldoandrade/tikti/internal/utils"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
 )
@@ -605,6 +606,47 @@ func TestUserService_TokenExchangeAndAccessValidation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("expected runtime-backed requested scope to be issued, got %v", err)
 	}
+
+	// The Communications platform scope sits in the audience ceiling of every
+	// tenant. Only the platform administrator receives it: a tenant
+	// administrator's login that names no scope omits it, and one that names it
+	// is refused (CFP-122).
+	communicationsScopes := []string{communications.ScopePlatform, "code-admin:communications:write"}
+	clientSvc.getClientFn = func(ctx context.Context, tenantID string, clientID string) (*domain.Client, error) {
+		return &domain.Client{Id: clientID, TenantId: tenantID, Status: "ACTIVE", DefaultScopes: communicationsScopes}, nil
+	}
+	for _, tc := range []struct {
+		role      domain.UserRole
+		requested []string
+		want      string
+		wantErr   error
+	}{
+		{role: domain.RoleAdmin, want: "code-admin:communications:platform code-admin:communications:write"},
+		{role: domain.RoleCompanyAdmin, want: "code-admin:communications:write"},
+		{role: domain.RoleCompanyAdmin, requested: []string{"code-admin:communications:write"}, want: "code-admin:communications:write"},
+		{role: domain.RoleCompanyAdmin, requested: []string{communications.ScopePlatform}, wantErr: domain.ErrUnauthorizedScope},
+		{role: domain.RoleCompanyAdmin, requested: communicationsScopes, wantErr: domain.ErrUnauthorizedScope},
+	} {
+		repo.findByEmailFn = func(ctx context.Context, email string) (*domain.User, error) {
+			return &domain.User{Id: "u1", Email: email, Status: domain.UserStatusActive, CompanyId: &tenant, Role: tc.role}, nil
+		}
+		resp, exchangeErr := svc.TokenExchange(context.Background(), domain.TokenExchangeReq{
+			IdToken: idTok, Audience: "legacy-client", TenantID: "t1", Scopes: tc.requested,
+		})
+		if !errors.Is(exchangeErr, tc.wantErr) {
+			t.Fatalf("%s requesting %v: error = %v, want %v", tc.role, tc.requested, exchangeErr, tc.wantErr)
+		}
+		if tc.wantErr != nil {
+			continue
+		}
+		issued, validateErr := svc.ValidateAccessToken(context.Background(), resp.AccessToken, "https://issuer", "legacy-client")
+		if validateErr != nil {
+			t.Fatalf("%s requesting %v: token refused: %v", tc.role, tc.requested, validateErr)
+		}
+		if got := claimStringValue(issued, "scope"); got != tc.want {
+			t.Fatalf("%s requesting %v: scope = %q, want %q", tc.role, tc.requested, got, tc.want)
+		}
+	}
 	repo.findByEmailFn = func(ctx context.Context, email string) (*domain.User, error) {
 		return &domain.User{Id: "u1", Email: email, Status: domain.UserStatusActive, CompanyId: &tenant, Role: domain.RoleCompanyEmployee}, nil
 	}
@@ -778,6 +820,15 @@ func TestUserService_ValidateJWKSAndHelpers(t *testing.T) {
 	companyAdmin := &domain.User{Role: domain.RoleCompanyAdmin}
 	if ok := svc.scopesAllowed(context.Background(), "t1", companyAdmin, []string{domain.PlatformTenantAdminScope}); ok {
 		t.Fatalf("company admin received a global tenant administration scope")
+	}
+	if ok := svc.scopesAllowed(context.Background(), "t1", companyAdmin, []string{communications.ScopePlatform}); ok {
+		t.Fatalf("company admin received the Communications platform scope")
+	}
+	if ok := svc.scopesAllowed(context.Background(), "t1", companyAdmin, []string{"code-admin:communications:write"}); !ok {
+		t.Fatalf("company admin did not receive the tenant Communications scope")
+	}
+	if ok := svc.scopesAllowed(context.Background(), "t1", adminUser, []string{communications.ScopePlatform}); !ok {
+		t.Fatalf("platform admin did not receive the Communications platform scope")
 	}
 	if ok := svc.scopesAllowed(context.Background(), "t1", companyAdmin, []string{"legacy:company-admin"}); !ok {
 		t.Fatalf("unrelated legacy company-admin scope should remain compatible")

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/osvaldoandrade/tikti/internal/communications"
 	"github.com/osvaldoandrade/tikti/internal/repository"
 	"github.com/osvaldoandrade/tikti/internal/scopepolicy"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -596,6 +597,15 @@ func validDirectoryPrincipalHome(user *domain.User, home, signedRole string, pla
 		validRoleTenantID(home) && signedRole == string(effectiveUserRole(user, platformPrivilege...))
 }
 
+// withheldFromCompanyAdministrator reports the scopes of the platform
+// administrator alone. The built-in COMPANY_ADMIN holds every other scope of its
+// audience client, so a platform scope that joins the client has to be named
+// here. The Communications one approves senders, raises limits and clears the
+// platform's kill switch (CFP-122).
+func withheldFromCompanyAdministrator(scope string) bool {
+	return scope == domain.PlatformTenantAdminScope || scope == communications.ScopePlatform
+}
+
 func homeAuthority(user *domain.User, signedRole string, candidates []string, platformPrivilege ...string) []string {
 	role := effectiveUserRole(user, platformPrivilege...)
 	if user == nil || signedRole != string(role) {
@@ -607,7 +617,7 @@ func homeAuthority(user *domain.User, signedRole string, candidates []string, pl
 	case domain.RoleCompanyAdmin:
 		result := make([]string, 0, len(candidates))
 		for _, scope := range candidates {
-			if scope != domain.PlatformTenantAdminScope {
+			if !withheldFromCompanyAdministrator(scope) {
 				result = append(result, scope)
 			}
 		}

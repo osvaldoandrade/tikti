@@ -624,6 +624,12 @@ func (s *userService) TokenExchange(ctx context.Context, req domain.TokenExchang
 			}
 			if len(scopes) == 0 {
 				scopes = append(scopes, client.DefaultScopes...)
+				// The client's list is a ceiling, not a grant. Leave the
+				// Communications platform scope out of a login that did not
+				// ask for it, instead of refusing that login (CFP-122).
+				if strictTarget != "" || effectiveUserRole(u, platformPrivilege) != domain.RoleAdmin {
+					scopes = slices.DeleteFunc(scopes, func(scope string) bool { return scope == communications.ScopePlatform })
+				}
 			}
 			if !subset(scopes, client.DefaultScopes) && len(client.DefaultScopes) > 0 {
 				return nil, domain.ErrUnauthorizedScope
@@ -1465,7 +1471,7 @@ func (s *userService) scopesAllowed(ctx context.Context, tenantID string, u *dom
 		return true
 	}
 	if role == domain.RoleCompanyAdmin {
-		return !containsString(scopes, domain.PlatformTenantAdminScope)
+		return !slices.ContainsFunc(scopes, withheldFromCompanyAdministrator)
 	}
 	roles := []string{string(role)}
 	if s.directoryAccess != nil {

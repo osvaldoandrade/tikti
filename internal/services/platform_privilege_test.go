@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rsa"
 	"errors"
+	"slices"
 	"testing"
 
+	"github.com/osvaldoandrade/tikti/internal/communications"
 	"github.com/osvaldoandrade/tikti/internal/utils"
 	"github.com/osvaldoandrade/tikti/pkg/config"
 	"github.com/osvaldoandrade/tikti/pkg/domain"
@@ -96,6 +98,18 @@ func TestTenantSAMLAdminCannotReuseStalePlatformRoleInDiscovery(t *testing.T) {
 	}, domain.PlatformPrivilegeAdmin)
 	if len(platformAuthority) != 2 {
 		t.Fatalf("trusted SAML platform authority = %v", platformAuthority)
+	}
+	// The Communications platform scope is the platform administrator's alone,
+	// at home and in another tenant (CFP-122).
+	requested := []string{communications.ScopePlatform, "code-admin:communications:write"}
+	if got := homeAuthority(user, string(domain.RoleCompanyAdmin), requested); !slices.Equal(got, requested[1:]) {
+		t.Fatalf("tenant administrator home Communications authority = %v", got)
+	}
+	if got := homeGlobalAuthority(user, string(domain.RoleCompanyAdmin), requested); len(got) != 0 {
+		t.Fatalf("tenant administrator Communications authority in another tenant = %v", got)
+	}
+	if got := homeAuthority(user, string(domain.RoleAdmin), requested, domain.PlatformPrivilegeAdmin); !slices.Equal(got, requested) {
+		t.Fatalf("platform administrator Communications authority = %v", got)
 	}
 }
 
