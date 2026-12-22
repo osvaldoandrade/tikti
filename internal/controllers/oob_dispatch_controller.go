@@ -36,6 +36,9 @@ func (ctrl *oobDispatchController) Handle(c *gin.Context) {
 	}
 
 	authContext := authenticationAPIRequestContext(c, ctrl.cfg)
+	if subject, ok := CurrentAdminSubject(c); ok {
+		authContext = services.WithOOBCaller(authContext, subject)
+	}
 	if platformOperatorCaller(c) {
 		authContext = services.WithPlatformOOBCaller(authContext)
 	}

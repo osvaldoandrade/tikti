@@ -47,9 +47,13 @@ func (s *userService) ReauthenticatePassword(ctx context.Context, user *domain.U
 }
 
 // reauthenticateAccountChange requires the current password for a
-// self-service change of the account's credentials, address or existence,
-// under the password sign-in throttle and lockout. It keeps one
-// cost-matched password operation on every refusal.
+// self-service change of the account's credentials, address or existence.
+//
+// It is throttled per client IP and per account (short and hourly windows),
+// not on the e-mail-keyed sign-in buckets and lockout, which anyone who knows
+// the address can fill: the owner holding a valid session must stay able to
+// rotate a leaked password. Wrong passwords still count toward the sign-in
+// lockout. Every refusal keeps one cost-matched password operation.
 func (s *userService) reauthenticateAccountChange(ctx context.Context, user *domain.User, currentPassword string) error {
 	if currentPassword == "" {
 		return domain.ErrReauthenticationRequired
@@ -57,21 +61,42 @@ func (s *userService) reauthenticateAccountChange(ctx context.Context, user *dom
 	if s.authenticationAttempts != nil {
 		limit := s.authenticationRateLimits.Login
 		window := time.Duration(limit.WindowSeconds) * time.Second
-		allowed, limitErr := s.allowAuthenticationAttempt(ctx, authenticationBucketPasswordIP, authenticationClientIP(ctx), limit.Requests, window)
-		if allowed && limitErr == nil {
-			allowed, limitErr = s.allowAuthenticationAttempt(ctx, authenticationBucketPasswordEmail, normalizeIdentityEmail(user.Email), limit.Requests, window)
-		}
-		if limitErr != nil || !allowed {
-			_ = s.verifyPassword(temporaryPasswordDummyHash, currentPassword)
-			if limitErr != nil {
-				return domain.ErrAuthenticationUnavailable
+		for _, check := range []struct {
+			bucket, subject string
+			limit           int
+			window          time.Duration
+		}{
+			{authenticationBucketPasswordIP, authenticationClientIP(ctx), limit.Requests, window},
+			{authenticationBucketStepUpUser, user.Id, limit.Requests, window},
+			{authenticationBucketStepUpUserHour, user.Id, stepUpRequestsPerHour, time.Hour},
+		} {
+			allowed, limitErr := s.allowAuthenticationAttempt(ctx, check.bucket, check.subject, check.limit, check.window)
+			if limitErr != nil || !allowed {
+				_ = s.verifyPassword(temporaryPasswordDummyHash, currentPassword)
+				if limitErr != nil {
+					return domain.ErrAuthenticationUnavailable
+				}
+				return domain.ErrRateLimited
 			}
-			return domain.ErrRateLimited
 		}
 	}
-	err := s.ReauthenticatePassword(ctx, user, currentPassword)
-	if errors.Is(err, domain.ErrInvalidCreds) {
+	if user.Status != domain.UserStatusActive || !passwordCredentialEligible(user) || user.Password == "" {
+		_ = s.verifyPassword(temporaryPasswordDummyHash, currentPassword)
 		return domain.ErrReauthenticationFailed
 	}
-	return err
+	email := normalizeIdentityEmail(user.Email)
+	if !s.verifyPassword(user.Password, currentPassword) {
+		if s.credentialGuard != nil {
+			s.credentialGuard.Failure(ctx, email, authenticationClientIP(ctx))
+		}
+		return domain.ErrReauthenticationFailed
+	}
+	if s.credentialGuard != nil {
+		s.credentialGuard.Success(ctx, email)
+	}
+	return nil
 }
+
+// stepUpRequestsPerHour bounds step-up attempts per account over an hour,
+// about what the sign-in lockout allows a guesser.
+const stepUpRequestsPerHour = 20

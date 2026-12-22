@@ -75,6 +75,7 @@ func (d *Dispatcher) Go(job func(context.Context)) bool {
 		return true
 	default:
 		d.pending.Done()
+		log.Printf("notify: queue full, job dropped")
 		return false
 	}
 }

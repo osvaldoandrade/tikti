@@ -1,6 +1,9 @@
 package app
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
@@ -205,4 +208,79 @@ func TestEmailSignInDeliveryNeedsTheNotifierAndASafeLink(t *testing.T) {
 	if options := accountNotificationOptions(cfg, nil, t.Context()); options != nil {
 		t.Fatal("without a publisher nothing is wired")
 	}
+}
+
+// gatedPublisher holds e-mail sign-in publications until released and lets
+// every other event through.
+type gatedPublisher struct {
+	capturePublisher
+	gate chan struct{}
+}
+
+func (p *gatedPublisher) Publish(ctx context.Context, event notify.Event) error {
+	if event.Type == notify.TypeEmailSignInRequested {
+		select {
+		case <-p.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return p.capturePublisher.Publish(ctx, event)
+}
+
+func TestSignInFloodCannotCrowdOutWarningsOrOtherTenants(t *testing.T) {
+	keyPEM, _ := testRSAKeyPEM(t)
+	cfg := &config.Config{JwtSecret: strings.Repeat("s", 32), IssuerBaseURL: "https://issuer.example", DefaultAudience: "tikti", JwksPrivateKey: keyPEM, JwksKeyID: "k1"}
+	cfg.IAM.Notifications.CodeQ = config.CodeQNotificationsConfig{Enabled: true, Endpoint: "https://codeq.example/v1/codeq/tasks", TenantID: "identity-notifications"}
+	cfg.IAM.EmailSignIn = config.EmailSignInConfig{Deliver: true, SignInURL: "https://console.example/signin/email"}
+	if err := cfg.ValidateIAM(); err != nil {
+		t.Fatal(err)
+	}
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	users := hardeningUsers(t, client)
+	publisher := &gatedPublisher{gate: make(chan struct{})}
+	t.Cleanup(func() { close(publisher.gate) })
+	userService := services.NewUserService(users, nil, nil, nil, cfg.JwtSecret, cfg.IssuerBaseURL, cfg.DefaultAudience, cfg.JwksPrivateKey, cfg.JwksKeyID,
+		accountNotificationOptions(cfg, publisher, t.Context())...)
+	send := func(tenant string, n int) error {
+		_, err := userService.SendOobForTenant(t.Context(), tenant, domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: fmt.Sprintf("member-%d@%s.example", n, tenant)})
+		return err
+	}
+
+	// One tenant may hold only its share of the sign-in queue.
+	accepted := 0
+	for n := 0; n < 3*emailSignInTenantShare; n++ {
+		if err := send("acme", n); err == nil {
+			accepted++
+		} else if !errors.Is(err, domain.ErrRateLimited) {
+			t.Fatal(err)
+		}
+	}
+	if accepted != emailSignInTenantShare {
+		t.Fatalf("one tenant must hold at most its share of the queue: %d accepted", accepted)
+	}
+	if err := send("globex", 0); err != nil {
+		t.Fatalf("another tenant is still served: %v", err)
+	}
+
+	// Security warnings travel on their own queue.
+	session, err := userService.SignIn(t.Context(), domain.SignInReq{Email: "alice@example.com", Password: "correct horse battery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := userService.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Email: "alice.new@example.com", CurrentPassword: "correct horse battery"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, event := range publisher.take() {
+			if event.Type == notify.TypeEmailChanged && event.Email == "alice@example.com" {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the e-mail change warning must not wait behind sign-in links")
 }

@@ -132,7 +132,7 @@ The response includes `role` when the user has one. When multi-tenant mode is ac
 
 ### POST /v1/accounts/update
 
-Updates email or password (or both) for the authenticated user. The idToken in the payload identifies the caller. Changing either also requires `currentPassword`, the account's current password: an idToken alone does not change the credentials or the address that signs in and recovers the account. The step-up shares the password sign-in throttle and lockout.
+Updates email or password (or both) for the authenticated user. The idToken in the payload identifies the caller. Changing either also requires `currentPassword`, the account's current password: an idToken alone does not change the credentials or the address that signs in and recovers the account. The step-up is throttled per client IP and per account (the sign-in rate per minute, and 20 per hour); a wrong password counts toward the sign-in lockout, but a lockout that others caused by guessing at the address does not block the owner's step-up.
 
 Request:
 
@@ -158,7 +158,7 @@ The new address is normalized (trimmed, lower case). A change of address or pass
 | 403 `REAUTHENTICATION_REQUIRED` | `email` or `password` changes and `currentPassword` is missing. |
 | 403 `REAUTHENTICATION_FAILED` | `currentPassword` is wrong. The idToken stays valid: ask for the password again. |
 | 401 | The idToken is invalid or no longer current. |
-| 429 | The password throttle or lockout refuses the step-up. |
+| 429 | The step-up throttle refuses the attempt. |
 
 ### POST /v1/accounts/delete
 
@@ -291,9 +291,10 @@ Issues an OOB code for a member of the tenant. A code is a credential for the ac
 
 The route requires the service credential only in `X-API-Key` and a strict RS256 Bearer. A tenant-local caller needs `code-admin:identity:write` with signed `tid` exactly equal to `{tenantId}`; cross-tenant orchestration requires provenance-bound platform-admin authority. Query-string API keys, legacy HS256 tokens and role-only claims are rejected.
 
-- **`EMAIL_SIGNIN` with `iam.emailSignIn.deliver`** (any caller): Tikti sends the sign-in link itself, through `iam.notifications.codeq`, to the account's own address (`identity.email_signin.requested`, code and address in the fragment of `iam.emailSignIn.signInUrl`). The lookup, the code and the message run in the background on a bounded queue. Every response is `202 Accepted` with `X-Tikti-OOB-Delivery: tikti` and no `oobCode`, the same answer and cost for every address. Only an active password account with access to the tenant (canonical effective access, legacy membership or exact legacy company) gets a message.
+- **`EMAIL_SIGNIN` with `iam.emailSignIn.deliver`** (any caller): Tikti sends the sign-in link itself, through `iam.notifications.codeq`, to the account's own address (`identity.email_signin.requested`, code and address in the fragment of `iam.emailSignIn.signInUrl`). The lookup, the code and the message run in the background on a bounded queue of their own. Every response is `202 Accepted` with `X-Tikti-OOB-Delivery: tikti` and no `oobCode`, the same answer and cost for every address. Only an active password account with access to the tenant (canonical effective access, legacy membership or exact legacy company) and no pending forced password change gets a message. An orchestrator must not send its own e-mail for these responses. The sign-in page should ask the user to confirm before redeeming the code, so that mail scanners following the link do not spend it.
+- **Volume:** delivered requests are limited to 120 per calling administrator and 600 per tenant every 15 minutes, and each tenant may hold at most 16 pending deliveries. Past those, or when the queue is full, the route answers `429` whatever the address: a link is never dropped silently.
 - **Otherwise, a tenant-local caller** gets `403 OOB_DELIVERY_REQUIRED`, for `EMAIL_SIGNIN` and `PASSWORD_RESET` alike.
-- **Otherwise, a provenance-bound platform operator** keeps the compatibility contract of the external orchestrator (for example a Cadence workflow): the response carries `oobCode` with `X-Tikti-OOB-Delivery: external-required` and no-cache headers, and the orchestrator delivers it through the Notifications Service. For `EMAIL_SIGNIN`, unknown, inactive or non-member addresses get the same 200 shape with a code that signs nobody in. A `PASSWORD_RESET` code from this route resets nothing (docs/iam/10-account-recovery.md).
+- **Otherwise, a provenance-bound platform operator** keeps the compatibility contract of the external orchestrator (for example a Cadence workflow): the response carries `oobCode` with `X-Tikti-OOB-Delivery: external-required` and no-cache headers, and the orchestrator delivers it through the Notifications Service. For `EMAIL_SIGNIN`, unknown, inactive or non-member addresses get the same 200 shape with a code that signs nobody in. A `PASSWORD_RESET` code from this route resets nothing (docs/iam/10-account-recovery.md). Migrating an orchestrator: prefer `iam.emailSignIn.deliver` to granting it platform-admin rights.
 
 The server never creates a user record. The per-address throttle counts per tenant, so one tenant cannot spend another tenant's budget for the same account.
 
@@ -325,7 +326,7 @@ Error cases:
 | 400 | `tenantId` or request body is invalid. |
 | 403 `OOB_DELIVERY_REQUIRED` | A tenant-local caller, without `iam.emailSignIn.deliver` for `EMAIL_SIGNIN`. |
 | 404 | Platform caller, `PASSWORD_RESET` and the user does not exist. |
-| 429 | The per-tenant, per-address throttle refuses the request. |
+| 429 | A throttle (per tenant and address, per caller, per tenant) refuses the request, or the delivery queue is full. |
 | 500 | Server cannot persist the OOB code. |
 
 ### POST /v1/accounts/resetPassword

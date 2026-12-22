@@ -1,75 +1,71 @@
 # OOB Email Sign-In
 
-Authenticate a user via a one-time code sent to email. The user never sets a password; authentication relies on control of the email inbox.
+Authenticate a user through a one-time link sent to their e-mail address. The code in the link proves control of the mailbox. It is one factor: an account with a second factor, or one that policy forces to enrol, completes MFA before it gets a session.
 
 ## Actors
 
 - End user
-- Client application (frontend and trusted backend)
+- Tenant administrator or orchestrator that triggers the e-mail
 - Tikti API
-- Notification worker (downstream)
+- Notification worker (consumes Tikti's codeQ events)
 
 ## Preconditions
 
-An API key is configured only in the trusted backend. The OOB request type is
-supported by Tikti. A real email delivery path is available downstream; Tikti
-itself does not dispatch email or enqueue a notification job.
+- `iam.notifications.codeq` is configured, and `iam.emailSignIn.deliver` is on with `iam.emailSignIn.signInUrl` (the page that completes the sign-in).
+- The account is an active password account with access to the tenant, and has no pending forced password change.
+- The notification worker has a template for `identity.email_signin.requested`.
 
 ## Main flow
 
-1. User enters an email address and triggers sign-in in the client application.
-2. The frontend submits the request to its trusted application backend.
-3. The backend calls `POST /v1/accounts/sendOobCode` with `X-API-Key: API_KEY`, the email, and request type.
-4. Tikti ensures the user identity exists (creates one if missing), generates an OOB code, stores OOB state, and returns the compatibility response with `X-Tikti-OOB-Delivery: external-required` and `Cache-Control: no-store`.
-5. The backend passes the code directly to its notification worker, which sends the email through the configured provider.
-6. User receives the code by email.
-7. Client sends `POST /v1/accounts/signInWithOobCode` with email and OOB code.
-8. Tikti validates the code, expiry, single-use constraint, and request type match.
-9. Tikti returns the authentication token payload.
+1. The caller sends `POST /v1/tenants/{tenantId}/oob/send` `{requestType: "EMAIL_SIGNIN", email}`. It authenticates with the API key in `X-API-Key` and an RS256 administrator Bearer for the tenant.
+2. Tikti answers `202 Accepted`, without a code. The answer and its cost are the same for every address.
+3. In the background, Tikti checks the account and issues a code. It then publishes `identity.email_signin.requested` to the account's own address, with the code and the address in the fragment of the sign-in link.
+4. The notification worker sends the e-mail. The user opens the link and confirms on the sign-in page. The page should ask for a click, so that mail scanners do not spend the code.
+5. The page sends `POST /v1/accounts/signInWithOobCode` `{email, oobCode}`.
+6. Tikti validates the code: it must exist, be unexpired, be unused, have the right type and be bound to this account.
+   - With MFA enrolled, or enrolment forced, it answers like a password sign-in that needs a second factor (`MFA_REQUIRED` / `MFA_ENROLLMENT_REQUIRED`).
+   - Otherwise it returns the session.
 
 ### Sequence diagram
 
 ```mermaid
 sequenceDiagram
-    participant U as End User
-    participant F as Client Frontend
-    participant B as Trusted App Backend
+    participant A as Tenant Admin / Orchestrator
     participant T as Tikti API
+    participant Q as codeQ
     participant W as Notification Worker
-    participant E as Email Provider
+    participant U as End User
+    participant P as Sign-in Page
 
-    U->>F: Enter email and click authenticate
-    F->>B: Request email sign-in
-    B->>T: POST /v1/accounts/sendOobCode (X-API-Key)
-    T->>T: Ensure user exists / generate OOB / persist state
-    T-->>B: oobCode + external-required + no-store
-    B->>W: Submit notification with OOB code
-    W->>E: Send OOB token email
-    E-->>U: Deliver token
-    U->>F: Enter OOB token
-    F->>T: POST /v1/accounts/signInWithOobCode
-    T->>T: Validate code, expiry, single-use, requestType
-    T-->>F: Auth token payload
-    F-->>U: Authenticated session
+    A->>T: POST /v1/tenants/{tid}/oob/send (EMAIL_SIGNIN)
+    T-->>A: 202 Accepted (no code)
+    T->>T: Background: check account, issue code
+    T->>Q: identity.email_signin.requested (code in link fragment)
+    Q->>W: Task
+    W->>U: E-mail with sign-in link
+    U->>P: Open link, confirm
+    P->>T: POST /v1/accounts/signInWithOobCode
+    T->>T: Validate code, then MFA gate
+    T-->>P: Session, or MFA continuation
 ```
 
 ## Expected outcomes
 
-A user without a password can authenticate by proving control of the email
-address. The OOB code is single-use and expires at a fixed time. A request type
-mismatch causes rejection. Until a real dispatcher is integrated into Tikti,
-the trusted backend is responsible for delivery and for keeping the returned
-code out of browser responses, URLs, logs, traces, metrics, and audit records.
+- Only the mailbox owner ever holds the code: neither the tenant administrator nor the orchestrator sees it.
+- The code is single-use and expires after 15 minutes.
+- A session completed by MFA records `amr` `email` instead of `pwd`.
+
+## Compatibility path
+
+Without `iam.emailSignIn.deliver`, a tenant administrator gets `403 OOB_DELIVERY_REQUIRED`. Only a provenance-bound platform operator still receives the code in the response (`X-Tikti-OOB-Delivery: external-required`, `Cache-Control: no-store`) and delivers it itself. That caller must keep the code out of browser responses, URLs, logs, traces, metrics and audit records. Prefer enabling delivery to granting an orchestrator platform-admin rights.
 
 ## Failure scenarios
 
-Expired code: authentication denied; the user must request a new OOB code.
-
-Consumed code reuse: authentication denied.
-
-Invalid code or mismatched request type: authentication denied.
+- Too many requests per address, caller or tenant, or a full delivery queue: `429`. No link is lost silently.
+- Expired, consumed or invalid code, or a mismatched request type: authentication denied. The user requests a new link.
 
 ## Related specs
 
 - [API Specification](API-Specification)
+- [codeQ Integration](codeQ-Integration)
 - [Tokens and Keys](Tokens-and-Keys)

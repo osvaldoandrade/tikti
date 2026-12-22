@@ -102,8 +102,9 @@ func TestTenantEmailSignInDeliveredByTiktiAnswersAccepted(t *testing.T) {
 func TestTenantOOBSendWithholdsCodesFromTenantAdministrators(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var platformCaller bool
+	var caller string
 	svc := &fakeUserService{sendOobForTenantFn: func(ctx context.Context, _ string, _ domain.SendOobReq) (*domain.SendOobTenantResp, error) {
-		platformCaller = services.PlatformOOBCaller(ctx)
+		platformCaller, caller = services.PlatformOOBCaller(ctx), services.OOBCaller(ctx)
 		if !platformCaller {
 			return nil, domain.ErrOOBCodeWithheld
 		}
@@ -125,6 +126,9 @@ func TestTenantOOBSendWithholdsCodesFromTenantAdministrators(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &answer)
 	if platformCaller || rec.Code != http.StatusForbidden || answer["code"] != "OOB_DELIVERY_REQUIRED" || answer["oobCode"] != nil {
 		t.Fatalf("a tenant administrator gets no code: %d %s", rec.Code, rec.Body)
+	}
+	if caller != "admin" {
+		t.Fatalf("the caller's subject must reach the per-caller volume limit: %q", caller)
 	}
 
 	platform := jwt.MapClaims{"sub": "operator", "tid": "home", "scope": platformTenantAdminScope, "role": string(domain.RoleAdmin), domain.PlatformPrivilegeClaim: domain.PlatformPrivilegeAdmin}

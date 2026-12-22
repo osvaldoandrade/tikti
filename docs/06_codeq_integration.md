@@ -139,8 +139,12 @@ With `iam.emailSignIn.deliver` (and `iam.emailSignIn.signInUrl`), e-mail
 sign-in codes from `/v1/tenants/{tenantId}/oob/send` are delivered the same
 way, as `identity.email_signin.requested` events to the account's own address,
 and the route answers `202` without `oobCode`. The lookup, the code and the
-publication run in the background on a bounded queue (four workers, 256 jobs);
-under overload a job is dropped and the response does not change.
+publication run in the background on a bounded queue of their own (four
+workers, 256 jobs, at most 16 pending per tenant). When the queue or the
+tenant's share is full the route answers `429`, whatever the address. The
+"was this you?" warnings (`identity.email_changed`, `identity.password_changed`)
+use a separate queue, so sign-in traffic cannot delay them; a dropped warning
+is logged by type only.
 
 Without delivery, tenant administrators receive no code (`403
 OOB_DELIVERY_REQUIRED`). Only a trusted server-side workflow with

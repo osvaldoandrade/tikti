@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,10 +16,14 @@ import (
 )
 
 // Background delivery of the notifications the user service sends itself.
+// Security warnings and e-mail sign-in links use separate queues, so a flood
+// of sign-in requests cannot crowd out a "was this you?" warning, and each
+// tenant may hold only a share of the sign-in queue.
 const (
 	accountNotificationWorkers = 4
 	accountNotificationQueue   = 256
 	accountNotificationTimeout = 15 * time.Second
+	emailSignInTenantShare     = 16
 )
 
 // accountNotificationOptions wires what the user service publishes through
@@ -32,10 +37,14 @@ func accountNotificationOptions(cfg *config.Config, publisher notify.Publisher, 
 	if background == nil {
 		background = context.Background()
 	}
-	dispatcher := notify.NewDispatcher(background, publisher, accountNotificationWorkers, accountNotificationQueue, accountNotificationTimeout)
-	options := []services.UserServiceOption{services.WithAccountChangeNotifier(accountChangeNotifier{dispatch: dispatcher})}
+	warnings := notify.NewDispatcher(background, publisher, accountNotificationWorkers, accountNotificationQueue, accountNotificationTimeout)
+	options := []services.UserServiceOption{services.WithAccountChangeNotifier(accountChangeNotifier{dispatch: warnings})}
 	if cfg.IAM.EmailSignIn.Deliver {
-		options = append(options, services.WithEmailSignInDelivery(emailSignInDelivery{dispatch: dispatcher, publisher: publisher, link: cfg.IAM.EmailSignIn.SignInURL}))
+		signIn := notify.NewDispatcher(background, publisher, accountNotificationWorkers, accountNotificationQueue, accountNotificationTimeout)
+		options = append(options, services.WithEmailSignInDelivery(&emailSignInDelivery{
+			dispatch: signIn, publisher: publisher, link: cfg.IAM.EmailSignIn.SignInURL,
+			share: emailSignInTenantShare, pending: map[string]int{},
+		}))
 	}
 	return options
 }
@@ -56,17 +65,45 @@ func (n accountChangeNotifier) NotifyEmailChanged(_ context.Context, user *domai
 }
 
 // emailSignInDelivery implements services.EmailSignInDelivery: requests run
-// on the background dispatcher, and the code travels only in the fragment of
-// the sign-in link, to the account's own address.
+// on their own background dispatcher, each tenant holding at most share of
+// its queue, and the code travels only in the fragment of the sign-in link,
+// to the account's own address.
 type emailSignInDelivery struct {
 	dispatch  *notify.Dispatcher
 	publisher notify.Publisher
 	link      string
+	share     int
+
+	mu      sync.Mutex
+	pending map[string]int
 }
 
-func (d emailSignInDelivery) Go(job func(context.Context)) bool { return d.dispatch.Go(job) }
+func (d *emailSignInDelivery) Go(tenantID string, job func(context.Context)) bool {
+	d.mu.Lock()
+	if d.pending[tenantID] >= d.share {
+		d.mu.Unlock()
+		return false
+	}
+	d.pending[tenantID]++
+	d.mu.Unlock()
+	release := func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.pending[tenantID]--; d.pending[tenantID] <= 0 {
+			delete(d.pending, tenantID)
+		}
+	}
+	if !d.dispatch.Go(func(ctx context.Context) {
+		defer release()
+		job(ctx)
+	}) {
+		release()
+		return false
+	}
+	return true
+}
 
-func (d emailSignInDelivery) DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) error {
+func (d *emailSignInDelivery) DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) error {
 	if user == nil || code == "" {
 		return notify.ErrUnavailable
 	}

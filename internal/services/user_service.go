@@ -94,9 +94,10 @@ func WithEmailChangeObserver(observer EmailChangeObserver) UserServiceOption {
 // address (iam.emailSignIn.deliver), so the caller of
 // /v1/tenants/{tenantId}/oob/send never holds the code.
 type EmailSignInDelivery interface {
-	// Go runs job off the request path without blocking; false when it
-	// cannot be queued.
-	Go(job func(ctx context.Context)) bool
+	// Go runs job, on behalf of tenantID, off the request path without
+	// blocking; false when it cannot be queued (the shared queue, or the
+	// tenant's share of it, is full).
+	Go(tenantID string, job func(ctx context.Context)) bool
 	// DeliverEmailSignIn publishes the sign-in link; it runs inside a job.
 	DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) error
 }
@@ -1823,6 +1824,13 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	if !delivered && !PlatformOOBCaller(ctx) {
 		return nil, domain.ErrOOBCodeWithheld
 	}
+	if delivered {
+		// Volume limits per caller and per tenant come first and do not
+		// depend on the address, so they open no oracle.
+		if err := s.allowTenantOOBVolume(ctx, tenantID); err != nil {
+			return nil, err
+		}
+	}
 	// Per tenant and address: one tenant cannot spend another tenant's
 	// budget for the same account.
 	limit := s.authenticationRateLimits.OOB
@@ -1835,8 +1843,11 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	}
 	if delivered {
 		// The lookup, the code and the message run off the request path, so
-		// the answer and its cost are the same for every address.
-		s.emailSignInDelivery.Go(func(job context.Context) { s.deliverTenantEmailSignIn(job, tenantID, email) })
+		// the answer and its cost are the same for every address. A full
+		// queue is backpressure (429), never a silently lost link.
+		if !s.emailSignInDelivery.Go(tenantID, func(job context.Context) { s.deliverTenantEmailSignIn(job, tenantID, email) }) {
+			return nil, domain.ErrRateLimited
+		}
 		return &domain.SendOobTenantResp{Kind: "tikti#SendOobResponse", Email: email, RequestType: reqType, ExpiresIn: 900}, nil
 	}
 
@@ -1911,7 +1922,7 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 // failure ends silently, as the request already had its uniform answer.
 func (s *userService) deliverTenantEmailSignIn(ctx context.Context, tenantID, email string) {
 	u, err := s.repo.FindByEmail(ctx, email)
-	if err != nil || u == nil || u.Status != domain.UserStatusActive || !passwordCredentialEligible(u) {
+	if err != nil || u == nil || u.Status != domain.UserStatusActive || !passwordCredentialEligible(u) || u.PasswordChangeRequired {
 		return
 	}
 	if member, memberErr := s.tenantOOBMember(ctx, u, tenantID); memberErr != nil || !member {
@@ -1944,6 +1955,53 @@ func (s *userService) tenantOOBMember(ctx context.Context, u *domain.User, tenan
 	default:
 		return home, nil
 	}
+}
+
+// Volume of delivered e-mail sign-in requests per caller and per tenant.
+const (
+	oobCallerRequests = 120
+	oobTenantRequests = 600
+	oobVolumeWindow   = 15 * time.Minute
+)
+
+// allowTenantOOBVolume bounds delivered sign-in requests per calling
+// administrator and per tenant, so one tenant cannot crowd the shared
+// delivery queue.
+func (s *userService) allowTenantOOBVolume(ctx context.Context, tenantID string) error {
+	checks := []struct {
+		bucket, subject string
+		limit           int
+	}{{authenticationBucketOOBTenant, tenantID, oobTenantRequests}}
+	if caller := OOBCaller(ctx); caller != "" {
+		checks = append(checks, struct {
+			bucket, subject string
+			limit           int
+		}{authenticationBucketOOBCaller, caller, oobCallerRequests})
+	}
+	for _, check := range checks {
+		allowed, err := s.allowAuthenticationAttempt(ctx, check.bucket, check.subject, check.limit, oobVolumeWindow)
+		if err != nil {
+			return domain.ErrAuthenticationUnavailable
+		}
+		if !allowed {
+			return domain.ErrRateLimited
+		}
+	}
+	return nil
+}
+
+type oobCallerKey struct{}
+
+// WithOOBCaller names the administrator (token subject) calling
+// /v1/tenants/{tenantId}/oob/send, for its per-caller volume limit.
+func WithOOBCaller(ctx context.Context, subject string) context.Context {
+	return context.WithValue(ctx, oobCallerKey{}, strings.TrimSpace(subject))
+}
+
+// OOBCaller returns the administrator subject WithOOBCaller recorded.
+func OOBCaller(ctx context.Context) string {
+	subject, _ := ctx.Value(oobCallerKey{}).(string)
+	return subject
 }
 
 type platformOOBCallerKey struct{}

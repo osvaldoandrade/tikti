@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -115,10 +116,10 @@ type recordingDelivery struct {
 	full  bool
 }
 
-func (d *recordingDelivery) Go(job func(context.Context)) bool {
+func (d *recordingDelivery) Go(tenantID string, job func(context.Context)) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.full {
+	if d.full || tenantID == "" {
 		return false
 	}
 	d.jobs = append(d.jobs, job)
@@ -154,6 +155,11 @@ func TestTenantEmailSignInIsDeliveredInTheBackgroundOnly(t *testing.T) {
 	f.account(t, "u-shared", "shared@acme.example", domain.RoleCompanyEmployee, "acme", "acme", "globex")
 	f.account(t, "u-outside", "outside@globex.example", domain.RoleCompanyEmployee, "globex", "globex")
 
+	// The tenant's volume buckets start on its first request in a window
+	// (one extra PEXPIRE), whatever the address: warm them up first.
+	if _, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "warm-up@acme.example"}); err != nil {
+		t.Fatal(err)
+	}
 	commands := map[string]int{}
 	for _, email := range []string{"local@acme.example", "shared@acme.example", "outside@globex.example", "nobody@acme.example"} {
 		before := f.redis.CommandCount()
@@ -187,14 +193,66 @@ func TestTenantEmailSignInIsDeliveredInTheBackgroundOnly(t *testing.T) {
 	if err != nil || resp.OobCode != "" {
 		t.Fatalf("delivery applies to every caller: %#v %v", resp, err)
 	}
+	// A full queue is backpressure, the same for every address, never a
+	// silently lost link.
 	delivery.full = true
-	if resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "local@acme.example"}); err != nil || resp.OobCode != "" {
-		t.Fatalf("a full queue answers the same way: %#v %v", resp, err)
+	for _, email := range []string{"local@acme.example", "nobody@acme.example"} {
+		if resp, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email + ".x"}); !errors.Is(err, domain.ErrRateLimited) || resp != nil {
+			t.Fatalf("%s: a full queue answers 429: %#v %v", email, resp, err)
+		}
+	}
+}
+
+func TestDeliveredSignInVolumeIsBoundedPerCallerAndTenant(t *testing.T) {
+	limiter := &countingLimiter{}
+	f := newHardeningFixture(t, WithEmailSignInDelivery(&recordingDelivery{}))
+	f.service.authenticationAttempts = limiter
+	caller := WithOOBCaller(f.ctx, "admin-acme")
+	send := func(ctx context.Context, tenant, email string) error {
+		_, err := f.service.SendOobForTenant(ctx, tenant, domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: email})
+		return err
+	}
+	for i := 0; i < oobCallerRequests; i++ {
+		if err := send(caller, "acme", fmt.Sprintf("member-%d@acme.example", i)); err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	if err := send(caller, "acme", "fresh@acme.example"); !errors.Is(err, domain.ErrRateLimited) {
+		t.Fatalf("a caller's volume is bounded whatever the address: %v", err)
+	}
+	other := WithOOBCaller(f.ctx, "admin-acme-2")
+	for i := oobCallerRequests; i < oobTenantRequests; i++ {
+		if err := send(other, "acme", fmt.Sprintf("member-%d@acme.example", i)); err != nil && !errors.Is(err, domain.ErrRateLimited) {
+			t.Fatal(err)
+		}
+	}
+	if err := send(WithOOBCaller(f.ctx, "admin-acme-3"), "acme", "fresh@acme.example"); !errors.Is(err, domain.ErrRateLimited) {
+		t.Fatalf("a tenant's volume is bounded across its callers: %v", err)
+	}
+	if err := send(WithOOBCaller(f.ctx, "admin-globex"), "globex", "fresh@globex.example"); err != nil {
+		t.Fatalf("other tenants are unaffected: %v", err)
+	}
+}
+
+func TestDeliveredSignInSkipsAccountsThatMustChangeTheirPassword(t *testing.T) {
+	delivery := &recordingDelivery{}
+	f := newHardeningFixture(t, WithEmailSignInDelivery(delivery))
+	pending := f.account(t, "u-pending", "pending@acme.example", domain.RoleCompanyEmployee, "acme", "acme")
+	pending.PasswordChangeRequired = true
+	if err := f.users.UpdateUser(f.ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.SendOobForTenant(f.ctx, "acme", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "pending@acme.example"}); err != nil {
+		t.Fatal(err)
+	}
+	delivery.run(f.ctx)
+	if len(delivery.codes) != 0 {
+		t.Fatal("a link that can only fail must not be sent")
 	}
 }
 
 func TestTenantOOBThrottleIsPerTenantAndAddress(t *testing.T) {
-	limiter := &countingLimiter{limit: 1}
+	limiter := &countingLimiter{limits: map[string]int{authenticationBucketOOBEmail: 1}}
 	f := newHardeningFixture(t, WithEmailSignInDelivery(&recordingDelivery{}))
 	f.service.authenticationAttempts = limiter
 	f.account(t, "u-shared", "shared@acme.example", domain.RoleCompanyEmployee, "acme", "acme", "globex")
@@ -213,20 +271,25 @@ func TestTenantOOBThrottleIsPerTenantAndAddress(t *testing.T) {
 	}
 }
 
+// countingLimiter enforces the limit the service asks for, or an override
+// per bucket.
 type countingLimiter struct {
 	mu     sync.Mutex
-	limit  int
+	limits map[string]int
 	counts map[string]int
 }
 
-func (l *countingLimiter) AllowAuthenticationAttempt(_ context.Context, bucket, subject string, _ int, _ time.Duration) (bool, error) {
+func (l *countingLimiter) AllowAuthenticationAttempt(_ context.Context, bucket, subject string, limit int, _ time.Duration) (bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.counts == nil {
 		l.counts = map[string]int{}
 	}
+	if override, ok := l.limits[bucket]; ok {
+		limit = override
+	}
 	l.counts[bucket+"\x00"+subject]++
-	return l.counts[bucket+"\x00"+subject] <= l.limit, nil
+	return l.counts[bucket+"\x00"+subject] <= limit, nil
 }
 
 type recordingGate struct {
@@ -313,9 +376,9 @@ func TestSelfServiceChangesRequireTheCurrentPassword(t *testing.T) {
 		req  domain.UpdateReq
 		want error
 	}{
-		{"e-mail without current password", domain.UpdateReq{IdToken: session.IdToken, Email: "mallory@evil.example"}, domain.ErrReauthenticationRequired},
+		{"e-mail without current password", domain.UpdateReq{IdToken: session.IdToken, Email: "alice.other@acme.example"}, domain.ErrReauthenticationRequired},
 		{"password without current password", domain.UpdateReq{IdToken: session.IdToken, Password: "brand new pass phrase"}, domain.ErrReauthenticationRequired},
-		{"e-mail with a wrong password", domain.UpdateReq{IdToken: session.IdToken, Email: "mallory@evil.example", CurrentPassword: "guess"}, domain.ErrReauthenticationFailed},
+		{"e-mail with a wrong password", domain.UpdateReq{IdToken: session.IdToken, Email: "alice.other@acme.example", CurrentPassword: "guess"}, domain.ErrReauthenticationFailed},
 		// The password policy compares with the current hash: it must not
 		// answer before the step-up, or it would confirm a guessed password.
 		{"current password reused, wrong step-up", domain.UpdateReq{IdToken: session.IdToken, Password: hardeningPassword, CurrentPassword: "guess"}, domain.ErrReauthenticationFailed},
@@ -406,7 +469,7 @@ func (l denyingLimiter) AllowAuthenticationAttempt(_ context.Context, bucket, _ 
 	return bucket != l.bucket, nil
 }
 
-func TestSelfServiceStepUpIsThrottledLikeSignIn(t *testing.T) {
+func TestSelfServiceStepUpIsThrottledPerAccount(t *testing.T) {
 	guard := &countingGuard{}
 	f := newHardeningFixture(t, WithCredentialGuard(guard))
 	f.account(t, "u-alice", "alice@acme.example", domain.RoleCompanyEmployee, "acme", "acme")
@@ -416,15 +479,25 @@ func TestSelfServiceStepUpIsThrottledLikeSignIn(t *testing.T) {
 	if guard.failures != 1 {
 		t.Fatalf("a wrong current password must count toward the sign-in lockout: %d", guard.failures)
 	}
+
+	// Strangers who know the address can fill its sign-in lockout and
+	// e-mail bucket; the owner holding a session must still rotate a leaked
+	// password.
 	guard.locked = true
-	if _, err := f.service.UpdateUser(f.ctx, domain.UpdateReq{IdToken: session.IdToken, Password: "brand new pass phrase", CurrentPassword: hardeningPassword}); !errors.Is(err, domain.ErrRateLimited) {
-		t.Fatalf("a locked account must refuse the step-up even with the right password: %v", err)
+	f.service.authenticationAttempts = denyingLimiter{bucket: authenticationBucketPasswordEmail}
+	if _, err := f.service.UpdateUser(f.ctx, domain.UpdateReq{IdToken: session.IdToken, Password: "brand new pass phrase", CurrentPassword: hardeningPassword}); err != nil {
+		t.Fatalf("the owner's step-up must not depend on buckets strangers can fill: %v", err)
 	}
 	guard.locked = false
+	f.service.authenticationAttempts = nil
 
-	f.service.authenticationAttempts = denyingLimiter{bucket: authenticationBucketPasswordEmail}
-	if err := f.service.DeleteUser(f.ctx, domain.DeleteReq{IdToken: session.IdToken, CurrentPassword: hardeningPassword}); !errors.Is(err, domain.ErrRateLimited) {
-		t.Fatalf("the per-address password throttle must cover the step-up: %v", err)
+	fresh := f.signIn(t, "alice@acme.example", "brand new pass phrase")
+	fromClient := WithAuthenticationClientIP(f.ctx, "203.0.113.7")
+	for _, bucket := range []string{authenticationBucketStepUpUser, authenticationBucketStepUpUserHour, authenticationBucketPasswordIP} {
+		f.service.authenticationAttempts = denyingLimiter{bucket: bucket}
+		if err := f.service.DeleteUser(fromClient, domain.DeleteReq{IdToken: fresh.IdToken, CurrentPassword: "brand new pass phrase"}); !errors.Is(err, domain.ErrRateLimited) {
+			t.Fatalf("%s must throttle the step-up: %v", bucket, err)
+		}
 	}
 }
 
