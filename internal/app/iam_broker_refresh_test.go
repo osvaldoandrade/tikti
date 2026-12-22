@@ -119,3 +119,22 @@ func TestRefreshSuccessorKeysFollowTheKeyRotation(t *testing.T) {
 		t.Fatal("successor keys are derived, never the secrets themselves")
 	}
 }
+
+// A previous jwtSecret stops deriving successors at its notAfter, while the
+// process keeps running.
+func TestRefreshSuccessorKeysDropAPreviousSecretAtItsNotAfter(t *testing.T) {
+	keyPEM, _ := testRSAKeyPEM(t)
+	active, previous := strings.Repeat("a", 32), strings.Repeat("p", 32)
+	cfg := &config.Config{JwtSecret: active, JwksPrivateKey: keyPEM, JwksKeyID: "k1", IssuerBaseURL: "https://issuer.example"}
+	cfg.IAM.KeyRotation = config.KeyRotationConfig{Enabled: true, PreviousJWTSecrets: []config.PreviousSecretConfig{{Secret: previous, NotAfter: time.Now().Add(300 * time.Millisecond)}}}
+	if err := cfg.ValidateIAM(); err != nil {
+		t.Fatal(err)
+	}
+	if keys := refreshSuccessorKeys(cfg); len(keys) != 2 {
+		t.Fatalf("before notAfter both secrets derive: %d", len(keys))
+	}
+	time.Sleep(400 * time.Millisecond)
+	if keys := refreshSuccessorKeys(cfg); len(keys) != 1 || string(keys[0]) != string(refreshSuccessorKey(active)) {
+		t.Fatalf("after notAfter only the active secret derives: %d", len(keys))
+	}
+}

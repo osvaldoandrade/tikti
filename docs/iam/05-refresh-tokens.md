@@ -121,9 +121,11 @@ Bound tokens use the `rtb_` prefix and bound families their own key space
 an invalid grant. The public revoke endpoint ignores bound tokens. A repeat of
 the previous token re-reads the family after the exchange: a revocation meanwhile
 is an invalid grant, a later rotation a `409`. Successor keys come from the
-active jwtSecret and from each previous secret the key rotation still accepts,
-so a retry served by a replica on the other secret recovers; a family whose
-current secret a retired key derived ends at its next use.
+active jwtSecret and from each previous secret the key rotation still accepts
+(read on every refresh, so a secret stops counting at its `notAfter`), and a
+retry served by a replica on the other secret recovers; a family whose current
+secret a retired or unknown key derived ends at its next use. Rotate the
+jwtSecret in two phases (ADR-0005) so no replica meets a key it does not know.
 
 ## 8. Test plan
 

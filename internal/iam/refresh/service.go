@@ -44,9 +44,9 @@ type Service struct {
 	policy   Policy
 	now      func() time.Time
 	random   io.Reader
-	// successorKeys, when set, derive the successor of a bound family from
+	// successorKeys, when set, yields the keys that derive the successor of a bound family from
 	// the secret it replaces (HMAC), which makes replays answerable.
-	successorKeys [][]byte
+	successorKeys func() [][]byte
 }
 
 // Option customizes a Service.
@@ -68,14 +68,32 @@ func WithSuccessorKey(key []byte) Option {
 // rotation), so a lost-response retry that lands on another key is not
 // mistaken for reuse. Empty keys are ignored.
 func WithSuccessorKeys(keys ...[]byte) Option {
-	return func(s *Service) {
-		s.successorKeys = nil
-		for _, key := range keys {
-			if len(key) > 0 {
-				s.successorKeys = append(s.successorKeys, append([]byte(nil), key...))
-			}
+	fixed := make([][]byte, 0, len(keys))
+	for _, key := range keys {
+		fixed = append(fixed, append([]byte(nil), key...))
+	}
+	return WithSuccessorKeySource(func() [][]byte { return fixed })
+}
+
+// WithSuccessorKeySource reads the successor keys on every operation, active
+// first, so a jwtSecret the key rotation retires at its notAfter stops being
+// known at once, without a restart. Empty keys are ignored.
+func WithSuccessorKeySource(source func() [][]byte) Option {
+	return func(s *Service) { s.successorKeys = source }
+}
+
+// keys snapshots the successor keys for one operation.
+func (s *Service) keys() [][]byte {
+	if s.successorKeys == nil {
+		return nil
+	}
+	var out [][]byte
+	for _, key := range s.successorKeys() {
+		if len(key) > 0 {
+			out = append(out, key)
 		}
 	}
+	return out
 }
 
 // NewService wires the use cases. sessions may be bound later with
@@ -162,6 +180,7 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 	if !ok || bound != (binding != "") {
 		return nil, ErrInvalidGrant
 	}
+	keys := s.keys()
 	family, err := s.store.Get(ctx, familyID, bound)
 	if errors.Is(err, ErrInvalidGrant) {
 		return nil, ErrInvalidGrant
@@ -173,7 +192,7 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		return nil, ErrInvalidGrant
 	}
 	now := s.now().UTC()
-	if !family.Live(now) || !s.knownSuccessorKey(family) {
+	if !family.Live(now) || !knownSuccessorKey(family, keys) {
 		// A retired successor key ends the chains it derived.
 		_ = s.store.Delete(ctx, family)
 		return nil, ErrInvalidGrant
@@ -181,7 +200,7 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 	presented := hashSecret(secret)
 	replay, replayed := false, ""
 	if !equal(presented, family.CurrentHash) {
-		if next, ok := s.replayable(family, secret, presented, now); ok {
+		if next, ok := s.replayable(family, secret, presented, now, keys); ok {
 			replay, replayed = true, next
 		}
 		switch {
@@ -234,13 +253,13 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		_ = s.audit.Record(ctx, audit.Event{Time: now, Action: "refresh.replay", Outcome: audit.OutcomeSuccess, Actor: family.UserID, Target: family.ID})
 		return session, nil
 	}
-	nextSecret, err := s.nextSecret(family, secret)
+	nextSecret, err := s.nextSecret(family, secret, keys)
 	if err != nil {
 		return nil, ErrUnavailable
 	}
 	family.PreviousHash, family.CurrentHash = family.CurrentHash, hashSecret(nextSecret)
-	if s.derives(family) {
-		family.SuccessorKey = keyFingerprint(s.successorKeys[0])
+	if derives(family, keys) {
+		family.SuccessorKey = keyFingerprint(keys[0])
 	}
 	family.Generation++
 	family.RotatedAt = now
@@ -249,7 +268,7 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 		if errors.Is(err, ErrConflict) {
 			// A parallel refresh of the same token won. A derived successor is
 			// the one it stored, so this caller can receive it as well.
-			if winner, stored, ok := s.sameSuccessor(ctx, family.ID, family.Generation-1, presented, secret); ok {
+			if winner, stored, ok := s.sameSuccessor(ctx, family.ID, family.Generation-1, presented, secret, keys); ok {
 				session.RefreshToken = formatToken(family.ID, stored, true)
 				session.RefreshExpiresIn = int(winner.IdleExpiry.Sub(now) / time.Second)
 				return session, nil
@@ -264,9 +283,9 @@ func (s *Service) rotate(ctx context.Context, binding, token string, mint Mint) 
 	return session, nil
 }
 
-// derives reports whether the family's successors come from successorKeys.
-func (s *Service) derives(family *Family) bool {
-	return family.Binding != "" && len(s.successorKeys) > 0
+// derives reports whether the family's successors come from keys.
+func derives(family *Family, keys [][]byte) bool {
+	return family.Binding != "" && len(keys) > 0
 }
 
 // successor derives with key the secret that replaces secret at generation.
@@ -277,9 +296,9 @@ func successor(key []byte, familyID string, generation int, secret string) strin
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func (s *Service) nextSecret(family *Family, secret string) (string, error) {
-	if s.derives(family) {
-		return successor(s.successorKeys[0], family.ID, family.Generation, secret), nil
+func (s *Service) nextSecret(family *Family, secret string, keys [][]byte) (string, error) {
+	if derives(family, keys) {
+		return successor(keys[0], family.ID, family.Generation, secret), nil
 	}
 	return randomString(s.random, secretBytes)
 }
@@ -293,11 +312,11 @@ func keyFingerprint(key []byte) string {
 // knownSuccessorKey reports whether the key that derived the family's current
 // secret is still known; a random secret (generation one, interactive
 // families) needs none.
-func (s *Service) knownSuccessorKey(family *Family) bool {
+func knownSuccessorKey(family *Family, keys [][]byte) bool {
 	if family.SuccessorKey == "" {
 		return true
 	}
-	for _, key := range s.successorKeys {
+	for _, key := range keys {
 		if keyFingerprint(key) == family.SuccessorKey {
 			return true
 		}
@@ -307,8 +326,8 @@ func (s *Service) knownSuccessorKey(family *Family) bool {
 
 // storedSuccessor returns the successor of secret at generation that any
 // known key derives and whose hash is stored, if one does.
-func (s *Service) storedSuccessor(familyID string, generation int, secret string, stored []byte) (string, bool) {
-	for _, key := range s.successorKeys {
+func storedSuccessor(familyID string, generation int, secret string, stored []byte, keys [][]byte) (string, bool) {
+	for _, key := range keys {
 		if candidate := successor(key, familyID, generation, secret); equal(hashSecret(candidate), stored) {
 			return candidate, true
 		}
@@ -319,23 +338,23 @@ func (s *Service) storedSuccessor(familyID string, generation int, secret string
 // replayable accepts the previous token of a derived family once more,
 // within boundReplayGrace, when the stored successor is one it derives, and
 // returns that successor.
-func (s *Service) replayable(family *Family, secret string, presented []byte, now time.Time) (string, bool) {
-	if !s.derives(family) || family.Generation <= 1 || !equal(presented, family.PreviousHash) ||
+func (s *Service) replayable(family *Family, secret string, presented []byte, now time.Time, keys [][]byte) (string, bool) {
+	if !derives(family, keys) || family.Generation <= 1 || !equal(presented, family.PreviousHash) ||
 		now.Sub(family.RotatedAt) > boundReplayGrace {
 		return "", false
 	}
-	return s.storedSuccessor(family.ID, family.Generation-1, secret, family.CurrentHash)
+	return storedSuccessor(family.ID, family.Generation-1, secret, family.CurrentHash, keys)
 }
 
 // sameSuccessor reports whether the stored family rotated presented, at
 // generation, into a successor of secret that a known key derives, as a
 // parallel refresh of a derived family does, and returns it.
-func (s *Service) sameSuccessor(ctx context.Context, familyID string, generation int, presented []byte, secret string) (*Family, string, bool) {
+func (s *Service) sameSuccessor(ctx context.Context, familyID string, generation int, presented []byte, secret string, keys [][]byte) (*Family, string, bool) {
 	winner, err := s.store.Get(ctx, familyID, true)
 	if err != nil || winner.Generation != generation+1 || !equal(winner.PreviousHash, presented) {
 		return nil, "", false
 	}
-	stored, ok := s.storedSuccessor(familyID, generation, secret, winner.CurrentHash)
+	stored, ok := storedSuccessor(familyID, generation, secret, winner.CurrentHash, keys)
 	if !ok {
 		return nil, "", false
 	}

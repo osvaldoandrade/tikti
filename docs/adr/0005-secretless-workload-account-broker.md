@@ -189,11 +189,14 @@ Robustness rules, from an independent review of this change:
   bound family. A repeat of the previous token re-reads the family after the
   exchange and is refused when a revocation or a later rotation landed
   meanwhile. Successors are recognized under every jwtSecret the key rotation
-  still accepts (`iam.keyRotation.previousJwtSecrets`), so a retry served by a
-  replica on the other secret during a rotation recovers. Rotate in two
-  phases (first list the next secret as a previous one everywhere, then make
-  it active) so that every replica knows both secrets before any derives
-  with the new one.
+  still accepts (`iam.keyRotation.previousJwtSecrets`), read on every refresh
+  so a secret stops counting at its `notAfter` without a restart; a retry
+  served by a replica on the other secret during a rotation recovers. Rotate
+  in two phases (first list the next secret as a previous one everywhere,
+  then make it active) so that every replica knows both secrets before any
+  derives with the new one. Without the two phases, a refresh served by a
+  replica that does not know the new secret yet ends the family: the user
+  signs in again.
 - Known limitation: with `iam.sessions.enabled`, the family's Tikti session
   is extended only to the idToken lifetime on each refresh, so the idle limit
   becomes one hour instead of `idleTimeoutHours`. Production runs without

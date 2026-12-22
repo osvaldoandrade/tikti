@@ -90,13 +90,14 @@ func newRefreshService(cfg *config.Config, client redis.UniversalClient, session
 	return refresh.NewService(refresh.NewRedisStore(client), revoker, sink, refresh.Policy{
 		AbsoluteLifetime: time.Duration(cfg.IAM.RefreshTokens.AbsoluteLifetimeHours) * time.Hour,
 		IdleTimeout:      time.Duration(cfg.IAM.RefreshTokens.IdleTimeoutHours) * time.Hour,
-	}, refresh.WithSuccessorKeys(refreshSuccessorKeys(cfg)...))
+	}, refresh.WithSuccessorKeySource(func() [][]byte { return refreshSuccessorKeys(cfg) }))
 }
 
 // refreshSuccessorKeys derives the bound-family successor keys: from the
 // active jwtSecret first, then from each previous one still accepted by the
 // key rotation (docs/iam/01), so a retry served by a replica on the other
-// secret during a rotation is recognized.
+// secret during a rotation is recognized. It is read on every refresh, so a
+// previous secret stops counting at its notAfter.
 func refreshSuccessorKeys(cfg *config.Config) [][]byte {
 	secrets := [][]byte{[]byte(cfg.JwtSecret)}
 	if ring, err := keyring.ForConfig(cfg); err == nil && ring != nil {

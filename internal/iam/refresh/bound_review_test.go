@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -243,5 +244,42 @@ func TestBoundTokensAreDistinctFromInteractiveOnes(t *testing.T) {
 	}
 	if _, err := f.svc.Refresh(ctx, interactive); err != nil {
 		t.Fatalf("and the interactive one: %v", err)
+	}
+}
+
+func TestRetiringAKeyAtRuntimeEndsItsChainsWithoutARestart(t *testing.T) {
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	now := time.Now()
+	leaked, fresh := []byte("leaked-jwt-secret-derived-key-32b"), []byte("fresh-jwt-secret-derived-key-32by")
+	var mu sync.Mutex
+	current := [][]byte{leaked}
+	svc, err := NewService(NewRedisStore(client), &fakeRevoker{}, nil, Policy{AbsoluteLifetime: 30 * 24 * time.Hour, IdleTimeout: 7 * 24 * time.Hour},
+		WithClock(func() time.Time { return now }),
+		WithSuccessorKeySource(func() [][]byte {
+			mu.Lock()
+			defer mu.Unlock()
+			return current
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.BindSessionIssuer(&fakeIssuer{})
+	ctx := context.Background()
+	first, _, _ := svc.IssueBoundFamily(ctx, reviewBinding, "alice", 0, nil, "")
+	now = now.Add(time.Minute)
+	derived, err := svc.RefreshBound(ctx, reviewBinding, first, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The key rotation retires the leaked secret at its notAfter; the same
+	// running service must stop knowing it.
+	mu.Lock()
+	current = [][]byte{fresh}
+	mu.Unlock()
+	now = now.Add(time.Minute)
+	if _, err := svc.RefreshBound(ctx, reviewBinding, derived.RefreshToken, nil); !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("a chain derived with a key retired at runtime must end: %v", err)
 	}
 }
