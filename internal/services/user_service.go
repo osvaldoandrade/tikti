@@ -59,12 +59,20 @@ func WithKeyring(keyring TokenKeyring) UserServiceOption {
 	return func(s *userService) { s.keyring = keyring }
 }
 
-// MFAGate decides, after a verified password, whether a second factor or a
-// forced enrolment must happen before a session is issued (docs/iam/02).
-// It returns nil when the session may be issued immediately.
+// MFAGate decides, after a verified first factor, whether a second factor
+// or a forced enrolment must happen before a session is issued
+// (docs/iam/02). It returns nil when the session may be issued immediately.
 type MFAGate interface {
 	BeginSignIn(ctx context.Context, user *domain.User) (*domain.MFAChallengeError, error)
+	// BeginSignInAfter is BeginSignIn after a first factor other than the
+	// password; firstFactor replaces "pwd" in the amr of the session that
+	// completes the challenge.
+	BeginSignInAfter(ctx context.Context, user *domain.User, firstFactor []string) (*domain.MFAChallengeError, error)
 }
+
+// emailSignInFactor is the amr recorded for an e-mail sign-in code when a
+// second factor completes the session.
+const emailSignInFactor = "email"
 
 // WithMFAGate enables the multi-factor step of password sign-in.
 func WithMFAGate(gate MFAGate) UserServiceOption {
@@ -80,6 +88,37 @@ type EmailChangeObserver interface {
 // WithEmailChangeObserver registers the observer of e-mail changes.
 func WithEmailChangeObserver(observer EmailChangeObserver) UserServiceOption {
 	return func(s *userService) { s.emailObserver = observer }
+}
+
+// EmailSignInDelivery sends e-mail sign-in codes to the account's own
+// address (iam.emailSignIn.deliver), so the caller of
+// /v1/tenants/{tenantId}/oob/send never holds the code.
+type EmailSignInDelivery interface {
+	// Go runs job, on behalf of tenantID, off the request path without
+	// blocking; false when it cannot be queued (the shared queue, or the
+	// tenant's share of it, is full).
+	Go(tenantID string, job func(ctx context.Context)) bool
+	// DeliverEmailSignIn publishes the sign-in link; it runs inside a job.
+	DeliverEmailSignIn(ctx context.Context, tenantID string, user *domain.User, code string, expiresAt time.Time) error
+}
+
+// WithEmailSignInDelivery makes Tikti deliver e-mail sign-in codes itself.
+func WithEmailSignInDelivery(delivery EmailSignInDelivery) UserServiceOption {
+	return func(s *userService) { s.emailSignInDelivery = delivery }
+}
+
+// AccountChangeNotifier tells the owner of an account about a self-service
+// change of its password or e-mail. Implementations must not block.
+type AccountChangeNotifier interface {
+	NotifyPasswordChanged(ctx context.Context, user *domain.User)
+	// NotifyEmailChanged writes to previousEmail, the address the account
+	// no longer uses.
+	NotifyEmailChanged(ctx context.Context, user *domain.User, previousEmail string)
+}
+
+// WithAccountChangeNotifier registers the notifier of self-service changes.
+func WithAccountChangeNotifier(notifier AccountChangeNotifier) UserServiceOption {
+	return func(s *userService) { s.accountChanges = notifier }
 }
 
 // SessionStart describes a session created at idToken issuance.
@@ -139,6 +178,8 @@ type userService struct {
 	keyring                           TokenKeyring
 	mfaGate                           MFAGate
 	emailObserver                     EmailChangeObserver
+	emailSignInDelivery               EmailSignInDelivery
+	accountChanges                    AccountChangeNotifier
 	sessions                          SessionRegistry
 	requireSessionID                  bool
 	refresh                           RefreshTokenIssuer
@@ -447,6 +488,17 @@ func (s *userService) SignInWithOobCode(ctx context.Context, req domain.SignInWi
 	}
 	if u.PasswordChangeRequired {
 		return nil, domain.ErrPasswordChangeRequired
+	}
+	if s.mfaGate != nil {
+		// The code proves control of the mailbox, one factor: an account
+		// with a second factor, or one that must enrol, completes it first.
+		challenge, gateErr := s.mfaGate.BeginSignInAfter(ctx, u, []string{emailSignInFactor})
+		if gateErr != nil {
+			return nil, domain.ErrAuthenticationUnavailable
+		}
+		if challenge != nil {
+			return nil, challenge
+		}
 	}
 
 	signed, expiresIn, tokenErr := s.issueIDToken(u, nil)
@@ -1629,14 +1681,33 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 		return nil, err
 	}
 	previousEmail := u.Email
-	if req.Email != "" {
-		u.Email = req.Email
+	newEmail := ""
+	if strings.TrimSpace(req.Email) != "" {
+		if newEmail = normalizeIdentityEmail(req.Email); newEmail == "" {
+			return nil, domain.ErrInvalidArgument
+		}
+		if newEmail == normalizeIdentityEmail(previousEmail) {
+			newEmail = ""
+		}
 	}
-	previousHash := ""
-	if req.Password != "" {
+	if newEmail != "" || req.Password != "" {
+		// Accounts without a Tikti password (federated principals) keep the
+		// address and credentials their identity provider asserts.
 		if !passwordCredentialEligible(u) {
 			return nil, domain.ErrInvalidArgument
 		}
+		// A bearer idToken alone does not change the credentials, nor the
+		// address that signs in and recovers the account. The step-up runs
+		// before the password policy, which compares with the current hash.
+		if err := s.reauthenticateAccountChange(ctx, u, req.CurrentPassword); err != nil {
+			return nil, err
+		}
+	}
+	if newEmail != "" {
+		u.Email = newEmail
+	}
+	previousHash := ""
+	if req.Password != "" {
 		if err := checkNewPasswordShape(req.Password); err != nil {
 			return nil, err
 		}
@@ -1651,6 +1722,10 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 		u.Password = string(hash)
 		u.PasswordChangeRequired = false
 		u.TokenVersion++
+	} else if newEmail != "" {
+		// Tokens, sessions, refresh families and pending codes issued under
+		// the previous address end with it.
+		u.TokenVersion++
 	}
 	if e2 := s.repo.UpdateUser(ctx, u); e2 != nil {
 		return nil, e2
@@ -1660,6 +1735,14 @@ func (s *userService) UpdateUser(ctx context.Context, req domain.UpdateReq) (*do
 	}
 	if u.Email != previousEmail && s.emailObserver != nil {
 		s.emailObserver.EmailChanged(ctx, u.Id)
+	}
+	if s.accountChanges != nil {
+		if newEmail != "" {
+			s.accountChanges.NotifyEmailChanged(context.WithoutCancel(ctx), u, previousEmail)
+		}
+		if previousHash != "" {
+			s.accountChanges.NotifyPasswordChanged(context.WithoutCancel(ctx), u)
+		}
 	}
 	return &domain.UpdateResp{
 		LocalId: u.Id,
@@ -1678,6 +1761,9 @@ func (s *userService) DeleteUser(ctx context.Context, req domain.DeleteReq) erro
 	// safer than deleting an unrelated global user with the same address.
 	if u.AuthSource == domain.AuthSourceSAML {
 		return domain.ErrInvalidArgument
+	}
+	if err := s.reauthenticateAccountChange(ctx, u, req.CurrentPassword); err != nil {
+		return err
 	}
 	return s.repo.DeleteByEmail(ctx, u.Email)
 }
@@ -1744,13 +1830,38 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	if email == "" {
 		return nil, domain.ErrInvalidArgument
 	}
+	// A code is a credential for the account. Only Tikti's own delivery to
+	// the account's address, or a provenance-bound platform operator, may
+	// receive one; a tenant administrator never does.
+	delivered := reqType == "EMAIL_SIGNIN" && s.emailSignInDelivery != nil
+	if !delivered && !PlatformOOBCaller(ctx) {
+		return nil, domain.ErrOOBCodeWithheld
+	}
+	if delivered {
+		// Volume limits per caller and per tenant come first and do not
+		// depend on the address, so they open no oracle.
+		if err := s.allowTenantOOBVolume(ctx, tenantID); err != nil {
+			return nil, err
+		}
+	}
+	// Per tenant and address: one tenant cannot spend another tenant's
+	// budget for the same account.
 	limit := s.authenticationRateLimits.OOB
-	allowed, limitErr := s.allowAuthenticationAttempt(ctx, authenticationBucketOOBEmail, email, limit.Requests, time.Duration(limit.WindowSeconds)*time.Second)
+	allowed, limitErr := s.allowAuthenticationAttempt(ctx, authenticationBucketOOBEmail, tenantID+"|"+email, limit.Requests, time.Duration(limit.WindowSeconds)*time.Second)
 	if limitErr != nil {
 		return nil, domain.ErrAuthenticationUnavailable
 	}
 	if !allowed {
 		return nil, domain.ErrRateLimited
+	}
+	if delivered {
+		// The lookup, the code and the message run off the request path, so
+		// the answer and its cost are the same for every address. A full
+		// queue is backpressure (429), never a silently lost link.
+		if !s.emailSignInDelivery.Go(tenantID, func(job context.Context) { s.deliverTenantEmailSignIn(job, tenantID, email) }) {
+			return nil, domain.ErrRateLimited
+		}
+		return &domain.SendOobTenantResp{Kind: "tikti#SendOobResponse", Email: email, RequestType: reqType, ExpiresIn: 900}, nil
 	}
 
 	u, e := s.repo.FindByEmail(ctx, email)
@@ -1793,29 +1904,11 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 	// authorized by canonical effective access or the user's exact legacy
 	// company. The latter remains a read-only migration fallback.
 	// This check deliberately happens before the OOB code is generated or saved.
-	if s.directoryAccess != nil {
-		roles, _, accessErr := s.directoryAccess.GetEffectiveTenantRoles(ctx, u.Id, tenantID)
-		if accessErr != nil {
-			return nil, accessErr
-		}
-		if len(roles) == 0 && (u.CompanyId == nil || *u.CompanyId != tenantID) {
-			if reqType == "EMAIL_SIGNIN" {
-				return antiEnumerationResponse()
-			}
-			return nil, domain.ErrInvalidTenant
-		}
-	} else if s.membershipRepo != nil {
-		membership, err := s.membershipRepo.Get(ctx, tenantID, u.Id)
-		if err != nil {
-			return nil, err
-		}
-		if membership == nil && (u.CompanyId == nil || *u.CompanyId != tenantID) {
-			if reqType == "EMAIL_SIGNIN" {
-				return antiEnumerationResponse()
-			}
-			return nil, domain.ErrInvalidTenant
-		}
-	} else if u.CompanyId == nil || *u.CompanyId != tenantID {
+	member, memberErr := s.tenantOOBMember(ctx, u, tenantID)
+	if memberErr != nil {
+		return nil, memberErr
+	}
+	if !member {
 		if reqType == "EMAIL_SIGNIN" {
 			return antiEnumerationResponse()
 		}
@@ -1834,6 +1927,115 @@ func (s *userService) SendOobForTenant(ctx context.Context, tenantID string, req
 		ExpiresIn:   900,
 		OobCode:     code,
 	}, nil
+}
+
+// deliverTenantEmailSignIn issues an e-mail sign-in code and sends it to
+// the account's own address when the address is an active password account
+// with access to tenantID. It runs in the background: every refusal and
+// failure ends silently, as the request already had its uniform answer.
+func (s *userService) deliverTenantEmailSignIn(ctx context.Context, tenantID, email string) {
+	u, err := s.repo.FindByEmail(ctx, email)
+	if err != nil || u == nil || u.Status != domain.UserStatusActive || !passwordCredentialEligible(u) || u.PasswordChangeRequired {
+		return
+	}
+	if member, memberErr := s.tenantOOBMember(ctx, u, tenantID); memberErr != nil || !member {
+		return
+	}
+	code := uuid.NewString()
+	if s.saveAccountOOB(ctx, code, u, "EMAIL_SIGNIN") != nil {
+		return
+	}
+	_ = s.emailSignInDelivery.DeliverEmailSignIn(ctx, tenantID, u, code, time.Now().Add(accountCodeTTL))
+}
+
+// tenantOOBMember reports whether u has access to tenantID: canonical
+// effective access, a legacy membership, or its exact legacy company.
+func (s *userService) tenantOOBMember(ctx context.Context, u *domain.User, tenantID string) (bool, error) {
+	home := u.CompanyId != nil && *u.CompanyId == tenantID
+	switch {
+	case s.directoryAccess != nil:
+		roles, _, err := s.directoryAccess.GetEffectiveTenantRoles(ctx, u.Id, tenantID)
+		if err != nil {
+			return false, err
+		}
+		return len(roles) > 0 || home, nil
+	case s.membershipRepo != nil:
+		membership, err := s.membershipRepo.Get(ctx, tenantID, u.Id)
+		if err != nil {
+			return false, err
+		}
+		return membership != nil || home, nil
+	default:
+		return home, nil
+	}
+}
+
+// Volume of delivered e-mail sign-in requests per caller and per tenant.
+const (
+	oobCallerRequests = 120
+	oobTenantRequests = 600
+	oobVolumeWindow   = 15 * time.Minute
+)
+
+// allowTenantOOBVolume bounds delivered sign-in requests per calling
+// administrator and per tenant, so one tenant cannot crowd the shared
+// delivery queue.
+func (s *userService) allowTenantOOBVolume(ctx context.Context, tenantID string) error {
+	// The caller's own budget comes first: requests it is refused never
+	// reach, so never spend, the budget its tenant shares with other callers.
+	var checks []struct {
+		bucket, subject string
+		limit           int
+	}
+	if caller := OOBCaller(ctx); caller != "" {
+		checks = append(checks, struct {
+			bucket, subject string
+			limit           int
+		}{authenticationBucketOOBCaller, caller, oobCallerRequests})
+	}
+	checks = append(checks, struct {
+		bucket, subject string
+		limit           int
+	}{authenticationBucketOOBTenant, tenantID, oobTenantRequests})
+	for _, check := range checks {
+		allowed, err := s.allowAuthenticationAttempt(ctx, check.bucket, check.subject, check.limit, oobVolumeWindow)
+		if err != nil {
+			return domain.ErrAuthenticationUnavailable
+		}
+		if !allowed {
+			return domain.ErrRateLimited
+		}
+	}
+	return nil
+}
+
+type oobCallerKey struct{}
+
+// WithOOBCaller names the administrator (token subject) calling
+// /v1/tenants/{tenantId}/oob/send, for its per-caller volume limit.
+func WithOOBCaller(ctx context.Context, subject string) context.Context {
+	return context.WithValue(ctx, oobCallerKey{}, strings.TrimSpace(subject))
+}
+
+// OOBCaller returns the administrator subject WithOOBCaller recorded.
+func OOBCaller(ctx context.Context) string {
+	subject, _ := ctx.Value(oobCallerKey{}).(string)
+	return subject
+}
+
+type platformOOBCallerKey struct{}
+
+// WithPlatformOOBCaller marks a /v1/tenants/{tenantId}/oob/send request made
+// by a provenance-bound platform operator, the only caller that may still
+// receive a code (compatibility contract of the orchestrator).
+func WithPlatformOOBCaller(ctx context.Context) context.Context {
+	return context.WithValue(ctx, platformOOBCallerKey{}, true)
+}
+
+// PlatformOOBCaller reports whether ctx carries that mark.
+func PlatformOOBCaller(ctx context.Context) bool {
+	marked, _ := ctx.Value(platformOOBCallerKey{}).(bool)
+	return marked
 }
 
 // ResetPassword updates only the immutable account generation bound to the OOB credential.

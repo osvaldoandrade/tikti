@@ -131,10 +131,25 @@ to loopback or an in-cluster `*.svc` name. Reset codes have their own type
 (`ACCOUNT_RECOVERY`): a `PASSWORD_RESET` code returned by the orchestrator route
 below can never reset a password through the recovery routes.
 
-Without those flags the previous contract applies: a trusted server-side
-workflow calls `POST /v1/tenants/{tenantId}/oob/send`, supplies the API key in
-`X-API-Key` and a strict RS256 Bearer carrying `code-admin:identity:write` with
-signed `tid` equal to the route tenant (or provenance-bound platform-admin
-authority), observes `X-Tikti-OOB-Delivery: external-required`, and then calls
-the Notifications Service with the returned code. The code-bearing response is
+Self-service changes through `/v1/accounts/update` also publish, when the
+notifier is configured: `identity.password_changed` to the account and
+`identity.email_changed` to the previous address (no link).
+
+With `iam.emailSignIn.deliver` (and `iam.emailSignIn.signInUrl`), e-mail
+sign-in codes from `/v1/tenants/{tenantId}/oob/send` are delivered the same
+way, as `identity.email_signin.requested` events to the account's own address,
+and the route answers `202` without `oobCode`. The lookup, the code and the
+publication run in the background on a bounded queue of their own (four
+workers, 256 jobs, at most 16 pending per tenant). When the queue or the
+tenant's share is full the route answers `429`, whatever the address. The
+"was this you?" warnings (`identity.email_changed`, `identity.password_changed`)
+use a separate queue, so sign-in traffic cannot delay them; a dropped warning
+is logged by type only.
+
+Without delivery, tenant administrators receive no code (`403
+OOB_DELIVERY_REQUIRED`). Only a trusted server-side workflow with
+provenance-bound platform-admin authority keeps the previous contract: it calls
+`POST /v1/tenants/{tenantId}/oob/send` with the API key in `X-API-Key` and a
+strict RS256 Bearer, observes `X-Tikti-OOB-Delivery: external-required`, and
+then calls the Notifications Service with the returned code. The code-bearing response is
 `no-store` compatibility behavior and must never traverse a browser or logs.

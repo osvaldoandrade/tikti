@@ -1,5 +1,5 @@
 // Package notify publishes identity notification events (specs:
-// docs/iam/10-account-recovery.md, 11-social-login.md). Tikti never sends e-mail itself; a
+// docs/iam/10-account-recovery.md, 11-social-login.md, docs/06_codeq_integration.md). Tikti never sends e-mail itself; a
 // notification worker consumes the events.
 package notify
 
@@ -17,6 +17,12 @@ const (
 	// TypeFederationLinked warns that an external identity can now sign in
 	// to the account ("was this you?").
 	TypeFederationLinked = "identity.federation_linked"
+	// TypeEmailSignInRequested carries an e-mail sign-in link to the
+	// account's own address (iam.emailSignIn.deliver).
+	TypeEmailSignInRequested = "identity.email_signin.requested"
+	// TypeEmailChanged warns the previous address that the account's e-mail
+	// was changed ("was this you?").
+	TypeEmailChanged = "identity.email_changed"
 )
 
 // Event is one notification. ActionURL is the only field that may carry a

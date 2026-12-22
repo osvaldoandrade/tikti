@@ -113,13 +113,43 @@ curl -sS -X POST "https://api.storifly.ai/v1/accounts/token/exchange" \
 
 The integration treats token exchange as an authorization boundary. Failure modes are: invalid idToken returns 401; missing tenant membership returns 403; scope requested outside role permissions returns 403; unknown `aud` returns 400; disallowed event types returns 403. These errors are deterministic and are logged with `tenantId` and `sub`.
 
-## OOB email delivery (out of scope)
+## OOB email delivery
 
-OOB email delivery is orchestrated outside of codeQ. Tikti currently generates
-and persists the code but has no email or queue dispatcher. A trusted server-side
-workflow calls `POST /v1/tenants/{tenantId}/oob/send`, supplies the API key in
-`X-API-Key` and a strict RS256 Bearer carrying `code-admin:identity:write` with
-signed `tid` equal to the route tenant (or provenance-bound platform-admin
-authority), observes `X-Tikti-OOB-Delivery: external-required`, and then calls
-the Notifications Service with the returned code. The code-bearing response is
+With `iam.notifications.codeq.enabled` and `iam.accountRecovery.enabled`
+(docs/iam/10-account-recovery.md), Tikti publishes identity notification
+events (password reset, password changed, e-mail verification) as codeQ tasks:
+`POST /v1/codeq/tasks` with a producer token Tikti mints for itself (`aud`
+`codeq-producer`, `tid` = the configured queue tenant, no `codeq:publish` or
+binding claim) and `idempotencyKey` = the event id. A notification worker
+claims the configured command and sends the e-mail. The one-time code appears
+only in the fragment of the event `actionUrl`.
+
+Every worker of the queue tenant can read those codes, so the queue tenant must
+be dedicated to identity notifications (the mail worker is its only worker);
+Tikti refuses the MASTER tenant. The endpoint must be https, or plain http only
+to loopback or an in-cluster `*.svc` name. Reset codes have their own type
+(`ACCOUNT_RECOVERY`): a `PASSWORD_RESET` code returned by the orchestrator route
+below can never reset a password through the recovery routes.
+
+Self-service changes through `/v1/accounts/update` also publish, when the
+notifier is configured: `identity.password_changed` to the account and
+`identity.email_changed` to the previous address (no link).
+
+With `iam.emailSignIn.deliver` (and `iam.emailSignIn.signInUrl`), e-mail
+sign-in codes from `/v1/tenants/{tenantId}/oob/send` are delivered the same
+way, as `identity.email_signin.requested` events to the account's own address,
+and the route answers `202` without `oobCode`. The lookup, the code and the
+publication run in the background on a bounded queue of their own (four
+workers, 256 jobs, at most 16 pending per tenant). When the queue or the
+tenant's share is full the route answers `429`, whatever the address. The
+"was this you?" warnings (`identity.email_changed`, `identity.password_changed`)
+use a separate queue, so sign-in traffic cannot delay them; a dropped warning
+is logged by type only.
+
+Without delivery, tenant administrators receive no code (`403
+OOB_DELIVERY_REQUIRED`). Only a trusted server-side workflow with
+provenance-bound platform-admin authority keeps the previous contract: it calls
+`POST /v1/tenants/{tenantId}/oob/send` with the API key in `X-API-Key` and a
+strict RS256 Bearer, observes `X-Tikti-OOB-Delivery: external-required`, and
+then calls the Notifications Service with the returned code. The code-bearing response is
 `no-store` compatibility behavior and must never traverse a browser or logs.

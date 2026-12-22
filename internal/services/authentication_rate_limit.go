@@ -18,6 +18,10 @@ const (
 	authenticationBucketTokenExchangeUser      = "token-exchange:user"
 	authenticationBucketLookupAPIKey           = "lookup:api-key" // #nosec G101 -- rate-limit bucket label, not an API key.
 	authenticationBucketOOBEmail               = "oob-send:email"
+	authenticationBucketOOBCaller              = "oob-send:caller"
+	authenticationBucketOOBTenant              = "oob-send:tenant"
+	authenticationBucketStepUpUser             = "password-step-up:user"
+	authenticationBucketStepUpUserHour         = "password-step-up:user-hour"
 )
 
 type authenticationContextKey uint8

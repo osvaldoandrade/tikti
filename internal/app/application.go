@@ -229,6 +229,12 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 	}
 	userServiceOptions = append(userServiceOptions, refreshOptions(cfg, refreshService)...)
 	userServiceOptions = append(userServiceOptions, credentialUserOptions(credentials)...)
+	accountNotifications, err := newNotificationPublisher(cfg)
+	if err != nil {
+		_ = redisClient.Close()
+		return nil, err
+	}
+	userServiceOptions = append(userServiceOptions, accountNotificationOptions(cfg, accountNotifications, context.Background())...)
 	userService := services.NewUserService(
 		userRepo,
 		membershipRepo,

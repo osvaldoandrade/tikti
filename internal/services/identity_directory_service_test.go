@@ -588,7 +588,7 @@ func TestTenantOOBNeverOnboardsUnknownUser(t *testing.T) {
 	directory := repository.NewIdentityDirectoryRepository(client)
 	service := NewUserService(users, legacy, nil, nil, "jwt-secret", "https://tikti", "tikti", "", "", WithIdentityDirectoryAccess(directory))
 
-	response, err := service.SendOobForTenant(ctx, "bereia", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "new@example.com"})
+	response, err := service.SendOobForTenant(WithPlatformOOBCaller(ctx), "bereia", domain.SendOobReq{RequestType: "EMAIL_SIGNIN", Email: "new@example.com"})
 	if err != nil || response == nil || response.OobCode == "" {
 		t.Fatalf("tenant OOB onboarding = %#v, %v", response, err)
 	}

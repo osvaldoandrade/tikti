@@ -206,8 +206,8 @@ func (s *userService) RedeemCLISession(ctx context.Context, a nativeauth.CLIAppr
 // Password and OOB Console sessions historically omit AMR. Preserve the
 // original claim and bind its use to a current local directory principal.
 // With session binding, the exact lists Tikti's own MFA finalization writes
-// (internal/iam/mfa) are also accepted, and nothing broader: no federated or
-// partial MFA list.
+// (internal/iam/mfa) after a password or an e-mail sign-in code are also
+// accepted, and nothing broader: no federated or partial MFA list.
 func (s *userService) cliLoginMethods(methods []string) bool {
 	if len(methods) == 0 || slices.Equal(methods, []string{"pwd"}) || slices.Equal(methods, []string{"saml"}) {
 		return true
@@ -215,8 +215,9 @@ func (s *userService) cliLoginMethods(methods []string) bool {
 	if !s.codeAdminCLISessionBinding {
 		return false
 	}
-	for _, written := range mfa.AuthenticationMethodLists() {
-		if slices.Equal(methods, written) {
+	written := append(mfa.AuthenticationMethodLists(), mfa.AuthenticationMethodListsAfter([]string{emailSignInFactor})...)
+	for _, list := range written {
+		if slices.Equal(methods, list) {
 			return true
 		}
 	}

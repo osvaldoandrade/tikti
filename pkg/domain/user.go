@@ -167,10 +167,12 @@ type TokenExchangeResp struct {
 }
 
 // UpdateReq contains optional fields that can be changed for the authenticated user.
+// Changing the e-mail or the password also requires CurrentPassword.
 type UpdateReq struct {
-	IdToken  string `json:"idToken"`
-	Email    string `json:"email,omitempty"`
-	Password string `json:"password,omitempty"`
+	IdToken         string `json:"idToken"`
+	Email           string `json:"email,omitempty"`
+	Password        string `json:"password,omitempty"`
+	CurrentPassword string `json:"currentPassword,omitempty"`
 }
 
 // UpdateResp echoes the fresh identifiers after a successful update.
@@ -179,9 +181,11 @@ type UpdateResp struct {
 	Email   string `json:"email"`
 }
 
-// DeleteReq is the minimal payload required to delete the authenticated user.
+// DeleteReq is the payload required to delete the authenticated user: the
+// idToken and the account's current password.
 type DeleteReq struct {
-	IdToken string `json:"idToken"`
+	IdToken         string `json:"idToken"`
+	CurrentPassword string `json:"currentPassword,omitempty"`
 }
 
 type StatusResp struct {
@@ -216,13 +220,14 @@ type SendOobResp struct {
 }
 
 // SendOobTenantResp returns an out-of-band code only for workflows that
-// orchestrate delivery externally; Tikti does not dispatch it.
+// orchestrate delivery externally. When Tikti delivers e-mail sign-in codes
+// itself (iam.emailSignIn.deliver), OobCode is empty and omitted.
 type SendOobTenantResp struct {
 	Kind        string `json:"kind"`
 	Email       string `json:"email"`
 	RequestType string `json:"requestType"`
 	ExpiresIn   int    `json:"expiresIn"`
-	OobCode     string `json:"oobCode"`
+	OobCode     string `json:"oobCode,omitempty"`
 }
 
 // ResetPwdReq carries the OOB code and new password for password reset flows.

@@ -199,12 +199,12 @@ func TestPasswordResetRoundTrip(t *testing.T) {
 	}
 }
 
-// The tenant OOB orchestrator route hands its PASSWORD_RESET codes to the
-// caller (a tenant identity administrator). Such a code must never reset a
-// password through the public recovery route.
+// The tenant OOB orchestrator route hands its PASSWORD_RESET codes to a
+// provenance-bound platform operator (tenant administrators get none). Such
+// a code must never reset a password through the public recovery route.
 func TestOrchestratorResetCodeCannotResetPassword(t *testing.T) {
 	f := newRecoveryFixture(t)
-	issued, err := f.service.SendOobForTenant(t.Context(), "acme", domain.SendOobReq{RequestType: "PASSWORD_RESET", Email: "alice@example.com"})
+	issued, err := f.service.SendOobForTenant(services.WithPlatformOOBCaller(t.Context()), "acme", domain.SendOobReq{RequestType: "PASSWORD_RESET", Email: "alice@example.com"})
 	if err != nil || issued.OobCode == "" {
 		t.Fatalf("orchestrator code: %+v %v", issued, err)
 	}
@@ -254,7 +254,7 @@ func TestEmailChangeVoidsTheVerification(t *testing.T) {
 		t.Fatal("not verified")
 	}
 	for _, email := range []string{"alice@other.example", "alice@example.com"} {
-		if _, err := f.service.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Email: email}); err != nil {
+		if _, err := f.service.UpdateUser(t.Context(), domain.UpdateReq{IdToken: session.IdToken, Email: email, CurrentPassword: "original pass phrase"}); err != nil {
 			t.Fatalf("update e-mail to %s: %v", email, err)
 		}
 		next, err := f.service.SignIn(t.Context(), domain.SignInReq{Email: email, Password: "original pass phrase"})

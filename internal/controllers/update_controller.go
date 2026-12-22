@@ -30,12 +30,19 @@ func (ctrl *updateController) Handle(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
 		return
 	}
-	ch := runCommandAsync(func(ctx context.Context) (interface{}, error) {
-		return ctrl.userSvc.UpdateUser(ctx, req)
+	preventSensitiveResponseCaching(c)
+	// The client IP reaches the step-up throttle; the change and its side
+	// effects (password history, notifications) outlive a disconnect.
+	authContext := context.WithoutCancel(authenticationRequestContext(c, ctrl.cfg))
+	ch := runCommandAsync(func(context.Context) (interface{}, error) {
+		return ctrl.userSvc.UpdateUser(authContext, req)
 	})
 	result := <-ch
 
 	if err, ok := result.(error); ok {
+		if writeReauthenticationError(c, err) {
+			return
+		}
 		switch {
 		case errors.Is(err, domain.ErrInvalidToken), errors.Is(err, domain.ErrInvalidCreds):
 			c.JSON(http.StatusUnauthorized, gin.H{"error": domain.ErrInvalidToken.Error()})
