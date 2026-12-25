@@ -47,6 +47,14 @@ const (
 	maximumDiscoveryRoleLookups      = 500
 )
 
+// legacyCreatorAdministratorScopes are the tenant-assignable scopes added to
+// the platform after the first <tenant>-admin roles were stored. Every one is a
+// scope the holder of code-admin:identity:write may already put in a role of
+// that tenant and assign.
+var legacyCreatorAdministratorScopes = []string{
+	tenantSecretReadScope, tenantSecretWriteScope, communications.ScopeRead, communications.ScopeWrite,
+}
+
 func WithTenantScopedTokenClaimsV1(enabled bool, tenants []string, tenantRepo repository.TenantRepository) UserServiceOption {
 	return func(service *userService) {
 		service.tenantRepo = tenantRepo
@@ -539,10 +547,11 @@ func (s *userService) targetAuthority(
 	if authorization.legacyCreatorAdministrator {
 		// Creator roles and memberships are immutable. Older automatically
 		// generated <tenant>-admin roles therefore cannot absorb the later
-		// Tenant Secret scopes. Grant only those two server-known scopes, and
-		// only while they remain inside the managed client and request ceilings.
+		// Tenant Secret and Communications scopes. Grant only those server-known
+		// scopes, and only while they remain inside the managed client and
+		// request ceilings.
 		for _, candidate := range candidates {
-			if candidate == tenantSecretReadScope || candidate == tenantSecretWriteScope {
+			if slices.Contains(legacyCreatorAdministratorScopes, candidate) {
 				authority = append(authority, candidate)
 			}
 		}
