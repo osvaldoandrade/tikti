@@ -158,7 +158,7 @@ func (r *platformUpdateGrantRepo) Create(ctx context.Context, grant *domain.Plat
 	if requirement.ScopeMustBeVacant {
 		vacant = "1"
 	}
-	values, err := platformUpdateGrantCreateScript.Run(ctx, r.client,
+	values, err := platformUpdateGrantCreateScript.Eval(ctx, r.client,
 		[]string{platformUpdateGrantsKey, platformUpdateGrantScopeKey(grant.Role, grant.Scope), platformUpdateGrantIDsKey},
 		platformUpdateGrantField(grant.Key()), string(raw), grant.Principal, vacant, grantorField, grantorRaw,
 		domain.MaxPlatformUpdateGrantsPerScope, grant.ID,
@@ -264,7 +264,7 @@ func (r *platformUpdateGrantRepo) Revoke(ctx context.Context, target *StoredPlat
 	if keepOne {
 		last = "1"
 	}
-	status, err := platformUpdateGrantRevokeScript.Run(ctx, r.client,
+	status, err := platformUpdateGrantRevokeScript.Eval(ctx, r.client,
 		[]string{platformUpdateGrantsKey, platformUpdateGrantIDsKey, platformUpdateGrantScopeKey(target.Grant.Role, target.Grant.Scope)},
 		target.Grant.ID, platformUpdateGrantField(target.Grant.Key()), target.Raw, target.Grant.Principal, revokerField, revokerRaw, last,
 	).Text()

@@ -52,8 +52,9 @@ func (r *RedisRepository) Create(ctx context.Context, key *APIKey, maxPerTenant 
 	if err != nil {
 		return err
 	}
-	// Run (EVALSHA with EVAL fallback) keeps working after SCRIPT FLUSH.
-	result, err := createScript.Run(ctx, r.client,
+	// EVAL, never EVALSHA: Kvrocks 2.7 answers a script-cache miss with
+	// "ERR NOSCRIPT", which go-redis v8 Script.Run does not fall back on.
+	result, err := createScript.Eval(ctx, r.client,
 		[]string{recordKey(key.TenantID, key.ID), indexKey(key.ID), tenantKey(key.TenantID)},
 		raw, key.TenantID, key.ID, maxPerTenant).Int()
 	if err != nil {
@@ -132,7 +133,7 @@ func (r *RedisRepository) Update(ctx context.Context, key *APIKey) error {
 	if err != nil {
 		return err
 	}
-	result, err := updateScript.Run(ctx, r.client, []string{recordKey(key.TenantID, key.ID)}, strconv.Itoa(expected), raw).Int()
+	result, err := updateScript.Eval(ctx, r.client, []string{recordKey(key.TenantID, key.ID)}, strconv.Itoa(expected), raw).Int()
 	if err != nil {
 		return ErrUnavailable
 	}

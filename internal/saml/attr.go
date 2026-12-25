@@ -183,7 +183,7 @@ func (j *JITProvisioner) jitUpsert(ctx context.Context, rec IdPRecord, va *Verif
 		"auth_source", "saml",
 	}
 
-	result, err := jitScript.Run(ctx, j.rdb, []string{key}, argv...).Int64()
+	result, err := jitScript.Eval(ctx, j.rdb, []string{key}, argv...).Int64()
 	if err != nil {
 		return false, User{}, fmt.Errorf("saml: jit lua: %w", err)
 	}
