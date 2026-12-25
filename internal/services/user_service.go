@@ -1162,7 +1162,7 @@ func (s *userService) validateCurrentAccessTokenAuthority(ctx context.Context, u
 	}
 	currentAuthority := append([]string(nil), authorization.permissions...)
 	if authorization.legacyCreatorAdministrator {
-		currentAuthority = append(currentAuthority, tenantSecretReadScope, tenantSecretWriteScope)
+		currentAuthority = append(currentAuthority, legacyCreatorAdministratorScopes...)
 	}
 	if platformAuthority {
 		currentAuthority = append(currentAuthority, homeAuthority(

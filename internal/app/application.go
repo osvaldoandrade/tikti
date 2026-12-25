@@ -271,6 +271,7 @@ func NewApplication(cfg *config.Config) (*Application, error) {
 		return nil, err
 	}
 	workloadOptions = append(workloadOptions, communicationsOptions...)
+	ensureMasterCommunicationsScopes(context.Background(), cfg, clientRepo)
 	workloadService := services.NewWorkloadIdentityService(
 		workloadRepo,
 		workloadVerifier,
