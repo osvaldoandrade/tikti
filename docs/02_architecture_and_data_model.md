@@ -119,6 +119,12 @@ The OOB `type` binds a code to a specific flow. Supported types are `PASSWORD_RE
 
 ## Redis key layout
 
+Lua scripts always run through `EVAL` (`Script.Eval`), never `EVALSHA`
+(`Script.Run`): the production store, Kvrocks 2.7, answers a script-cache miss
+with `ERR NOSCRIPT`, and go-redis v8 falls back to `EVAL` only on a reply that
+starts with `NOSCRIPT `, so a script invoked with `Run` would fail on every
+call. `TestLuaScriptsNeverUseEvalSha` enforces it.
+
 The layout avoids full scans and enables O(1) lookups. Keys use explicit prefixes and tenant IDs to enforce isolation. For high cardinality data (users, memberships), a two‑step lookup avoids storing large indexes within a single hash. SAML federation keys follow the same prefix convention and are tenant‑scoped where applicable.
 
 | Key pattern | Value | TTL | Complexity | Purpose |

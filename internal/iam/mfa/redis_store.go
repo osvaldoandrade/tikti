@@ -56,7 +56,7 @@ func (r *RedisStore) Save(ctx context.Context, enrollment *Enrollment) error {
 	if err != nil {
 		return err
 	}
-	ok, err := saveScript.Run(ctx, r.client, []string{enrollmentKey(enrollment.UserID)}, strconv.Itoa(enrollment.Revision), raw).Int()
+	ok, err := saveScript.Eval(ctx, r.client, []string{enrollmentKey(enrollment.UserID)}, strconv.Itoa(enrollment.Revision), raw).Int()
 	if err != nil {
 		return ErrUnavailable
 	}

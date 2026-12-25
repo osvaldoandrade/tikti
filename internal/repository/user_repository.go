@@ -446,7 +446,7 @@ func (r *redisRepo) ConsumeOobCode(ctx context.Context, code string, expectedReq
 
 	key := oobKey(code)
 	now := strconv.FormatInt(time.Now().Unix(), 10)
-	result, err := consumeOobCodeScript.Run(ctx, r.client, []string{key}, expectedReqType, now).Result()
+	result, err := consumeOobCodeScript.Eval(ctx, r.client, []string{key}, expectedReqType, now).Result()
 	if err != nil {
 		return "", err
 	}
@@ -551,7 +551,7 @@ func (r *redisRepo) UpsertFromSAML(ctx context.Context, tid, externalSubject, em
 	if err != nil {
 		return domain.User{}, false, domain.ErrInvalidArgument
 	}
-	storedID, err := createFederatedUserScript.Run(
+	storedID, err := createFederatedUserScript.Eval(
 		ctx, r.client, []string{samlSubjectKey(tid, externalSubject), federatedUsersHash},
 		canonical.Id, string(raw),
 	).Text()
