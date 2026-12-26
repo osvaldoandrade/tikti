@@ -98,8 +98,7 @@ func deletionStorageUser(ctx context.Context, tx redis.Cmdable, userID string) (
 
 func decodeDeletionUser(raw, userID, hash string) (*domain.User, error) {
 	var user domain.User
-	allowed := fields("localId", "email", "password", "role", "status", "companyId", "tokenVersion", "revision", "createdAt", "authSource", "externalSubject", "passwordChangeRequired")
-	if len(raw) == 0 || len(raw) > 16<<10 || !decodeExactObject(raw, allowed, &user) || user.Id != userID || user.TokenVersion < 0 ||
+	if len(raw) == 0 || len(raw) > 16<<10 || !decodeExactObject(raw, userFields, &user) || user.Id != userID || user.TokenVersion < 0 ||
 		user.Revision < 0 || user.Revision == math.MaxInt64 || user.CreatedAt.IsZero() || !validUserStatus(user.Status) ||
 		user.Role != domain.RoleAdmin && user.Role != domain.RoleCompanyAdmin && user.Role != domain.RoleCompanyEmployee {
 		return nil, domain.ErrDirectoryInvariant
@@ -249,7 +248,7 @@ func (p *userDeletionPlan) prepareAliases(ctx context.Context, tx *redis.Tx) err
 		return err
 	}
 	var legacy domain.User
-	if !decodeExactObject(raw, fields("localId", "email", "password", "role", "status", "companyId", "tokenVersion", "revision", "createdAt", "authSource", "externalSubject", "passwordChangeRequired"), &legacy) || legacy.Id == "" {
+	if !decodeExactObject(raw, userFields, &legacy) || legacy.Id == "" {
 		return domain.ErrDirectoryInvariant
 	}
 	if legacy.Id == p.user.Id {

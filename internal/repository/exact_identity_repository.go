@@ -32,7 +32,10 @@ var (
 	errStoredTenantContract = errors.New("stored tenant contract mismatch")
 	errStoredUserContract   = errors.New("stored user contract mismatch")
 	tenantFields            = fields("id", "slug", "name", "status", "createdAt", "retiredAt")
-	userFields              = fields("localId", "email", "password", "role", "status", "companyId", "tokenVersion", "createdAt", "authSource", "externalSubject", "passwordChangeRequired")
+	// userFields is every field a stored domain.User may carry. All strict
+	// readers of an account share it: a field that one of them does not know
+	// makes the account unreadable there (FU-191).
+	userFields = fields("localId", "email", "password", "role", "status", "companyId", "tokenVersion", "revision", "createdAt", "authSource", "externalSubject", "passwordChangeRequired", "provisionedBy")
 )
 
 func (r *tenantRepo) GetExact(ctx context.Context, tenantID string) (*domain.Tenant, error) {
